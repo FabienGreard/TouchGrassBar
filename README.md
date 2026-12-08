@@ -1,8 +1,18 @@
 # TouchGrassBar
 
-A macOS menu-bar app for checking Codex and Claude limits, seeing locally observed token activity, and comparing public Token Scores on the Doomerboard.
+Check your Codex and Claude limits from your Mac menu bar, and see how your token usage stacks up on the Doomerboard.
 
 TouchGrassBar is an open, playful consumer project. It is not an employee-monitoring or productivity product.
+
+## Install on macOS
+
+Requires an Apple silicon Mac running macOS 15 or later.
+
+1. [Open the latest release](https://github.com/FabienGreard/TouchGrassBar/releases/latest) and download the file ending in `_aarch64.dmg` under **Assets**.
+2. Open the DMG and drag TouchGrassBar into **Applications**.
+3. Launch TouchGrassBar from **Applications**, then click its menu bar icon.
+
+[![Drag TouchGrassBar into the Applications folder to install it.](https://touchgrassbar.com/og.jpg)](https://github.com/FabienGreard/TouchGrassBar/releases/latest)
 
 ## Workspace
 
