@@ -43,10 +43,10 @@ use sanitized::{
 #[cfg(target_os = "macos")]
 use tauri::ActivationPolicy;
 use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Position, Rect,
-    RunEvent, Size, State, WebviewWindow,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, Position, Rect,
+    RunEvent, State, WebviewWindow,
     menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
@@ -527,74 +527,151 @@ struct Frame {
     height: f64,
 }
 
-fn panel_origin(tray: Frame, panel: PhysicalSize<u32>, monitor: Frame) -> PhysicalPosition<i32> {
-    let desired_x = tray.x + (tray.width - f64::from(panel.width)) / 2.0;
+fn panel_origin(tray: Frame, panel: LogicalSize<f64>, monitor: Frame) -> LogicalPosition<f64> {
+    let desired_x = tray.x + (tray.width - panel.width) / 2.0;
     let desired_y = tray.y + tray.height + 6.0;
     let inset = 8.0;
     let min_x = monitor.x + inset;
-    let max_x = (monitor.x + monitor.width - f64::from(panel.width) - inset).max(min_x);
+    let max_x = (monitor.x + monitor.width - panel.width - inset).max(min_x);
     let min_y = monitor.y + inset;
-    let max_y = (monitor.y + monitor.height - f64::from(panel.height) - inset).max(min_y);
+    let max_y = (monitor.y + monitor.height - panel.height - inset).max(min_y);
 
-    PhysicalPosition::new(
-        desired_x.clamp(min_x, max_x).round() as i32,
-        desired_y.clamp(min_y, max_y).round() as i32,
-    )
+    LogicalPosition::new(desired_x.clamp(min_x, max_x), desired_y.clamp(min_y, max_y))
 }
 
-fn physical_position(position: Position, scale_factor: f64) -> PhysicalPosition<f64> {
-    match position {
-        Position::Physical(position) => {
-            PhysicalPosition::new(f64::from(position.x), f64::from(position.y))
+fn menu_bar_anchor(
+    tray: Frame,
+    click: Option<LogicalPosition<f64>>,
+    monitor: Frame,
+    bar_height: f64,
+) -> Option<Frame> {
+    let in_menu_bar = |x, y| {
+        x >= monitor.x
+            && x < monitor.x + monitor.width
+            && y >= monitor.y
+            && y < monitor.y + bar_height
+    };
+    let valid_tray = tray.width > 0.0
+        && tray.width < monitor.width
+        && tray.height > 0.0
+        && tray.height <= bar_height + 1.0
+        && in_menu_bar(tray.x + tray.width / 2.0, tray.y + tray.height / 2.0);
+    if let Some(click) = click {
+        if !in_menu_bar(click.x, click.y) {
+            return None;
         }
-        Position::Logical(position) => position.to_physical(scale_factor),
+        if !valid_tray || click.x < tray.x || click.x > tray.x + tray.width {
+            return Some(Frame {
+                x: click.x,
+                y: monitor.y,
+                width: 0.0,
+                height: bar_height,
+            });
+        }
     }
+    valid_tray.then_some(tray)
 }
 
-fn physical_size(size: Size, scale_factor: f64) -> PhysicalSize<f64> {
-    match size {
-        Size::Physical(size) => PhysicalSize::new(f64::from(size.width), f64::from(size.height)),
-        Size::Logical(size) => size.to_physical(scale_factor),
-    }
+struct TrayAnchor {
+    rect: Rect,
+    click: Option<Position>,
+    menu_bar_height: f64,
 }
 
-fn frame_for_rect(rect: Rect, scale_factor: f64) -> Frame {
-    let position = physical_position(rect.position, scale_factor);
-    let size = physical_size(rect.size, scale_factor);
-    Frame {
-        x: position.x,
-        y: position.y,
-        width: size.width,
-        height: size.height,
+fn tray_anchor(
+    tray: &TrayIcon,
+    event: Option<(Rect, PhysicalPosition<f64>)>,
+) -> Option<TrayAnchor> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSEvent, NSScreen, NSStatusBar};
+
+        // The status item's host window can have a different frame from the button.
+        let clicked = event.is_some();
+        let geometry = tray.with_inner_tray_icon(move |inner| {
+            let main = MainThreadMarker::new()?;
+            let button = inner.ns_status_item()?.button(main)?;
+            let window = button.window()?;
+            let bounds =
+                window.convertRectToScreen(button.convertRect_toView(button.bounds(), None));
+            let desktop_top = NSScreen::screens(main).firstObject()?.frame().size.height;
+            let rect = Rect {
+                position: LogicalPosition::new(
+                    bounds.origin.x,
+                    desktop_top - (bounds.origin.y + bounds.size.height),
+                )
+                .into(),
+                size: LogicalSize::new(bounds.size.width, bounds.size.height).into(),
+            };
+            let click = clicked.then(|| {
+                let mouse = NSEvent::mouseLocation();
+                LogicalPosition::new(mouse.x, desktop_top - mouse.y).into()
+            });
+            let top_inset = window
+                .screen()
+                .map_or(0.0, |screen| screen.safeAreaInsets().top);
+            let menu_bar_height = NSStatusBar::systemStatusBar().thickness().max(top_inset);
+            Some(TrayAnchor {
+                rect,
+                click,
+                menu_bar_height,
+            })
+        });
+        if let Ok(Some(anchor)) = geometry {
+            return Some(anchor);
+        }
     }
-}
-
-fn monitor_for_tray(window: &WebviewWindow, tray: Frame) -> tauri::Result<Frame> {
-    let tray_center_x = tray.x + tray.width / 2.0;
-    let tray_center_y = tray.y + tray.height / 2.0;
-    let monitors = window.available_monitors()?;
-
-    let monitor = monitors
-        .iter()
-        .find(|monitor| {
-            let position = monitor.position();
-            let size = monitor.size();
-            let left = f64::from(position.x);
-            let top = f64::from(position.y);
-            tray_center_x >= left
-                && tray_center_x < left + f64::from(size.width)
-                && tray_center_y >= top
-                && tray_center_y < top + f64::from(size.height)
-        })
-        .or_else(|| monitors.first())
-        .ok_or_else(|| tauri::Error::AssetNotFound("monitor".into()))?;
-
-    Ok(Frame {
-        x: f64::from(monitor.position().x),
-        y: f64::from(monitor.position().y),
-        width: f64::from(monitor.size().width),
-        height: f64::from(monitor.size().height),
+    let (rect, click) = match event {
+        Some((rect, position)) => (rect, Some(position.into())),
+        None => (tray.rect().ok().flatten()?, None),
+    };
+    Some(TrayAnchor {
+        rect,
+        click,
+        menu_bar_height: 24.0,
     })
+}
+
+fn position_panel(panel: &WebviewWindow, anchor: Option<TrayAnchor>) -> tauri::Result<()> {
+    if let Some(anchor) = anchor {
+        let mut button_origin = None;
+        let size = panel.outer_size()?.to_logical(panel.scale_factor()?);
+        for monitor in panel.available_monitors()? {
+            let scale = monitor.scale_factor();
+            let origin = monitor.position().to_logical::<f64>(scale);
+            let screen = monitor.size().to_logical::<f64>(scale);
+            let display = Frame {
+                x: origin.x,
+                y: origin.y,
+                width: screen.width,
+                height: screen.height,
+            };
+            let position = anchor.rect.position.to_logical::<f64>(scale);
+            let item = anchor.rect.size.to_logical::<f64>(scale);
+            let tray = Frame {
+                x: position.x,
+                y: position.y,
+                width: item.width,
+                height: item.height,
+            };
+            // An auto-hidden menu bar reserves no work area.
+            let work_top = monitor.work_area().position.to_logical::<f64>(scale).y;
+            let bar_height = (work_top - origin.y).max(anchor.menu_bar_height);
+            let click = anchor.click.map(|point| point.to_logical(scale));
+            if let Some(tray) = menu_bar_anchor(tray, click, display, bar_height) {
+                return panel.set_position(panel_origin(tray, size, display));
+            }
+            // Keyboard activation can leave the pointer outside the menu bar.
+            if let Some(tray) = menu_bar_anchor(tray, None, display, bar_height) {
+                button_origin = Some(panel_origin(tray, size, display));
+            }
+        }
+        if let Some(origin) = button_origin {
+            return panel.set_position(origin);
+        }
+    }
+    panel.center()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -626,7 +703,7 @@ fn panel_fixture_active(app: &AppHandle) -> bool {
     }
 }
 
-fn show_panel(app: &AppHandle, tray_rect: Option<Rect>) -> tauri::Result<bool> {
+fn show_panel(app: &AppHandle, anchor: Option<TrayAnchor>) -> tauri::Result<bool> {
     let destination =
         app.try_state::<DesktopLifecycle>()
             .map_or(TrayForegroundDestination::Panel, |lifecycle| {
@@ -646,15 +723,7 @@ fn show_panel(app: &AppHandle, tray_rect: Option<Rect>) -> tauri::Result<bool> {
         return Ok(false);
     };
 
-    if let Some(tray_rect) = tray_rect {
-        let scale_factor = panel.scale_factor()?;
-        let tray = frame_for_rect(tray_rect, scale_factor);
-        let monitor = monitor_for_tray(&panel, tray)?;
-        let origin = panel_origin(tray, panel.outer_size()?, monitor);
-        panel.set_position(origin)?;
-    } else {
-        panel.center()?;
-    }
+    position_panel(&panel, anchor)?;
     panel.show()?;
     panel.set_focus()?;
     if let Some(updates) = app.try_state::<UpdateRuntime>() {
@@ -666,7 +735,8 @@ fn show_panel(app: &AppHandle, tray_rect: Option<Rect>) -> tauri::Result<bool> {
     Ok(true)
 }
 
-fn toggle_panel(app: &AppHandle, tray_rect: Rect) -> tauri::Result<()> {
+fn toggle_panel(tray: &TrayIcon, rect: Rect, position: PhysicalPosition<f64>) -> tauri::Result<()> {
+    let app = tray.app_handle();
     let destination =
         app.try_state::<DesktopLifecycle>()
             .map_or(TrayForegroundDestination::Panel, |lifecycle| {
@@ -682,18 +752,16 @@ fn toggle_panel(app: &AppHandle, tray_rect: Rect) -> tauri::Result<()> {
         return Ok(());
     }
 
-    show_panel(app, Some(tray_rect))?;
+    show_panel(app, tray_anchor(tray, Some((rect, position))))?;
     Ok(())
 }
 
 fn show_panel_add_tokenmaxxer(app: &AppHandle) -> tauri::Result<()> {
-    let Some(tray) = app.tray_by_id("touchgrassbar") else {
-        return Ok(());
-    };
-    let Some(tray_rect) = tray.rect()? else {
-        return Ok(());
-    };
-    if show_panel(app, Some(tray_rect))? {
+    if show_panel(
+        app,
+        app.tray_by_id("touchgrassbar")
+            .and_then(|tray| tray_anchor(&tray, None)),
+    )? {
         let Some(actions) = app.try_state::<PanelActionState>() else {
             return Ok(());
         };
@@ -769,10 +837,10 @@ fn bounded_panel_height(height: f64) -> Result<f64, &'static str> {
 }
 
 fn show_manual_launch_surface(app: &AppHandle) {
-    let tray_rect = app
+    let anchor = app
         .tray_by_id("touchgrassbar")
-        .and_then(|tray| tray.rect().ok().flatten());
-    if show_panel(app, tray_rect).is_err() {
+        .and_then(|tray| tray_anchor(&tray, None));
+    if show_panel(app, anchor).is_err() {
         eprintln!("manual-launch:surface-unavailable");
     }
 }
@@ -1576,7 +1644,6 @@ pub fn run() {
             #[cfg(not(debug_assertions))]
             let physical_menu_bar_fixture_active = false;
             let tray_builder = TrayIconBuilder::with_id("touchgrassbar")
-                .icon_as_template(true)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
@@ -1609,13 +1676,14 @@ pub fn run() {
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
                         rect,
+                        position,
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         ..
                     } = event
                     {
                         let toggle_started_at = Instant::now();
-                        if toggle_panel(tray.app_handle(), rect).is_ok() {
+                        if toggle_panel(tray, rect, position).is_ok() {
                             eprintln!(
                                 "touchgrassbar_metric panel_toggle_ms={}",
                                 toggle_started_at.elapsed().as_millis()
@@ -1950,6 +2018,61 @@ mod tests {
     }
 
     #[test]
+    fn rejects_bottom_left_status_item_on_spotlight_reopen() {
+        let display = Frame {
+            x: 0.0,
+            y: 0.0,
+            width: 1728.0,
+            height: 1117.0,
+        };
+        let tray = Frame {
+            x: -1.0,
+            y: 1116.0,
+            width: 38.0,
+            height: 24.0,
+        };
+
+        assert_eq!(menu_bar_anchor(tray, None, display, 37.0), None);
+    }
+
+    #[test]
+    fn anchors_at_the_click_when_the_status_window_is_misplaced() {
+        let display = Frame {
+            x: -1280.0,
+            y: -100.0,
+            width: 1280.0,
+            height: 800.0,
+        };
+        let tray = Frame {
+            x: 0.0,
+            y: 1116.0,
+            width: 38.0,
+            height: 24.0,
+        };
+        let click = LogicalPosition::new(-200.0, -88.0);
+        let anchor = menu_bar_anchor(tray, Some(click), display, 24.0).unwrap();
+        assert_eq!(anchor.x + anchor.width / 2.0, click.x);
+        assert_eq!(anchor.y + anchor.height, -76.0);
+    }
+
+    #[test]
+    fn spotlight_uses_the_button_frame_on_a_secondary_display() {
+        let display = Frame {
+            x: -1440.0,
+            y: 120.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let tray = Frame {
+            x: -200.0,
+            y: 126.5,
+            width: 38.0,
+            height: 24.0,
+        };
+        assert_eq!(menu_bar_anchor(tray, None, display, 37.0), Some(tray));
+    }
+
+    #[test]
     fn centers_panel_below_tray_icon() {
         let origin = panel_origin(
             Frame {
@@ -1958,7 +2081,7 @@ mod tests {
                 width: 24.0,
                 height: 24.0,
             },
-            PhysicalSize::new(402, 640),
+            LogicalSize::new(402.0, 640.0),
             Frame {
                 x: 0.0,
                 y: 0.0,
@@ -1966,7 +2089,7 @@ mod tests {
                 height: 1117.0,
             },
         );
-        assert_eq!(origin, PhysicalPosition::new(711, 30));
+        assert_eq!(origin, LogicalPosition::new(711.0, 30.0));
     }
 
     #[test]
@@ -1978,7 +2101,7 @@ mod tests {
                 width: 24.0,
                 height: 24.0,
             },
-            PhysicalSize::new(402, 640),
+            LogicalSize::new(402.0, 640.0),
             Frame {
                 x: -1728.0,
                 y: -900.0,
@@ -1986,7 +2109,7 @@ mod tests {
                 height: 1117.0,
             },
         );
-        assert_eq!(origin, PhysicalPosition::new(-1489, -870));
+        assert_eq!(origin, LogicalPosition::new(-1489.0, -870.0));
     }
 
     #[test]
@@ -1998,7 +2121,7 @@ mod tests {
                 width: 24.0,
                 height: 24.0,
             },
-            PhysicalSize::new(402, 640),
+            LogicalSize::new(402.0, 640.0),
             Frame {
                 x: 0.0,
                 y: 0.0,
@@ -2006,49 +2129,49 @@ mod tests {
                 height: 1117.0,
             },
         );
-        assert_eq!(origin, PhysicalPosition::new(1318, 30));
+        assert_eq!(origin, LogicalPosition::new(1318.0, 30.0));
     }
 
     #[test]
     fn places_an_oversized_panel_at_the_monitor_inset() {
         let origin = panel_origin(
             Frame {
-                x: 500.0,
+                x: 250.0,
                 y: 0.0,
                 width: 24.0,
                 height: 24.0,
             },
-            PhysicalSize::new(804, 1280),
+            LogicalSize::new(402.0, 640.0),
             Frame {
                 x: 0.0,
                 y: 0.0,
-                width: 640.0,
-                height: 480.0,
+                width: 320.0,
+                height: 240.0,
             },
         );
 
-        assert_eq!(origin, PhysicalPosition::new(8, 8));
+        assert_eq!(origin, LogicalPosition::new(8.0, 8.0));
     }
 
     #[test]
     fn places_a_tall_retina_panel_on_a_shorter_external_monitor() {
         let origin = panel_origin(
             Frame {
-                x: 1024.0,
+                x: 512.0,
                 y: 0.0,
                 width: 24.0,
                 height: 24.0,
             },
-            PhysicalSize::new(804, 1460),
+            tauri::PhysicalSize::new(804, 1460).to_logical(2.0),
             Frame {
                 x: 0.0,
                 y: 0.0,
-                width: 2560.0,
-                height: 1440.0,
+                width: 1280.0,
+                height: 720.0,
             },
         );
 
-        assert_eq!(origin, PhysicalPosition::new(634, 8));
+        assert_eq!(origin, LogicalPosition::new(323.0, 8.0));
     }
 
     #[test]

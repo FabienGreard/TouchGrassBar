@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@tanstack/react-query": "5.102.8",
-    "@tauri-apps/api": "2.11.1",
+    "@tauri-apps/api": "2.13.0",
     "@touchgrass/contracts": "*",
     "@touchgrass/ui": "*",
     "react": "19.2.8",
@@ -24,7 +24,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.3.3",
-    "@tauri-apps/cli": "2.11.4",
+    "@tauri-apps/cli": "2.13.0",
     "@testing-library/react": "^16",
     "@types/node": "26.1.2",
     "@types/react": "19.2.14",

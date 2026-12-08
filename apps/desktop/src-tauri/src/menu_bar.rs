@@ -134,7 +134,7 @@ pub(crate) fn apply_to_tray<R: tauri::Runtime>(
 
     tray.with_inner_tray_icon(move |inner| -> Result<(), &'static str> {
         inner
-            .set_icon_with_as_template(Some(icon), true)
+            .set_icon_templated(Some(icon))
             .map_err(|_| "menu-bar icon unavailable")?;
         inner
             .set_tooltip(Some(&label))
