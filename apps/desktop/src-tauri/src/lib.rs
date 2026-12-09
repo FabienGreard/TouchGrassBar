@@ -21,14 +21,11 @@ use std::{
     env,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
-
-#[cfg(any(target_os = "macos", test))]
-use std::time::Duration;
 
 use lifecycle::{
     BootstrapStateV3, DesktopLifecycle, LaunchAtLoginState, SETTINGS_NAVIGATION_EVENT,
@@ -115,6 +112,7 @@ pub fn run_claude_quota_debug_pass(
 #[derive(Default)]
 struct PanelActionState {
     add_tokenmaxxer_pending: AtomicBool,
+    launch_request: AtomicUsize,
 }
 
 pub(crate) fn profile_attempt_metric<T, E>(attempt: &Result<T, E>) -> &'static str {
@@ -633,7 +631,36 @@ fn tray_anchor(
     })
 }
 
-fn position_panel(panel: &WebviewWindow, anchor: Option<TrayAnchor>) -> tauri::Result<()> {
+#[derive(Debug, PartialEq)]
+enum PanelPlacement {
+    BelowIcon(LogicalPosition<f64>),
+    Retry,
+    MenuBarCorner,
+}
+
+fn panel_placement(anchor: Option<LogicalPosition<f64>>, remaining_retries: u8) -> PanelPlacement {
+    match anchor {
+        Some(origin) => PanelPlacement::BelowIcon(origin),
+        None if remaining_retries > 0 => PanelPlacement::Retry,
+        None => PanelPlacement::MenuBarCorner,
+    }
+}
+
+fn menu_bar_corner(
+    top_left: LogicalPosition<f64>,
+    work_width: f64,
+    panel_width: f64,
+) -> LogicalPosition<f64> {
+    LogicalPosition::new(
+        top_left.x + (work_width - panel_width - 8.0).max(8.0),
+        top_left.y + 8.0,
+    )
+}
+
+fn anchored_panel_origin(
+    panel: &WebviewWindow,
+    anchor: Option<TrayAnchor>,
+) -> tauri::Result<Option<LogicalPosition<f64>>> {
     if let Some(anchor) = anchor {
         let mut button_origin = None;
         let size = panel.outer_size()?.to_logical(panel.scale_factor()?);
@@ -660,18 +687,16 @@ fn position_panel(panel: &WebviewWindow, anchor: Option<TrayAnchor>) -> tauri::R
             let bar_height = (work_top - origin.y).max(anchor.menu_bar_height);
             let click = anchor.click.map(|point| point.to_logical(scale));
             if let Some(tray) = menu_bar_anchor(tray, click, display, bar_height) {
-                return panel.set_position(panel_origin(tray, size, display));
+                return Ok(Some(panel_origin(tray, size, display)));
             }
             // Keyboard activation can leave the pointer outside the menu bar.
             if let Some(tray) = menu_bar_anchor(tray, None, display, bar_height) {
                 button_origin = Some(panel_origin(tray, size, display));
             }
         }
-        if let Some(origin) = button_origin {
-            return panel.set_position(origin);
-        }
+        return Ok(button_origin);
     }
-    panel.center()
+    Ok(None)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -703,7 +728,11 @@ fn panel_fixture_active(app: &AppHandle) -> bool {
     }
 }
 
-fn show_panel(app: &AppHandle, anchor: Option<TrayAnchor>) -> tauri::Result<bool> {
+fn show_panel(
+    app: &AppHandle,
+    anchor: Option<TrayAnchor>,
+    remaining_retries: u8,
+) -> tauri::Result<bool> {
     let destination =
         app.try_state::<DesktopLifecycle>()
             .map_or(TrayForegroundDestination::Panel, |lifecycle| {
@@ -723,7 +752,30 @@ fn show_panel(app: &AppHandle, anchor: Option<TrayAnchor>) -> tauri::Result<bool
         return Ok(false);
     };
 
-    position_panel(&panel, anchor)?;
+    let origin = match panel_placement(anchored_panel_origin(&panel, anchor)?, remaining_retries) {
+        PanelPlacement::BelowIcon(origin) => origin,
+        PanelPlacement::Retry => {
+            retry_manual_launch(app, remaining_retries - 1);
+            return Ok(false);
+        }
+        PanelPlacement::MenuBarCorner => {
+            let monitor = panel.current_monitor()?.or(panel.primary_monitor()?);
+            let Some(monitor) = monitor else {
+                return Ok(false);
+            };
+            let area = monitor.work_area();
+            let scale = monitor.scale_factor();
+            menu_bar_corner(
+                area.position.to_logical(scale),
+                area.size.to_logical::<f64>(scale).width,
+                panel
+                    .outer_size()?
+                    .to_logical::<f64>(panel.scale_factor()?)
+                    .width,
+            )
+        }
+    };
+    panel.set_position(origin)?;
     panel.show()?;
     panel.set_focus()?;
     if let Some(updates) = app.try_state::<UpdateRuntime>() {
@@ -752,15 +804,17 @@ fn toggle_panel(tray: &TrayIcon, rect: Rect, position: PhysicalPosition<f64>) ->
         return Ok(());
     }
 
-    show_panel(app, tray_anchor(tray, Some((rect, position))))?;
+    show_panel(app, tray_anchor(tray, Some((rect, position))), 0)?;
     Ok(())
 }
 
 fn show_panel_add_tokenmaxxer(app: &AppHandle) -> tauri::Result<()> {
+    cancel_pending_panel_open(app);
     if show_panel(
         app,
         app.tray_by_id("touchgrassbar")
             .and_then(|tray| tray_anchor(&tray, None)),
+        0,
     )? {
         let Some(actions) = app.try_state::<PanelActionState>() else {
             return Ok(());
@@ -776,6 +830,7 @@ fn show_panel_add_tokenmaxxer(app: &AppHandle) -> tauri::Result<()> {
 #[tauri::command]
 fn hide_panel(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
     require_panel(&window)?;
+    cancel_pending_panel_open(&app);
     if let Some(panel) = app.get_webview_window(PANEL_LABEL) {
         panel.hide().map_err(|_| "panel unavailable".to_owned())?;
     }
@@ -802,6 +857,7 @@ fn show_onboarding(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn show_settings(app: &AppHandle, section: SettingsSection) -> tauri::Result<()> {
+    cancel_pending_panel_open(app);
     if let Some(lifecycle) = app.try_state::<DesktopLifecycle>() {
         lifecycle.request_settings_section(section);
     }
@@ -836,11 +892,44 @@ fn bounded_panel_height(height: f64) -> Result<f64, &'static str> {
     Ok(height.ceil().clamp(MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT))
 }
 
+fn cancel_pending_panel_open(app: &AppHandle) {
+    app.state::<PanelActionState>()
+        .launch_request
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+fn retry_manual_launch(app: &AppHandle, remaining_retries: u8) {
+    let request = app
+        .state::<PanelActionState>()
+        .launch_request
+        .load(Ordering::Relaxed);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let app = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if app
+                .state::<PanelActionState>()
+                .launch_request
+                .load(Ordering::Relaxed)
+                == request
+            {
+                try_manual_launch_surface(&app, remaining_retries);
+            }
+        });
+    });
+}
+
 fn show_manual_launch_surface(app: &AppHandle) {
+    cancel_pending_panel_open(app);
+    try_manual_launch_surface(app, 10);
+}
+
+fn try_manual_launch_surface(app: &AppHandle, remaining_retries: u8) {
     let anchor = app
         .tray_by_id("touchgrassbar")
         .and_then(|tray| tray_anchor(&tray, None));
-    if show_panel(app, anchor).is_err() {
+    if show_panel(app, anchor, remaining_retries).is_err() {
         eprintln!("manual-launch:surface-unavailable");
     }
 }
@@ -1406,6 +1495,7 @@ pub fn run() {
             Some(vec!["--background"]),
         ));
     let app = builder
+        .manage(PanelActionState::default())
         .invoke_handler(tauri::generate_handler![
             add_tokenmaxxer,
             remove_tokenmaxxer,
@@ -1515,7 +1605,6 @@ pub fn run() {
             }
             app.manage(lifecycle.clone());
             app.manage(core.clone());
-            app.manage(PanelActionState::default());
             if let Some(database) = prepared_database.clone() {
                 app.manage(database);
             }
@@ -1674,6 +1763,9 @@ pub fn run() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
+                    if matches!(event, TrayIconEvent::Click { .. }) {
+                        cancel_pending_panel_open(tray.app_handle());
+                    }
                     if let TrayIconEvent::Click {
                         rect,
                         position,
@@ -1754,6 +1846,7 @@ pub fn run() {
             tauri::WindowEvent::Focused(false)
                 if window.label() == PANEL_LABEL && !panel_fixture_active(window.app_handle()) =>
             {
+                cancel_pending_panel_open(window.app_handle());
                 let _ = window.hide();
             }
             tauri::WindowEvent::Focused(false) if window.label() == SETTINGS_LABEL => {
@@ -2015,6 +2108,26 @@ mod tests {
                 "single-instance must be the first plugin"
             );
         }
+    }
+
+    #[test]
+    fn first_launch_waits_for_the_icon_before_showing_the_panel() {
+        let icon_origin = LogicalPosition::new(970.0, 38.0);
+        assert_eq!(panel_placement(None, 2), PanelPlacement::Retry);
+        assert_eq!(panel_placement(None, 1), PanelPlacement::Retry);
+        assert_eq!(
+            panel_placement(Some(icon_origin), 0),
+            PanelPlacement::BelowIcon(icon_origin)
+        );
+    }
+
+    #[test]
+    fn missing_icon_opens_at_the_top_right_of_the_work_area_after_retries() {
+        assert_eq!(panel_placement(None, 0), PanelPlacement::MenuBarCorner);
+        assert_eq!(
+            menu_bar_corner(LogicalPosition::new(-1440.0, 61.0), 1440.0, 402.0),
+            LogicalPosition::new(-410.0, 69.0)
+        );
     }
 
     #[test]
