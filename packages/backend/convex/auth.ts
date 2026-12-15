@@ -35,6 +35,7 @@ function touchGrassPolicy(
   const action = () => actionContext(ctx);
 
   return {
+    claimLinkedMac: (args) => action().runMutation(internal.auth.trustedMacs.claimLinkedMac, args),
     authorizeMac: (args) => action().runMutation(internal.auth.trustedMacs.authorizeMac, args),
     replaceKey: (args) => action().runMutation(internal.auth.trustedMacs.replaceKey, args),
     macAccess: (args) => action().runQuery(internal.auth.trustedMacs.macAccess, args),

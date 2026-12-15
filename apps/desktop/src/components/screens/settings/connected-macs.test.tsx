@@ -10,12 +10,36 @@ declare const window: HappyWindow;
 
 afterEach(cleanup);
 
-function settings() {
+function settings(pairingCode: string | null = null) {
   const access = {
+    pairingCode,
+    createPairingCode: vi.fn().mockResolvedValue(true),
+    hideCode: vi.fn(),
     macs: [
-      { generation: 1, activatedAt: 12345, current: false, hasCurrentKey: false },
-      { generation: 2, activatedAt: 23456, current: true, hasCurrentKey: false },
-      { generation: 3, activatedAt: 34567, current: false, hasCurrentKey: false },
+      {
+        generation: 1,
+        activatedAt: 12345,
+        lastSyncedAt: null,
+        incomplete: true,
+        current: false,
+        hasCurrentKey: false,
+      },
+      {
+        generation: 2,
+        activatedAt: 23456,
+        lastSyncedAt: 78901,
+        incomplete: false,
+        current: true,
+        hasCurrentKey: false,
+      },
+      {
+        generation: 3,
+        activatedAt: 34567,
+        lastSyncedAt: 78901,
+        incomplete: false,
+        current: false,
+        hasCurrentKey: false,
+      },
     ],
     forgetMac: vi.fn().mockResolvedValue(true),
     refreshMacs: vi.fn(),
@@ -34,6 +58,25 @@ function settings() {
   );
   return access;
 }
+
+test("Connected Macs shows upload coverage and creates a separate pairing code", async () => {
+  const access = settings();
+  expect(screen.getAllByRole("heading", { name: "Connected Macs" })).toHaveLength(1);
+  expect(screen.getByText("Incomplete · No usage uploaded")).toBeDefined();
+  expect(screen.getAllByText(/Last upload/)).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "Add a Mac" }));
+  await waitFor(() => expect(access.createPairingCode).toHaveBeenCalledOnce());
+  expect(access.replaceRecoveryKey).not.toHaveBeenCalled();
+  expect(access.forgetMac).not.toHaveBeenCalled();
+});
+
+test("pairing instructions explain the one-use code and allow immediate hiding", () => {
+  const access = settings("X".repeat(24));
+  expect(screen.getByText(/within five minutes/)).toBeDefined();
+  expect(screen.getByLabelText("Pairing code")).toBeDefined();
+  fireEvent.click(screen.getByRole("button", { name: "Hide pairing code" }));
+  expect(access.hideCode).toHaveBeenCalledOnce();
+});
 
 test("a Mac can only forget another Mac after confirmation", async () => {
   const access = settings();

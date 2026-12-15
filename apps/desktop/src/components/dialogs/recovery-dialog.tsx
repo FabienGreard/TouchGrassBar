@@ -17,18 +17,18 @@ import {
 import { normalizeTouchGrassId } from "./add-tokenmaxxer";
 
 type ProfileRecoveryCredentials = {
-  mode: "add" | "recover";
   recoveryKey: string;
   touchGrassId: string;
 };
 
-const accessOptions = {
-  add: { label: "Add this Mac", detail: "Keep other Macs connected" },
-  recover: { label: "Recover Profile", detail: "Sign out all other Macs" },
+type MacPairing = {
+  pairingCode: string;
+  touchGrassId: string;
 };
 
 type RecoveryDialogProps = {
   currentId?: string | undefined;
+  onConnect?: ((credentials: MacPairing) => boolean | Promise<boolean>) | undefined;
   onOpenChange: (open: boolean) => void;
   onRecover: (credentials: ProfileRecoveryCredentials) => boolean | Promise<boolean>;
   open: boolean;
@@ -37,44 +37,46 @@ type RecoveryDialogProps = {
 
 function RecoveryDialog({
   currentId,
+  onConnect,
   onOpenChange,
   onRecover,
   open,
   portalContainer = null,
 }: RecoveryDialogProps) {
   const [touchGrassId, setTouchGrassId] = useState("");
-  const [recoveryKey, setRecoveryKey] = useState("");
-  const [mode, setMode] = useState<ProfileRecoveryCredentials["mode"]>("add");
+  const [credential, setCredential] = useState("");
+  const [useRecovery, setUseRecovery] = useState(false);
+  const connect = useRecovery ? undefined : onConnect;
   const [step, setStep] = useState<"enter" | "review" | "submitting" | "failed">("enter");
   const touchGrassIdInputId = useId();
-  const recoveryKeyInputId = useId();
+  const credentialInputId = useId();
   const warningId = useId();
-  const recoveryKeyInput = useRef<HTMLInputElement>(null);
+  const credentialInput = useRef<HTMLInputElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const submitting = step === "submitting";
-  const reviewing = step === "review" || submitting;
+  const reviewing = !connect && (step === "review" || submitting);
+  const normalizedId = normalizeTouchGrassId(touchGrassId);
+  const ready = Boolean(credential.trim()) && (!connect || Boolean(normalizedId));
 
   function close() {
     setTouchGrassId("");
-    setRecoveryKey("");
+    setCredential("");
     setStep("enter");
-    setMode("add");
+    setUseRecovery(false);
     onOpenChange(false);
   }
 
   async function submit() {
-    if (submitting || !recoveryKey.trim()) return;
-    if (!reviewing) {
+    if (submitting || !ready) return;
+    if (!connect && !reviewing) {
       setStep("review");
       return;
     }
     setStep("submitting");
     try {
-      const recovered = await onRecover({
-        mode,
-        recoveryKey: recoveryKey.trim(),
-        touchGrassId: normalizeTouchGrassId(touchGrassId),
-      });
+      const recovered = connect
+        ? await connect({ pairingCode: credential.trim(), touchGrassId: normalizedId })
+        : await onRecover({ recoveryKey: credential.trim(), touchGrassId: normalizedId });
       if (recovered) close();
       else setStep("failed");
     } catch {
@@ -96,7 +98,7 @@ function RecoveryDialog({
           event.preventDefault();
           opener.current =
             document.activeElement instanceof HTMLElement ? document.activeElement : null;
-          focusAndSelectRecoveryInput(recoveryKeyInput.current);
+          focusAndSelectRecoveryInput(credentialInput.current);
         }}
         onCloseAutoFocus={(event) => {
           event.preventDefault();
@@ -112,17 +114,19 @@ function RecoveryDialog({
       >
         <div className="relative px-8 text-center">
           <DialogTitle className="m-0 text-[14px] font-bold">
-            Use your Profile on this Mac
+            {connect ? "Add this Mac" : "Recover your Profile"}
           </DialogTitle>
           <DialogDescription className="mt-1 mb-0 text-[10px] leading-4 text-pearl-muted contrast-more:text-pearl-ink">
-            {reviewing
-              ? "Choose which Macs can sync this Profile."
-              : "If you forgot your TouchGrass ID, leave it blank."}
+            {connect
+              ? "Keep your other Macs connected to this Profile."
+              : reviewing
+                ? "Check what will change before you confirm."
+                : "If you forgot your TouchGrass ID, leave it blank."}
           </DialogDescription>
           <span className="absolute -top-1 -right-1 text-[16px]">
             <DialogClose asChild>
               <Button
-                aria-label="Close recovery dialog"
+                aria-label={connect ? "Close pairing dialog" : "Close recovery dialog"}
                 disabled={submitting}
                 size="icon"
                 type="button"
@@ -142,99 +146,71 @@ function RecoveryDialog({
           }}
         >
           {reviewing ? (
-            <>
-              <fieldset disabled={submitting} className="m-0 grid gap-2 border-0 p-0">
-                <legend className="sr-only">Profile access</legend>
-                {(["add", "recover"] as const).map((option) => (
-                  <label
-                    key={option}
-                    className="flex items-start gap-2 rounded-[10px] border border-sheet-line bg-white/52 px-3 py-2 has-checked:border-pearl-focus"
-                  >
-                    <input
-                      aria-describedby={`${warningId}-${option}`}
-                      aria-labelledby={`${warningId}-${option}-label`}
-                      autoFocus={mode === option}
-                      checked={mode === option}
-                      className="accent-action mt-0.5"
-                      name="access"
-                      onChange={() => setMode(option)}
-                      type="radio"
-                    />
-                    <strong id={`${warningId}-${option}-label`}>
-                      {accessOptions[option].label}
-                    </strong>
-                    <span
-                      className="ml-auto text-pearl-muted contrast-more:text-pearl-ink"
-                      id={`${warningId}-${option}`}
-                    >
-                      {accessOptions[option].detail}
-                    </span>
-                  </label>
-                ))}
-              </fieldset>
-              <div
-                aria-live="polite"
-                className="rounded-[10px] border border-[#d7bd83] bg-[#fff4d9] px-3 py-2 text-[#4f3912]"
-                id={warningId}
-              >
-                {currentId && currentId !== normalizeTouchGrassId(touchGrassId) ? (
-                  <p className="mt-0 mb-1 font-semibold">
-                    Save the key for {currentId} before you switch Profiles on this Mac.
-                  </p>
-                ) : null}
-                <p className="m-0">
-                  {mode === "add"
-                    ? "Other trusted Macs stay connected and can send pending uploads."
-                    : "All other Macs will sign out. They cannot send pending uploads. Usage can be partial if some data never reached the server."}
+            <div
+              aria-live="polite"
+              className="rounded-[10px] border border-[#d7bd83] bg-[#fff4d9] px-3 py-2 text-[#4f3912]"
+              id={warningId}
+            >
+              {currentId && currentId !== normalizedId ? (
+                <p className="mt-0 mb-1 font-semibold">
+                  Save the key for {currentId} before you switch Profiles on this Mac.
                 </p>
-                <p className="mt-1 mb-0">
-                  You keep synced usage and My Tokenmaxxers. Connect Claude and Codex accounts on
-                  this Mac.
-                </p>
-                <p className="mt-1 mb-0 font-semibold">
-                  This replaces your key. Save the new Recovery Key from Settings → Profile on this
-                  Mac.
-                </p>
-              </div>
-            </>
+              ) : null}
+              <p className="m-0">
+                All other Macs will sign out. They cannot send pending uploads. Usage can be partial
+                if some data never reached the server.
+              </p>
+              <p className="mt-1 mb-0">
+                You keep synced usage and My Tokenmaxxers. Connect Claude and Codex accounts on this
+                Mac.
+              </p>
+              <p className="mt-1 mb-0 font-semibold">
+                This replaces your key. Save the new Recovery Key from Settings → Profile on this
+                Mac.
+              </p>
+            </div>
           ) : (
             <>
               <div>
-                <label className="block font-semibold" htmlFor={recoveryKeyInputId}>
-                  Recovery Key
+                <label className="block font-semibold" htmlFor={credentialInputId}>
+                  {connect ? "Pairing code" : "Recovery Key"}
                 </label>
                 <Input
-                  aria-describedby={`${recoveryKeyInputId}-help`}
+                  aria-describedby={`${credentialInputId}-help`}
                   autoComplete="off"
-                  autoFocus={recoveryKey.length > 0}
+                  autoFocus={credential.length > 0}
+                  disabled={submitting}
                   className="mt-1 font-mono tracking-[0.06em]"
-                  id={recoveryKeyInputId}
+                  id={credentialInputId}
                   onChange={(event) => {
-                    setRecoveryKey(event.target.value);
+                    setCredential(event.target.value);
                     setStep("enter");
                   }}
                   onFocus={(event) => event.currentTarget.select()}
-                  placeholder={RECOVERY_KEY_PLACEHOLDER}
-                  ref={recoveryKeyInput}
+                  placeholder={connect ? "24 characters" : RECOVERY_KEY_PLACEHOLDER}
+                  ref={credentialInput}
                   required
                   spellCheck={false}
                   type="password"
-                  value={recoveryKey}
+                  value={credential}
                 />
                 <p
                   className="mt-1 mb-0 text-pearl-muted contrast-more:text-pearl-ink"
-                  id={`${recoveryKeyInputId}-help`}
+                  id={`${credentialInputId}-help`}
                 >
-                  On a trusted Mac, open Settings → Profile to view or replace the key. Without a
-                  trusted Mac or the current key, you cannot recover this Profile.
+                  {connect
+                    ? "On a trusted Mac, open Settings → Profile and select Add a Mac. The code works once and expires in five minutes."
+                    : "On a trusted Mac, open Settings → Profile to view or replace the key. Without a trusted Mac or the current key, you cannot recover this Profile."}
                 </p>
               </div>
               <div>
                 <label className="block font-semibold" htmlFor={touchGrassIdInputId}>
-                  TouchGrass ID (optional)
+                  {connect ? "TouchGrass ID" : "TouchGrass ID (optional)"}
                 </label>
                 <Input
-                  aria-describedby={`${touchGrassIdInputId}-help`}
+                  aria-describedby={connect ? undefined : `${touchGrassIdInputId}-help`}
+                  disabled={submitting}
+                  required={Boolean(connect)}
                   autoComplete="off"
                   className="mt-1 font-mono tracking-[0.06em] uppercase"
                   id={touchGrassIdInputId}
@@ -247,17 +223,38 @@ function RecoveryDialog({
                   spellCheck={false}
                   value={touchGrassId}
                 />
-                <p
-                  className="mt-1 mb-0 text-pearl-muted contrast-more:text-pearl-ink"
-                  id={`${touchGrassIdInputId}-help`}
-                >
-                  An older key may require the ID. Find it in Settings → Profile or ask someone who
-                  added you to My Tokenmaxxers.
-                </p>
+                {!connect ? (
+                  <p
+                    className="mt-1 mb-0 text-pearl-muted contrast-more:text-pearl-ink"
+                    id={`${touchGrassIdInputId}-help`}
+                  >
+                    An older key may require the ID. Find it in Settings → Profile or ask someone
+                    who added you to My Tokenmaxxers.
+                  </p>
+                ) : null}
               </div>
+              {onConnect ? (
+                <Button
+                  className="justify-self-start"
+                  disabled={submitting}
+                  onClick={() => {
+                    setCredential("");
+                    setStep("enter");
+                    setUseRecovery(!useRecovery);
+                    focusAndSelectRecoveryInput(credentialInput.current);
+                  }}
+                  type="button"
+                  size="link"
+                  variant="link"
+                >
+                  {connect ? "Use a Recovery Key" : "Use a pairing code"}
+                </Button>
+              ) : null}
               {step === "failed" ? (
-                <p className="m-0 font-semibold" role="alert">
-                  Could not connect this Mac. Check the key and ID, then try again.
+                <p className="m-0 font-semibold" role={connect ? "status" : "alert"}>
+                  {connect
+                    ? "Could not add this Mac. Check the ID and code. Pairing codes expire after five minutes."
+                    : "Could not connect this Mac. Check the key and ID, then try again."}
                 </p>
               ) : null}
             </>
@@ -266,6 +263,8 @@ function RecoveryDialog({
           <div className="flex justify-end gap-2">
             {reviewing ? (
               <Button
+                autoFocus
+                aria-describedby={warningId}
                 className="mr-auto"
                 disabled={submitting}
                 onClick={() => setStep("enter")}
@@ -282,10 +281,16 @@ function RecoveryDialog({
             </DialogClose>
             <Button
               aria-describedby={reviewing ? warningId : undefined}
-              disabled={submitting || !recoveryKey.trim()}
+              disabled={submitting || !ready}
               type="submit"
             >
-              {submitting ? "Connecting…" : reviewing ? accessOptions[mode].label : "Continue"}
+              {submitting
+                ? "Connecting…"
+                : connect
+                  ? "Add this Mac"
+                  : reviewing
+                    ? "Recover Profile"
+                    : "Continue"}
             </Button>
           </div>
         </form>
@@ -295,4 +300,4 @@ function RecoveryDialog({
 }
 
 export { RecoveryDialog };
-export type { ProfileRecoveryCredentials, RecoveryDialogProps };
+export type { MacPairing, ProfileRecoveryCredentials, RecoveryDialogProps };

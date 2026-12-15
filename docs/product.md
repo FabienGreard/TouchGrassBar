@@ -66,17 +66,19 @@ A full provider observation is required to initialize a Quota Snapshot. A sparse
 
 Observed Usage records three independent facts: its evidence basis is provider-reported or locally derived; its coverage is complete or partial; and current-day availability is current, stale, or unavailable. A period is mixed when its selected Ranking Days use both evidence bases. Complete means the selected evidence proves its declared provider scope and supported token categories through the observation time. Any known gap makes it partial. Partial Observed Tokens still contribute their known value to Token Score, with no imputation. Missing usage is unavailable, never zero or estimated. Completed historical days remain available with their recorded coverage rather than becoming stale with age.
 
-For each provider and UTC day, TouchGrassBar compares the account total with validated local usage. It uses the larger count. The account total wins a tie. A smaller or missing account bucket cannot erase a larger known count. If the available evidence covers only part of the day, the app marks the count as partial. If neither source has valid evidence, the day is unavailable.
+The default account stays connected after an update. In **Settings → Providers**, select **Add Codex account** or **Add Claude account**. Select a separate folder where the coding tool is already signed in. Use `CODEX_HOME` for Codex or `CLAUDE_CONFIG_DIR` for Claude. Cancel to leave all accounts unchanged. Disconnecting an account stops its refresh and keeps its history. The coding tool stays signed in.
 
-Connect your Claude and Codex accounts on each Mac. When you change provider configurations on a Mac, TouchGrassBar keeps known usage in its local cache. It uses Claude message IDs and Codex session IDs to identify copies. These IDs stay on that Mac. A provider account report alone cannot establish that two accounts have separate histories.
+Settings shows the last known quota and any failure for each account. The panel shows the first connected account's quota. A quota reset leaves recorded usage unchanged.
+
+TouchGrassBar counts each distinct piece of local work once across accounts and Macs. It also keeps the largest reported daily total for each identified account. It compares the sum of account totals with the local total and the accepted snapshots. The largest proved total wins. When the overlap is unknown, the result can be low. Incomplete data stays visible. Missing data never proves zero usage.
 
 Copied Codex history uses one trusted parent and the last safe parent snapshot at or before the fork. TouchGrassBar subtracts that snapshot per token category. Missing, ambiguous, cyclic, or unstable lineage contributes no local tokens and makes local coverage partial.
 
 Local Codex accounting uses cumulative deltas. It does not add cached-input or reasoning subsets again. The pricing tier uses the input size of each request. Claude sums input, cache-creation input, cache-read input, and output. Thinking is already included in Claude output. Claude groups message copies across main and subagent transcripts before it calculates totals. Superseded copies do not contribute. An incomplete message keeps only its proved lower bound and is partial. Unknown schemas fail closed as partial or unavailable.
 
-A newer Usage Snapshot can correct a synchronized value only with evidence for the change. A missing file or a later account refresh cannot establish a decrease. The server updates the daily total and ranking together.
+Each Mac sends revisions of its own Usage Snapshots. A decrease requires an explicit correction. Missing logs and older reports cannot erase known usage. When Claude replaces a message, the old message stays excluded on replay.
 
-Usage uploads contain daily totals, evidence basis, coverage, observation time, revision, correction information and available API-Equivalent Cost. On the day you connect a Mac, a provider report can include the cumulative daily count to identify overlap. Provider credentials, account IDs, raw activity and paths stay on the Mac.
+Usage synchronization includes Daily Usage Aggregates and private Usage Contributions. The latter use a digest for one Profile, provider and UTC day. Public scores show provider and Combined totals. Raw logs, provider identifiers, credentials and file paths stay on the Mac.
 
 When a supported native operation fails, TouchGrassBar sends a bounded
 Failure Report for private support access. It contains defined error codes,
@@ -95,7 +97,7 @@ Provider detection, Quota Snapshots, local usage history, and API-Equivalent Cos
 
 Offline operation is temporary local-first behavior, not a private Profile mode. Pending Daily Usage Aggregates synchronize after connectivity returns and only while the Mac remains connected to the Profile.
 
-TouchGrassBar retains 60 UTC Ranking Days of sanitized aggregate history for corrections, trends, and synchronization. Its provider-private cost-detail indexes retain only the current UTC Ranking Day and the preceding 29 days. A pricing-manifest update reprices retained details without changing Observed Tokens. Creating a Profile queues only the approved 30-day backfill. Each Mac keeps its own queue. Adding a Mac leaves the other queues in place. A disconnected Mac cannot upload its queue. Its local history stays on that Mac.
+TouchGrassBar retains 60 UTC Ranking Days of sanitized aggregate history for corrections, trends, and synchronization. Its provider-private cost-detail indexes retain only the current UTC Ranking Day and the preceding 29 days. A pricing-manifest update reprices retained details without changing Observed Tokens. Creating a Profile queues only the approved 30-day backfill. Each Mac keeps pending uploads until delivery or revocation, even after 60 days. Adding a Mac leaves the other queues in place. A disconnected Mac cannot upload its queue. Its local history stays on that Mac.
 
 ## Public by design
 
@@ -109,12 +111,23 @@ TouchGrassBar creates a Profile without asking for an email address, social logi
 
 Install TouchGrassBar on each supported Mac. Use the same Profile to build up your Doomerboard score across your Macs. Provider credentials, Quota, settings and local charts stay on each Mac.
 
-1. Open **Settings → Profile**. Save the TouchGrass ID and Recovery Key in a password manager you can open on another Mac.
-2. On the new Mac, select **I have a Profile** during setup or **Enter Recovery Key** in Profile Settings. Enter the current key. If you forgot the ID, leave it blank. An older key can require the ID until you open Profile Settings online on a trusted Mac. You can also ask someone who added you to My Tokenmaxxers for your public ID.
-3. Select **Add this Mac** to keep the other Macs connected. Select **Recover Profile** to end all previous sessions. Check the effect on pending uploads before you confirm.
-4. Save the new Recovery Key from Profile Settings on this Mac. The previous key no longer works. Connect Claude and Codex locally.
+Open **Settings → Profile**. Save your TouchGrass ID and Recovery Key in a password manager you can open on another Mac.
 
-To disconnect one Mac, open **Settings → Profile → Connected Macs** on another trusted Mac. Check the Mac number and connection time. Select **Forget Mac** and confirm. Save the replacement key. Other trusted Macs can continue to sync.
+### Add a Mac
+
+1. On a connected Mac, open **Settings → Profile → Connected Macs**. Select **Add a Mac**.
+2. On the new Mac, select **I have a Profile** during setup. Enter your TouchGrass ID and the pairing code within five minutes. Select **Add this Mac**. The code works once.
+3. Connect Claude and Codex accounts on the new Mac. Pairing keeps the other sessions and their pending uploads. Your Recovery Key stays on the Mac that holds it.
+
+### Forget a Mac
+
+To disconnect one Mac, open **Settings → Profile → Connected Macs** on another trusted Mac. Check the Mac number, connection time and last upload. Select **Forget Mac** and confirm. Save the replacement key. Other trusted Macs can continue to sync.
+
+### Recover a Profile
+
+On the new Mac, select **I have a Profile → Use a Recovery Key** during setup or **Enter Recovery Key** in Profile Settings. Enter the current key. If you forgot the ID, leave it blank. An older key can require the ID until you open Profile Settings online on a trusted Mac. You can also ask someone who added you to My Tokenmaxxers for your public ID.
+
+Select **Recover Profile** to end all previous sessions. Check the effect on pending uploads before you confirm. Save the new Recovery Key from Profile Settings on this Mac. The previous key no longer works.
 
 If you lose the key, select **Replace key** on a trusted Mac. If you lose all trusted Macs and the current key, you cannot recover the Profile. A public TouchGrass ID or Display Name cannot prove ownership.
 
@@ -128,7 +141,6 @@ Recovery keeps your TouchGrass ID, Display Name, My Tokenmaxxers, Doomerboard id
 - Business-to-business administration or reporting
 - Private accounts or a ranking visibility setting
 - Email, social-login, or user-selected-password onboarding
-- Concurrent synchronization from multiple Macs
 - Web Doomerboards, public profile pages, or browser-based account management
 - Evaluating the quality, value, or content of a Tokenmaxxer's work
 - Ranking by price, subscription tier, quota percentage, or a normalized productivity score

@@ -1,8 +1,8 @@
 use crate::diagnostics::{ParserReason, PricingReason, Provider};
-use crate::providers::failure_capture;
+use crate::providers::{contributions, failure_capture};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -48,7 +48,7 @@ const PREFIX_ANCHOR_SAMPLE_BYTES: u64 = 1_024;
 const REPRICE_ROWS_PER_PASS: usize = 256;
 const MIN_REVIEWED_CODEX_CLI_MINOR: u16 = 130;
 const MAX_REVIEWED_CODEX_CLI_MINOR: u16 = 153;
-const ROLLOUT_PARSER_VERSION: i64 = 26;
+const ROLLOUT_PARSER_VERSION: i64 = 27;
 
 fn read_scan_context(
     connection: &Connection,
@@ -83,7 +83,7 @@ fn capture_scan_context(connection: &Connection, today: Date, status: UsageScanS
 const REQUIRED_PARENT_PROBE_ORDER_VERSION: u8 = 2;
 const UNKNOWN_MODEL: &str = "__unknown__";
 pub(crate) const USAGE_INDEX_SCHEMA_MODULE: &str = "codex-usage-index";
-pub(crate) const USAGE_INDEX_SCHEMA_VERSION: i64 = 11;
+pub(crate) const USAGE_INDEX_SCHEMA_VERSION: i64 = 12;
 
 #[derive(Clone, Copy)]
 struct ScanBudget {
@@ -169,6 +169,7 @@ pub(crate) struct CachedAccountUsageObservation {
     pub(crate) observed_at: OffsetDateTime,
 }
 
+#[cfg(test)]
 pub(crate) fn merge_cached_account_usage(
     cached: Option<CachedAccountUsageObservation>,
     observation: AccountUsageObservation,
@@ -186,13 +187,10 @@ pub(crate) fn merge_cached_account_usage(
     daily_tokens.retain(|day, _| (cutoff..=today).contains(day));
     observed_at_by_day.retain(|day, _| (cutoff..=today).contains(day));
     for (day, tokens) in observation.daily_tokens.range(cutoff..=today) {
-        // The account report cannot establish that a smaller bucket replaces
-        // the saved scope. Keep its known count and original observation time.
-        if daily_tokens.get(day).is_some_and(|known| known > tokens) {
-            continue;
+        if daily_tokens.get(day).is_none_or(|known| tokens >= known) {
+            daily_tokens.insert(*day, *tokens);
+            observed_at_by_day.insert(*day, observed_at);
         }
-        daily_tokens.insert(*day, *tokens);
-        observed_at_by_day.insert(*day, observed_at);
     }
     CachedAccountUsageObservation {
         observation: AccountUsageObservation { daily_tokens },
@@ -323,8 +321,18 @@ fn load_cached_account_usage_from_connection(
     })
 }
 
-pub(crate) fn store_cached_account_usage(
+#[cfg(test)]
+fn store_cached_account_usage(
     database_path: Option<&Path>,
+    observation: &AccountUsageObservation,
+    observed_at: OffsetDateTime,
+) -> Result<(), ()> {
+    store_account_usage(database_path, None, observation, observed_at)
+}
+
+pub(crate) fn store_account_usage(
+    database_path: Option<&Path>,
+    account_id: Option<&str>,
     observation: &AccountUsageObservation,
     observed_at: OffsetDateTime,
 ) -> Result<(), ()> {
@@ -352,6 +360,27 @@ pub(crate) fn store_cached_account_usage(
         })?;
     let observed_at = observed_at.format(&Rfc3339).map_err(|_| ())?;
     for (day, tokens) in observation.daily_tokens.range(cutoff..=today) {
+        let tokens = if let Some(id) = account_id.filter(|id| !id.is_empty()) {
+            let key = contributions::key("codex-account", *day, id);
+            contributions::record(&transaction, "codex", *day, &key, *tokens, true)?;
+            let (total, known) = transaction
+                .query_row(
+                    "SELECT SUM(tokens), MAX(tokens) FILTER (WHERE key = ?2)
+                     FROM usage_contributions WHERE provider='codex' AND day=?1 AND account=1",
+                    params![day.to_string(), key],
+                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+                )
+                .map_err(|_| ())?;
+            // A smaller report cannot confirm the saved count or its coverage.
+            if known > *tokens {
+                continue;
+            }
+            total
+        } else {
+            // An unassigned bucket can overlap any known account, including
+            // the complete account cache from an earlier version.
+            *tokens
+        };
         transaction
             .execute(
                 "INSERT INTO codex_account_usage_days(day, tokens, observed_at)
@@ -360,7 +389,7 @@ pub(crate) fn store_cached_account_usage(
                    tokens = excluded.tokens,
                    observed_at = excluded.observed_at
                  WHERE excluded.tokens >= codex_account_usage_days.tokens",
-                params![day.to_string(), to_i64(*tokens)?, &observed_at],
+                params![day.to_string(), to_i64(tokens)?, &observed_at],
             )
             .map_err(|error| {
                 failure_capture::database_failure_with_error(
@@ -1090,6 +1119,7 @@ pub(crate) struct LocalUsageObservation {
     latest_pending_modified_at: Option<OffsetDateTime>,
     latest_incomplete_modified_at: Option<OffsetDateTime>,
     incomplete_days: BTreeSet<Date>,
+    multiple_account_days: BTreeSet<Date>,
     scan_scope_known: bool,
 }
 
@@ -1123,6 +1153,7 @@ impl Default for LocalUsageObservation {
             latest_pending_modified_at: None,
             latest_incomplete_modified_at: None,
             incomplete_days: BTreeSet::new(),
+            multiple_account_days: BTreeSet::new(),
             scan_scope_known: false,
         }
     }
@@ -2524,12 +2555,6 @@ fn filename_matches_required_parent(path: &Path, required_parent_ids: &BTreeSet<
         .any(|parent_id| stem.ends_with(parent_id))
 }
 
-fn codex_data_home() -> Option<PathBuf> {
-    env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
-}
-
 #[derive(Clone, Debug)]
 struct FileCursor {
     identity: String,
@@ -2832,6 +2857,7 @@ struct FastTurnIndex<'a> {
 }
 
 struct IndexedLineOutput<'a> {
+    work: &'a mut Vec<(Date, String, u64)>,
     rows: &'a mut BTreeMap<ModelDayKey, ModelDayDelta>,
     snapshots: &'a mut Vec<TokenSnapshot>,
 }
@@ -3048,6 +3074,11 @@ fn process_index_line_inner(
                         PricingMode::Standard
                     },
                 )?;
+                output.work.push((
+                    day,
+                    contributions::key("codex-response", day, record.response_id()),
+                    outcome.tokens.total,
+                ));
                 Ok(())
             })();
             if result.is_err() {
@@ -3374,7 +3405,20 @@ fn process_index_line_inner(
                 last.unwrap_or(delta).input,
                 pricing_mode,
             ) {
-                Ok(()) => true,
+                Ok(()) => {
+                    if delta.total > 0
+                        && let Some(source) = state.leaf_session_id.as_deref().or(pricing_turn_id)
+                    {
+                        let identity =
+                            format!("{source}\0{snapshot_timestamp_ns}\0{}", raw_current.total);
+                        output.work.push((
+                            day,
+                            contributions::key("codex-legacy", day, &identity),
+                            delta.total,
+                        ));
+                    }
+                    true
+                }
                 Err(()) => {
                     mark_model_day_incomplete(
                         output.rows,
@@ -3499,6 +3543,7 @@ fn ensure_index_schema(
     }
 
     let transaction = connection.transaction().map_err(|_| ())?;
+    contributions::install_schema(&transaction).map_err(|_| ())?;
     if source_version == 6 {
         transaction
             .execute_batch(
@@ -3719,6 +3764,14 @@ fn ensure_index_schema(
                priced_observed_through TEXT,
                pricing_fingerprint TEXT,
                PRIMARY KEY (path, day),
+               FOREIGN KEY(path) REFERENCES codex_usage_files(path) ON DELETE CASCADE
+             );
+             CREATE TABLE IF NOT EXISTS codex_usage_file_work (
+               path TEXT NOT NULL,
+               day TEXT NOT NULL,
+               key TEXT NOT NULL,
+               tokens INTEGER NOT NULL,
+               PRIMARY KEY(path, day, key),
                FOREIGN KEY(path) REFERENCES codex_usage_files(path) ON DELETE CASCADE
              );
              CREATE TABLE IF NOT EXISTS codex_usage_file_turns (
@@ -4569,6 +4622,7 @@ fn reset_file(connection: &Connection, path: &str) -> Result<(), ()> {
 }
 
 struct FileProgressCommit {
+    work: Vec<(Date, String, u64)>,
     turn_days: BTreeSet<(String, Date)>,
     rows: BTreeMap<ModelDayKey, ModelDayDelta>,
     snapshots: Vec<TokenSnapshot>,
@@ -4583,6 +4637,7 @@ fn commit_file_progress(
     commit: FileProgressCommit,
 ) -> Result<(), ()> {
     let FileProgressCommit {
+        work,
         turn_days,
         rows,
         snapshots,
@@ -4771,6 +4826,9 @@ fn commit_file_progress(
         })?;
     if replace_existing_usage {
         transaction
+            .execute("DELETE FROM codex_usage_file_work WHERE path = ?1", [path])
+            .map_err(|_| ())?;
+        transaction
             .execute(
                 "DELETE FROM codex_usage_file_model_hours WHERE path = ?1",
                 [path],
@@ -4806,6 +4864,32 @@ fn commit_file_progress(
                     &error,
                 )
             })?;
+    }
+    if !rows.is_empty() {
+        let mut insert = transaction
+            .prepare_cached(
+                "INSERT INTO codex_usage_file_work(path, day, key, tokens)
+             VALUES (?1,?2,?3,?4)
+             ON CONFLICT(path, day, key) DO UPDATE SET tokens=MAX(tokens, excluded.tokens)",
+            )
+            .map_err(|_| ())?;
+        for (day, key, tokens) in work {
+            insert
+                .execute(params![path, day.to_string(), key, tokens])
+                .map_err(|_| ())?;
+        }
+    }
+    // A resumed child can claim work only after its parent boundary is known.
+    if cursor.accounting_ready && !cursor.parser_state.exclude_usage {
+        transaction
+            .execute(
+                "INSERT INTO usage_contributions(provider, day, key, tokens, account)
+             SELECT 'codex', day, key, tokens, 0 FROM codex_usage_file_work WHERE path = ?1
+             ON CONFLICT(provider, day, key) DO UPDATE SET tokens=excluded.tokens, pending=1
+             WHERE excluded.tokens > usage_contributions.tokens",
+                [path],
+            )
+            .map_err(|_| ())?;
     }
     for snapshot in snapshots {
         transaction
@@ -5256,6 +5340,9 @@ fn reset_dependent_accounting(
 ) -> Result<(), ()> {
     let transaction = connection.unchecked_transaction().map_err(|_| ())?;
     transaction
+        .execute("DELETE FROM codex_usage_file_work WHERE path = ?1", [path])
+        .map_err(|_| ())?;
+    transaction
         .execute(
             "DELETE FROM codex_usage_file_model_hours WHERE path = ?1",
             [path],
@@ -5494,6 +5581,7 @@ fn index_file(
     let mut rows = BTreeMap::new();
     let mut turn_ids = BTreeSet::new();
     let mut snapshots = Vec::new();
+    let mut work = Vec::new();
     let mut replace_existing_usage = false;
     let mut parser_complete =
         !cursor.completion_state.has_parser_error() && !cursor.parser_state.parser_error_seen;
@@ -5562,6 +5650,7 @@ fn index_file(
             let record_ordinal = cursor.parser_state.record_ordinal;
             let line_starts_file = cursor.parsed_offset == 0;
             let mut output = IndexedLineOutput {
+                work: &mut work,
                 rows: &mut rows,
                 snapshots: &mut snapshots,
             };
@@ -5836,6 +5925,7 @@ fn index_file(
         &path_value,
         &cursor,
         FileProgressCommit {
+            work,
             turn_days: turn_ids,
             rows,
             snapshots,
@@ -5846,22 +5936,63 @@ fn index_file(
     Ok(cursor.completion_state.is_terminal() || is_deferred)
 }
 
-// A session can appear in more than one provider home. Use one whole
-// copy per UTC day for totals, prices, models and hours. Older rollouts
-// without a session ID have no proof of overlap.
-const SELECTED_FILE_DAYS: &str = "
-    WITH ranked AS (
-        SELECT d.*, f.completion_state, ROW_NUMBER() OVER (
-            PARTITION BY d.day, f.leaf_session_id,
-                         CASE WHEN f.leaf_session_id IS NULL THEN d.path END
-            ORDER BY d.observed_tokens DESC, f.completion_state = 'missing',
-                     d.priced_tokens DESC, d.path
-        ) AS position
-        FROM codex_usage_file_days d
-        JOIN codex_usage_files f ON f.path = d.path
-        WHERE f.parser_version = ?1 AND f.accounting_ready = 1
-          AND f.usage_excluded = 0 AND d.day BETWEEN ?2 AND ?3
-    ), selected AS (SELECT * FROM ranked WHERE position = 1)";
+#[derive(Clone, Copy)]
+struct CopiedWork {
+    duplicated: u64,
+    file_total: u64,
+}
+
+type CopiesByDay = BTreeMap<Date, BTreeMap<String, CopiedWork>>;
+
+// Retain the largest observation of each response. File paths only break ties
+// locally and never become the identity of the response.
+fn copied_work(connection: &Connection, cutoff: Date, today: Date) -> Result<CopiesByDay, ()> {
+    let mut statement = connection
+        .prepare_cached(
+            "WITH ranked AS (
+             SELECT w.day, w.path, w.tokens, ROW_NUMBER() OVER (
+                 PARTITION BY w.day, w.key ORDER BY w.tokens DESC, f.completion_state = 'missing', w.path
+             ) AS occurrence
+             FROM codex_usage_file_work w JOIN codex_usage_files f ON f.path = w.path
+             WHERE f.parser_version = ?1 AND f.accounting_ready = 1
+               AND f.usage_excluded = 0 AND w.day BETWEEN ?2 AND ?3
+         )
+         SELECT r.day, r.path, SUM(r.tokens), d.observed_tokens
+         FROM ranked r JOIN codex_usage_file_days d USING(day, path)
+         WHERE r.occurrence > 1 GROUP BY r.day, r.path",
+        )
+        .map_err(|_| ())?;
+    let mut result = CopiesByDay::new();
+    let mut rows = statement
+        .query(params![
+            ROLLOUT_PARSER_VERSION,
+            cutoff.to_string(),
+            today.to_string()
+        ])
+        .map_err(|_| ())?;
+    while let Some(row) = rows.next().map_err(|_| ())? {
+        let day = parse_ranking_day(&row.get::<_, String>(0).map_err(|_| ())?)?;
+        result.entry(day).or_default().insert(
+            row.get(1).map_err(|_| ())?,
+            CopiedWork {
+                duplicated: row.get(2).map_err(|_| ())?,
+                file_total: row.get(3).map_err(|_| ())?,
+            },
+        );
+    }
+    Ok(result)
+}
+
+// A work key has no model or hour. A full copy can be dropped, and a single
+// bucket can be reduced exactly. Never split a partial copy across buckets.
+fn distinct_bucket(copies: &CopiesByDay, day: Date, path: &str, tokens: u64) -> Option<u64> {
+    match copies.get(&day).and_then(|files| files.get(path)) {
+        None => Some(tokens),
+        Some(copy) if copy.duplicated == copy.file_total => Some(0),
+        Some(copy) if tokens == copy.file_total => tokens.checked_sub(copy.duplicated),
+        Some(_) => None,
+    }
+}
 
 fn read_indexed_usage(
     connection: &Connection,
@@ -5875,17 +6006,18 @@ fn read_indexed_usage(
         i64::try_from(cutoff.midnight().assume_utc().unix_timestamp_nanos()).map_err(|_| ())?;
     let mut stored_pricing_bases = BTreeMap::<Date, Option<String>>::new();
     let mut basis_statement = connection
-        .prepare(&format!(
-            "{SELECTED_FILE_DAYS}
-             SELECT d.day,
+        .prepare(
+            "SELECT d.day,
                     CASE WHEN COUNT(*) = COUNT(d.pricing_basis)
                                   AND COUNT(DISTINCT d.pricing_basis) = 1
                          THEN MIN(d.pricing_basis) END
              FROM codex_usage_file_model_days d
-             JOIN selected USING (path, day)
-             WHERE d.complete = 1 AND d.cost_usd IS NOT NULL
+             JOIN codex_usage_files f ON f.path = d.path
+             WHERE f.parser_version = ?1 AND f.accounting_ready = 1
+               AND f.usage_excluded = 0 AND d.day >= ?2 AND d.day <= ?3
+               AND d.complete = 1 AND d.cost_usd IS NOT NULL
              GROUP BY d.day ORDER BY d.day",
-        ))
+        )
         .map_err(|_| ())?;
     for row in basis_statement
         .query_map(
@@ -5903,20 +6035,22 @@ fn read_indexed_usage(
     }
     drop(basis_statement);
     let mut statement = connection
-        .prepare(&format!(
-            "{SELECTED_FILE_DAYS}
-             SELECT d.day, SUM(d.observed_tokens),
+        .prepare(
+            "SELECT d.day, SUM(d.observed_tokens),
                     SUM(d.priced_tokens),
                     SUM(d.cost_usd),
-                    MIN(CASE WHEN d.completion_state IN ('complete', 'deferred', 'missing')
+                    MIN(CASE WHEN f.completion_state IN ('complete', 'deferred', 'missing')
                                       AND d.complete = 1
                              THEN 1 ELSE 0 END),
                     MAX(d.observed_through),
                     MAX(d.priced_observed_through),
-                    MAX(d.completion_state = 'missing')
-             FROM selected d
+                    MAX(f.completion_state = 'missing')
+             FROM codex_usage_file_days d
+             JOIN codex_usage_files f ON f.path = d.path
+             WHERE f.parser_version = ?1 AND f.accounting_ready = 1
+               AND f.usage_excluded = 0 AND d.day >= ?2 AND d.day <= ?3
              GROUP BY d.day ORDER BY d.day",
-        ))
+        )
         .map_err(|_| ())?;
     let mut incomplete_days = BTreeSet::new();
     let mut rows = statement
@@ -5974,6 +6108,24 @@ fn read_indexed_usage(
         .map_err(|_| ())?
         .collect::<Result<BTreeMap<_, _>, _>>()
         .map_err(|_| ())?;
+    let copies = copied_work(connection, cutoff, today)?;
+    for (day, files) in &copies {
+        if let Some(detail) = rows.get_mut(day) {
+            let duplicates = files
+                .values()
+                .try_fold(0_u64, |sum, copy| sum.checked_add(copy.duplicated))
+                .ok_or(())?;
+            let previous = detail.observed_tokens;
+            detail.observed_tokens = previous.checked_sub(duplicates).ok_or(())?;
+            if previous > 0 {
+                let ratio = detail.observed_tokens as f64 / previous as f64;
+                detail.priced_tokens = (detail.priced_tokens as f64 * ratio).round() as u64;
+                detail.api_equivalent_cost_usd =
+                    detail.api_equivalent_cost_usd.map(|usd| usd * ratio);
+                detail.modeled = true;
+            }
+        }
+    }
     let (latest_pending_modified_ns, latest_incomplete_modified_ns, has_excluded_files) =
         connection
             .query_row(
@@ -6029,8 +6181,28 @@ fn read_indexed_usage(
     {
         incomplete_days.extend(ResponseCursor::decode(&value.map_err(|_| ())?)?.incomplete_days()?);
     }
-    let top_model_usage = read_top_model_usage(connection, today)?;
+    let mut multiple_account_days = BTreeSet::new();
+    let mut accounts = connection
+        .prepare_cached(
+            "SELECT day FROM usage_contributions
+         WHERE provider='codex' AND account=1 AND day BETWEEN ?1 AND ?2
+         GROUP BY day HAVING COUNT(*) > 1",
+        )
+        .map_err(|_| ())?;
+    for day in accounts
+        .query_map(params![cutoff.to_string(), today.to_string()], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|_| ())?
+    {
+        multiple_account_days.insert(parse_ranking_day(&day.map_err(|_| ())?)?);
+    }
+    let models = model_usage(connection, today, today, &copies)?;
+    let top_model_usage = crate::providers::select_top_model_usage(
+        models.into_iter().map(|m| (m.key, m.display, m.tokens)),
+    );
     Ok(LocalUsageObservation {
+        multiple_account_days,
         daily: rows,
         top_model_usage,
         pricing_basis,
@@ -6050,161 +6222,155 @@ pub(crate) fn load_hourly_usage(
     connection: &Connection,
     today: Date,
 ) -> Result<Vec<crate::usage_history::HourPart>, ()> {
+    let copies = copied_work(connection, today, today)?;
     let manifest = pricing_manifest();
     let mut unknown_models = BTreeMap::new();
-    let mut statement = connection.prepare(&format!(
-        "{SELECTED_FILE_DAYS}
-         SELECT d.hour,d.model,d.pricing_input_tokens,d.pricing_mode,
-                d.input_tokens,d.cached_input_tokens,d.cache_write_input_tokens,d.output_tokens,d.reasoning_output_tokens,d.observed_tokens,d.complete,d.observed_through
-         FROM codex_usage_file_model_hours d JOIN selected USING (path, day)"
-    )).map_err(|_| ())?;
-    statement
-        .query_map(
-            params![ROLLOUT_PARSER_VERSION, today.to_string(), today.to_string()],
-            |row| {
-                Ok((
-                    row.get::<_, u8>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u64>(2)?,
-                    row.get::<_, String>(3)?,
-                    TokenUsage {
-                        input: row.get(4)?,
-                        cached_input: row.get(5)?,
-                        cache_write_input: row.get(6)?,
-                        output: row.get(7)?,
-                        reasoning_output: row.get(8)?,
-                        total: row.get(9)?,
-                    },
-                    row.get::<_, bool>(10)?,
-                    row.get::<_, String>(11)?,
-                ))
-            },
-        )
-        .map_err(|_| ())?
-        .map(|row| {
-            let (hour, model, pricing_input, mode, usage, complete, observed_at) =
-                row.map_err(|_| ())?;
-            usage.validate()?;
-            let display = manifest
-                .and_then(|m| m.canonical_model_name(&model))
-                .and_then(crate::providers::normalized_model_display_name);
-            let cost = complete
-                .then(|| {
-                    manifest.and_then(|m| {
-                        price_usage_tier_with_manifest(
-                            m,
-                            &model,
-                            today,
-                            usage,
-                            pricing_input,
-                            PricingMode::from_stored(&mode).ok()?,
-                        )
-                    })
-                })
-                .flatten();
-            Ok(crate::usage_history::HourPart {
-                provider: crate::providers::CodingProvider::Codex,
-                hour,
-                key: display.clone().unwrap_or_else(|| {
-                    let next = unknown_models.len();
-                    format!("unknown-{}", unknown_models.entry(model).or_insert(next))
-                }),
-                display,
-                tokens: usage.total,
-                cost,
-                priced_tokens: if cost.is_some() { usage.total } else { 0 },
-                modeled: false,
-                complete,
-                observed_at: OffsetDateTime::parse(&observed_at, &Rfc3339).map_err(|_| ())?,
-                basis: manifest.map(|m| m.basis.clone()),
-            })
+    let mut statement = connection.prepare(
+        "SELECT d.hour,d.model,d.pricing_input_tokens,d.pricing_mode,
+                d.input_tokens,d.cached_input_tokens,d.cache_write_input_tokens,d.output_tokens,d.reasoning_output_tokens,d.observed_tokens,d.complete,d.observed_through,d.path
+         FROM codex_usage_file_model_hours d JOIN codex_usage_files f ON f.path=d.path
+         WHERE d.day=?1 AND f.parser_version=?2 AND f.accounting_ready=1 AND f.usage_excluded=0"
+    ).map_err(|_| ())?;
+    let mut hours = Vec::new();
+    for row in statement
+        .query_map(params![today.to_string(), ROLLOUT_PARSER_VERSION], |row| {
+            Ok((
+                row.get::<_, u8>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u64>(2)?,
+                row.get::<_, String>(3)?,
+                TokenUsage {
+                    input: row.get(4)?,
+                    cached_input: row.get(5)?,
+                    cache_write_input: row.get(6)?,
+                    output: row.get(7)?,
+                    reasoning_output: row.get(8)?,
+                    total: row.get(9)?,
+                },
+                row.get::<_, bool>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+            ))
         })
-        .collect()
+        .map_err(|_| ())?
+    {
+        let (hour, model, pricing_input, mode, usage, complete, observed_at, path) =
+            row.map_err(|_| ())?;
+        usage.validate()?;
+        let Some(tokens) = distinct_bucket(&copies, today, &path, usage.total) else {
+            return Ok(Vec::new());
+        };
+        if tokens == 0 {
+            continue;
+        }
+        let display = manifest
+            .and_then(|m| m.canonical_model_name(&model))
+            .and_then(crate::providers::normalized_model_display_name);
+        let cost = complete
+            .then(|| {
+                manifest.and_then(|m| {
+                    price_usage_tier_with_manifest(
+                        m,
+                        &model,
+                        today,
+                        usage,
+                        pricing_input,
+                        PricingMode::from_stored(&mode).ok()?,
+                    )
+                })
+            })
+            .flatten();
+        let modeled = tokens != usage.total;
+        let cost = if modeled {
+            cost.map(|usd| usd * (tokens as f64 / usage.total as f64))
+        } else {
+            cost
+        };
+        hours.push(crate::usage_history::HourPart {
+            provider: crate::providers::CodingProvider::Codex,
+            hour,
+            key: display.clone().unwrap_or_else(|| {
+                let next = unknown_models.len();
+                format!("unknown-{}", unknown_models.entry(model).or_insert(next))
+            }),
+            display,
+            tokens,
+            cost,
+            priced_tokens: if cost.is_some() { tokens } else { 0 },
+            modeled,
+            complete,
+            observed_at: OffsetDateTime::parse(&observed_at, &Rfc3339).map_err(|_| ())?,
+            basis: manifest.map(|m| m.basis.clone()),
+        });
+    }
+    Ok(hours)
 }
 
 pub(crate) fn load_model_usage_history(
     connection: &Connection,
     today: Date,
 ) -> Result<Vec<crate::usage_history::ModelDay>, ()> {
+    let cutoff = today - Duration::days(29);
+    model_usage(
+        connection,
+        cutoff,
+        today,
+        &copied_work(connection, cutoff, today)?,
+    )
+}
+
+fn model_usage(
+    connection: &Connection,
+    cutoff: Date,
+    today: Date,
+    copies: &CopiesByDay,
+) -> Result<Vec<crate::usage_history::ModelDay>, ()> {
     let manifest = pricing_manifest();
     let mut unknown_models = BTreeMap::new();
     let mut statement = connection
-        .prepare(&format!(
-            "{SELECTED_FILE_DAYS}
-             SELECT d.day, d.model, SUM(d.observed_tokens)
-             FROM codex_usage_file_model_days d JOIN selected USING (path, day)
-             GROUP BY d.day, d.model",
-        ))
-        .map_err(|_| ())?;
-    statement
-        .query_map(
-            params![
-                ROLLOUT_PARSER_VERSION,
-                (today - Duration::days(29)).to_string(),
-                today.to_string()
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            },
+        .prepare(
+            "SELECT d.day, d.model, SUM(d.observed_tokens), d.path
+         FROM codex_usage_file_model_days d JOIN codex_usage_files f ON f.path = d.path
+         WHERE f.parser_version = ?1 AND f.accounting_ready = 1 AND f.usage_excluded = 0
+           AND d.day BETWEEN ?2 AND ?3 GROUP BY d.day, d.model, d.path",
         )
-        .map_err(|_| ())?
-        .map(|row| {
-            let (day, model, tokens) = row.map_err(|_| ())?;
-            let display = manifest
-                .and_then(|m| m.canonical_model_name(&model))
-                .and_then(crate::providers::normalized_model_display_name);
-            Ok(crate::usage_history::ModelDay {
-                provider: crate::providers::CodingProvider::Codex,
-                day: Date::parse(
-                    &day,
-                    &time::macros::format_description!("[year]-[month]-[day]"),
-                )
-                .map_err(|_| ())?,
-                key: display.clone().unwrap_or_else(|| {
-                    let next = unknown_models.len();
-                    format!("unknown-{}", unknown_models.entry(model).or_insert(next))
-                }),
-                display,
-                tokens: from_i64(tokens).map_err(|_| ())?,
-            })
-        })
-        .collect()
-}
-
-fn read_top_model_usage(connection: &Connection, today: Date) -> Result<Option<TopModelUsage>, ()> {
-    let manifest = pricing_manifest();
-    let mut statement = connection
-        .prepare(&format!(
-            "{SELECTED_FILE_DAYS}
-             SELECT d.model, SUM(d.observed_tokens)
-             FROM codex_usage_file_model_days d JOIN selected USING (path, day)
-             GROUP BY d.model",
-        ))
         .map_err(|_| ())?;
-    let entries = statement
-        .query_map(
-            params![ROLLOUT_PARSER_VERSION, today.to_string(), today.to_string()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .map_err(|_| ())?
-        .map(|row| {
-            let (model, observed_tokens) = row.map_err(|_| ())?;
-            let display_name = manifest
-                .and_then(|manifest| manifest.canonical_model_name(&model))
-                .and_then(crate::providers::normalized_model_display_name);
-            let grouping_key = display_name.clone().unwrap_or_else(|| model.clone());
-            Ok((
-                grouping_key,
-                display_name,
-                from_i64(observed_tokens).map_err(|_| ())?,
-            ))
-        })
-        .collect::<Result<Vec<_>, ()>>()?;
-    Ok(crate::providers::select_top_model_usage(entries))
+    let mut models = Vec::new();
+    let mut ambiguous = BTreeSet::new();
+    let mut rows = statement
+        .query(params![
+            ROLLOUT_PARSER_VERSION,
+            cutoff.to_string(),
+            today.to_string()
+        ])
+        .map_err(|_| ())?;
+    while let Some(row) = rows.next().map_err(|_| ())? {
+        let day = parse_ranking_day(&row.get::<_, String>(0).map_err(|_| ())?)?;
+        let model: String = row.get(1).map_err(|_| ())?;
+        let path: String = row.get(3).map_err(|_| ())?;
+        let Some(tokens) = distinct_bucket(copies, day, &path, row.get(2).map_err(|_| ())?) else {
+            ambiguous.insert(day);
+            continue;
+        };
+        if tokens == 0 {
+            continue;
+        }
+        let display = manifest
+            .and_then(|m| m.canonical_model_name(&model))
+            .and_then(crate::providers::normalized_model_display_name);
+        models.push(crate::usage_history::ModelDay {
+            provider: crate::providers::CodingProvider::Codex,
+            day,
+            key: display.clone().unwrap_or_else(|| {
+                let next = unknown_models.len();
+                format!("unknown-{}", unknown_models.entry(model).or_insert(next))
+            }),
+            display,
+            tokens,
+        });
+    }
+    models.retain(|model| !ambiguous.contains(&model.day));
+    Ok(models)
 }
 
 fn index_local_usage_at(
@@ -6229,7 +6395,7 @@ fn load_stored_fast_turns(connection: &Connection) -> Result<BTreeMap<String, Op
 
 fn reconcile_fast_turn_evidence(
     connection: &Connection,
-    home: &Path,
+    homes: &[PathBuf],
     evidence: &FastTurnEvidence,
 ) -> Result<(), ()> {
     let current = connection
@@ -6251,19 +6417,26 @@ fn reconcile_fast_turn_evidence(
         .cloned()
         .collect::<BTreeSet<_>>();
     let transaction = connection.unchecked_transaction().map_err(|_| ())?;
-    // A trace can invalidate only the rollouts in its own provider home.
-    let prefix = home.join("");
+    // A trace can invalidate only rollouts in homes that are available.
+    let prefixes = homes
+        .iter()
+        .flat_map(|home| [home.join("sessions"), home.join("archived_sessions")])
+        .filter(|root| root.is_dir())
+        .map(|root| root.join(""))
+        .collect::<Vec<_>>();
     for turn_id in changed_turn_ids {
-        transaction
-            .execute(
-                "DELETE FROM codex_usage_files
-                 WHERE path IN (
-                   SELECT path FROM codex_usage_file_turns WHERE turn_id = ?1
-                     AND substr(path, 1, length(?2)) = ?2
-                 )",
-                params![turn_id, prefix.to_string_lossy()],
-            )
-            .map_err(|_| ())?;
+        for prefix in &prefixes {
+            transaction
+                .execute(
+                    "DELETE FROM codex_usage_files
+                     WHERE path IN (
+                       SELECT path FROM codex_usage_file_turns WHERE turn_id = ?1
+                         AND substr(path, 1, length(?2)) = ?2
+                     )",
+                    params![turn_id, prefix.to_string_lossy()],
+                )
+                .map_err(|_| ())?;
+        }
         if let Some(model) = evidence.turns.get(&turn_id) {
             transaction
                 .execute(
@@ -6298,6 +6471,15 @@ fn index_local_usage_with_budget(
     now: OffsetDateTime,
     budget: ScanBudget,
 ) -> Option<LocalUsageObservation> {
+    index_local_usage_roots(database_path, &[home.to_owned()], now, budget)
+}
+
+fn index_local_usage_roots(
+    database_path: &Path,
+    homes: &[PathBuf],
+    now: OffsetDateTime,
+    budget: ScanBudget,
+) -> Option<LocalUsageObservation> {
     let _failures = failure_capture::ScanFailures::begin();
     static INDEX_PASS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _index_pass = INDEX_PASS_LOCK
@@ -6325,19 +6507,28 @@ fn index_local_usage_with_budget(
     prune_stored_fast_turns_outside_detail_window(&connection, detail_cutoff, today)
         .inspect_err(|_| failure_capture::database_failure(database_path, "codex-usage-index"))
         .ok()?;
-    let fast_turns = match load_fast_turn_evidence(home, detail_cutoff, today) {
-        Ok(fresh) => {
-            reconcile_fast_turn_evidence(&connection, home, &fresh)
-                .inspect_err(|_| {
-                    failure_capture::database_failure(database_path, "codex-usage-index")
-                })
-                .ok()?;
-            fresh.turns
+    let mut fast_turns = BTreeMap::new();
+    let mut missing_trace = homes.is_empty();
+    for home in homes {
+        if let Ok(evidence) = load_fast_turn_evidence(home, detail_cutoff, today) {
+            fast_turns.extend(evidence.turns);
+        } else {
+            missing_trace = true;
         }
-        Err(()) => load_stored_fast_turns(&connection)
-            .inspect_err(|_| failure_capture::database_failure(database_path, "codex-usage-index"))
-            .ok()?,
+    }
+    if missing_trace {
+        for (turn_id, model) in load_stored_fast_turns(&connection).ok()? {
+            fast_turns.entry(turn_id).or_insert(model);
+        }
+    }
+    let evidence = FastTurnEvidence {
+        fingerprint: super::fast_pricing::fast_turn_fingerprint(&fast_turns),
+        turns: fast_turns,
     };
+    reconcile_fast_turn_evidence(&connection, homes, &evidence)
+        .inspect_err(|_| failure_capture::database_failure(database_path, "codex-usage-index"))
+        .ok()?;
+    let fast_turns = evidence.turns;
     // Trace evidence and rollout bytes are independent local inputs. A large
     // read-only trace database must not consume the bounded rollout budget.
     let pass_started = Instant::now();
@@ -6382,13 +6573,17 @@ fn index_local_usage_with_budget(
         return Some(local);
     }
     let discovery_started = Instant::now();
-    let rollout_roots = [home.join("sessions"), home.join("archived_sessions")];
-    let canonical_home = fs::canonicalize(home).ok();
+    let rollout_roots = homes
+        .iter()
+        .flat_map(|home| [home.join("sessions"), home.join("archived_sessions")])
+        .collect::<Vec<_>>();
     let mut trusted_rollout_roots = Vec::new();
     let mut files = Vec::new();
-    let mut found_root = false;
+    let mut scanned_homes = BTreeSet::new();
     let mut traversal_complete = true;
     for root in &rollout_roots {
+        let home = root.parent()?;
+        let canonical_home = fs::canonicalize(home).ok();
         if let Err(error) = fs::symlink_metadata(root) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 failure_capture::parser(
@@ -6399,7 +6594,7 @@ fn index_local_usage_with_budget(
             }
             continue;
         }
-        found_root = true;
+        scanned_homes.insert(home);
         if !fs::metadata(root).is_ok_and(|metadata| metadata.file_type().is_dir()) {
             traversal_complete = false;
             continue;
@@ -6420,7 +6615,7 @@ fn index_local_usage_with_budget(
                 .is_ok();
         trusted_rollout_roots.push(canonical_root);
     }
-    if !found_root {
+    if scanned_homes.is_empty() {
         let retained = read_indexed_usage(
             &connection,
             cutoff,
@@ -6433,6 +6628,9 @@ fn index_local_usage_with_budget(
         .ok()?;
         return (!retained.daily.is_empty()).then_some(retained);
     }
+    let missing_home = homes
+        .iter()
+        .any(|home| !scanned_homes.contains(home.as_path()));
     files.sort();
     let stored_files = load_file_summaries(&connection)
         .inspect_err(|_| failure_capture::database_failure(database_path, "codex-usage-index"))
@@ -6657,28 +6855,39 @@ fn index_local_usage_with_budget(
             .iter()
             .filter(|(path, _)| !present.contains(*path))
         {
-            if file.leaf_session_id.is_some()
-                && file.parser_version == ROLLOUT_PARSER_VERSION
+            let removed = scanned_homes
+                .iter()
+                .any(|home| Path::new(missing).starts_with(home));
+            if file.parser_version == ROLLOUT_PARSER_VERSION
+                && (!removed || file.leaf_session_id.is_some())
                 && matches!(
                     file.completion_state,
                     FileCompletionState::Complete | FileCompletionState::Missing
                 )
             {
-                if file.completion_state != FileCompletionState::Missing {
-                    connection.execute(
+                if file.completion_state == FileCompletionState::Missing {
+                    continue;
+                }
+                connection
+                    .execute(
                         "UPDATE codex_usage_files SET completion_state = 'missing' WHERE path = ?1",
                         [missing],
-                    ).inspect_err(|error| {
-                        failure_capture::database_failure_with_error(database_path, "codex-usage-index", error)
-                    }).ok()?;
-                }
-                continue;
+                    )
+                    .inspect_err(|error| {
+                        failure_capture::database_failure_with_error(
+                            database_path,
+                            "codex-usage-index",
+                            error,
+                        )
+                    })
+                    .ok()?;
+            } else if removed {
+                reset_file(&connection, missing)
+                    .inspect_err(|_| {
+                        failure_capture::database_failure(database_path, "codex-usage-index")
+                    })
+                    .ok()?;
             }
-            reset_file(&connection, missing)
-                .inspect_err(|_| {
-                    failure_capture::database_failure(database_path, "codex-usage-index")
-                })
-                .ok()?;
         }
     }
     for (path_value, stored) in &stored_files {
@@ -6761,7 +6970,7 @@ fn index_local_usage_with_budget(
     let discovery_elapsed_millis = discovery_started.elapsed().as_millis();
     let parse_started = Instant::now();
     let mut all_complete = traversal_complete && parent_discovery_complete;
-    let mut failed = false;
+    let mut failed = missing_home;
     let mut visited_files = 0_u64;
     let mut completed_files = 0_u64;
     for (_, _, _, _, _, _, path) in &files {
@@ -6894,7 +7103,12 @@ pub(crate) fn scan_local_usage(
     database_path: Option<&Path>,
     now: OffsetDateTime,
 ) -> Option<LocalUsageObservation> {
-    index_local_usage_at(database_path?, &codex_data_home()?, now)
+    let database_path = database_path?;
+    let homes = crate::providers::accounts::active_roots(
+        database_path,
+        crate::providers::CodingProvider::Codex,
+    );
+    index_local_usage_roots(database_path, &homes, now, DEFAULT_SCAN_BUDGET)
 }
 
 fn debug_cost_quality(quality: Option<ApiEquivalentCostQuality>) -> &'static str {
@@ -7271,6 +7485,11 @@ fn provider_usage_evidence(
                     (
                         *day,
                         DailyUsageEvidence {
+                            unresolved_overlap: local.multiple_account_days.contains(day)
+                                && detail.observed_tokens > 0
+                                && account
+                                    .and_then(|account| account.daily_tokens.get(day))
+                                    .is_some_and(|tokens| *tokens != detail.observed_tokens),
                             observed_tokens: detail.observed_tokens,
                             coverage: if local.period_scan_status(*day, 1)
                                 == UsageScanStatus::Complete
@@ -7444,6 +7663,304 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
+    fn reconnect_restores_complete_coverage_after_the_rollouts_return_unchanged() {
+        let first = TempUsage::new();
+        let second = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        crate::database::prepare(&first.database).unwrap();
+        fs::write(
+            &first.rollout,
+            jsonl([
+                session_meta_line("2026-08-06T10:00:00Z", "retained", None, false),
+                token_count_line("2026-08-06T10:01:00Z", 120, 120),
+            ]),
+        )
+        .unwrap();
+        let scan = |source: &TempUsage| {
+            let local = index_local_usage_at(&first.database, &source.root, now).unwrap();
+            assert_eq!(local.daily[&now.date()].observed_tokens, 120);
+            local.period_scan_status(now.date(), 1)
+        };
+        assert_eq!(scan(&first), UsageScanStatus::Complete);
+        assert_eq!(scan(&second), UsageScanStatus::Unavailable);
+        crate::database::prepare(&first.database).unwrap();
+        assert_eq!(scan(&first), UsageScanStatus::Complete);
+        fs::remove_dir(second.root.join("sessions")).unwrap();
+        assert_eq!(scan(&second), UsageScanStatus::Unavailable);
+        assert_eq!(scan(&first), UsageScanStatus::Complete);
+    }
+
+    #[test]
+    fn reconnect_counts_each_retained_session_day_once_across_provider_homes() {
+        let first = TempUsage::new();
+        let second = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T23:59:00Z", &Rfc3339).unwrap();
+        let rollout = |id, tokens| {
+            jsonl([
+                session_meta_line("2026-08-06T10:00:00Z", id, None, false),
+                json!({"timestamp":"2026-08-06T10:00:01Z","type":"turn_context","payload":{"model":"gpt-5.6-sol"}}),
+                token_count_line("2026-08-06T10:01:00Z", tokens, tokens),
+            ])
+        };
+        fs::write(&first.rollout, rollout("shared", 100)).unwrap();
+        fs::write(&second.rollout, rollout("distinct", 40)).unwrap();
+        let scan = |source: &TempUsage, at| {
+            index_local_usage_at(&first.database, &source.root, at).unwrap()
+        };
+        assert_eq!(scan(&first, now).daily[&now.date()].observed_tokens, 100);
+        let switched = scan(&second, now);
+        assert!(matches!(
+            project_usage_periods(None, Some(&switched), now).today,
+            UsageTotal::Current {
+                observed_tokens: 140,
+                coverage: UsageCoverage::Partial,
+                ..
+            }
+        ));
+        fs::copy(&first.rollout, second.root.join("sessions/copy.jsonl")).unwrap();
+        for home in [&second, &first, &second] {
+            let local = scan(home, now);
+            assert_eq!(local.daily[&now.date()].observed_tokens, 140);
+            assert_eq!(local.top_model_usage.unwrap().observed_tokens, 140);
+            let connection = Connection::open(&first.database).unwrap();
+            let hours = load_hourly_usage(&connection, now.date()).unwrap();
+            assert_eq!(hours.iter().map(|hour| hour.tokens).sum::<u64>(), 140);
+            let models = load_model_usage_history(&connection, now.date()).unwrap();
+            assert_eq!(models.iter().map(|model| model.tokens).sum::<u64>(), 140);
+        }
+        let retained = scan(&first, now + Duration::days(59));
+        assert_eq!(retained.daily[&now.date()].observed_tokens, 140);
+        let expired = scan(&second, now + Duration::days(60));
+        assert!(!expired.daily.contains_key(&now.date()));
+    }
+
+    #[test]
+    fn reconnect_keeps_the_largest_known_account_day_without_adding_overlapping_history() {
+        let fixture = TempUsage::new();
+        let before = OffsetDateTime::parse("2026-08-06T23:59:00Z", &Rfc3339).unwrap();
+        let after = before + Duration::minutes(2);
+        let refresh = |at, tokens| {
+            let observation = AccountUsageObservation {
+                daily_tokens: BTreeMap::from([(before.date(), tokens)]),
+            };
+            store_account_usage(Some(&fixture.database), Some("account-a"), &observation, at)
+                .unwrap();
+        };
+        refresh(before, 340);
+        refresh(after, 120);
+        refresh(after, 120);
+        let history = || {
+            load_daily_usage_history(
+                &Connection::open(&fixture.database).unwrap(),
+                after,
+                after.date(),
+                60,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            history()[&before.date()],
+            UsageTotal::Current {
+                observed_tokens: 340,
+                coverage: UsageCoverage::Partial,
+                ref observed_at,
+                ..
+            } if observed_at == "2026-08-06T23:59:00Z"
+        ));
+        refresh(after + Duration::minutes(1), 400);
+        assert!(matches!(
+            history()[&before.date()],
+            UsageTotal::Current {
+                observed_tokens: 400,
+                coverage: UsageCoverage::Complete,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reconnect_resolves_a_copied_parent_in_the_current_home_only() {
+        let first = TempUsage::new();
+        let second = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        fs::write(
+            &first.rollout,
+            parent_snapshot_rollout("parent", 1_000, 1_200),
+        )
+        .unwrap();
+        run_usage_passes(&first, now, 1);
+        fs::copy(&first.rollout, &second.rollout).unwrap();
+        fs::write(
+            second.root.join("sessions/child.jsonl"),
+            copied_child_rollout("child", "parent", 1_100),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            index_local_usage_at(&first.database, &second.root, now).unwrap();
+        }
+        let daily = load_daily_usage_history(
+            &Connection::open(&first.database).unwrap(),
+            now,
+            now.date(),
+            1,
+        )
+        .unwrap();
+        assert!(matches!(
+            daily[&now.date()],
+            UsageTotal::Current {
+                observed_tokens: 1_300,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reconnect_keeps_priced_usage_when_another_codex_home_has_no_fast_trace() {
+        let first = TempUsage::new();
+        let second = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-09T12:00:00Z", &Rfc3339).unwrap();
+        fs::write(
+            &first.rollout,
+            turn_rollout("turn-fast", "gpt-5.6-sol", 110_000).replacen(
+                r#""cli_version""#,
+                r#""id":"source-a","cli_version""#,
+                1,
+            ),
+        )
+        .unwrap();
+        let trace = Connection::open(first.root.join("logs_2.sqlite")).unwrap();
+        trace
+            .execute_batch(
+                "CREATE TABLE logs(ts INTEGER NOT NULL, feedback_log_body TEXT NOT NULL);",
+            )
+            .unwrap();
+        trace.execute(
+            "INSERT INTO logs(ts, feedback_log_body) VALUES(?1, ?2)",
+            params![
+                now.unix_timestamp(),
+                r#"turn.id=turn-fast websocket request: {"type":"response.create","service_tier":"priority"}"#,
+            ],
+        ).unwrap();
+        drop(trace);
+        let initial = run_usage_passes(&first, now, 1);
+        let price = initial.daily[&now.date()].api_equivalent_cost_usd.unwrap();
+        for home in [&second, &first] {
+            let local = index_local_usage_at(&first.database, &home.root, now).unwrap();
+            let usage = &local.daily[&now.date()];
+            assert_eq!(usage.observed_tokens, 110_000);
+            assert_eq!(usage.api_equivalent_cost_usd, Some(price));
+        }
+    }
+
+    #[test]
+    fn codex_account_folders_keep_distinct_work_after_disconnect_and_reconnect() {
+        use crate::providers::{CodingProvider::Codex, accounts};
+        let first = TempUsage::new();
+        let other = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        let db = &first.database;
+        crate::lifecycle::DesktopLifecycle::open(db).unwrap();
+        accounts::set_connected(db, Codex, 1, false).unwrap();
+        accounts::add(db, Codex, Some(&first.root)).unwrap();
+        accounts::add(db, Codex, Some(&other.root)).unwrap();
+        let shared =
+            root_rollout(100).replace(r#""cli_version":"#, r#""id":"shared","cli_version":"#);
+        fs::write(&first.rollout, &shared).unwrap();
+        fs::write(&other.rollout, &shared).unwrap();
+        fs::write(
+            other.root.join("sessions/other.jsonl"),
+            root_rollout(40).replace(r#""cli_version":"#, r#""id":"other","cli_version":"#),
+        )
+        .unwrap();
+        let total = || scan_local_usage(Some(db), now).unwrap().daily[&now.date()].observed_tokens;
+        assert_eq!(total(), 140);
+        accounts::set_connected(db, Codex, 3, false).unwrap();
+        fs::write(&first.rollout, format!("{shared}{}", appended_total(130))).unwrap();
+        assert_eq!(total(), 170);
+        accounts::set_connected(db, Codex, 3, true).unwrap();
+        assert_eq!(total(), 170);
+        accounts::set_connected(db, Codex, 2, false).unwrap();
+        accounts::set_connected(db, Codex, 3, false).unwrap();
+        assert_eq!(total(), 170);
+        assert_eq!(
+            scan_local_usage(Some(db), now)
+                .unwrap()
+                .period_scan_status(now.date(), 1),
+            UsageScanStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn copied_history_counts_once_and_distinct_offline_work_survives_restarts() {
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        let copy = fixture.root.join("sessions/copy.jsonl");
+        let usage = || {
+            index_local_usage_at(&fixture.database, &fixture.root, now)
+                .unwrap()
+                .daily[&now.date()]
+                .observed_tokens
+        };
+        let shared =
+            root_rollout(100).replace(r#""cli_version":"#, r#""id":"shared","cli_version":"#);
+        fs::write(&fixture.rollout, &shared).unwrap();
+        fs::write(&copy, &shared).unwrap();
+        fs::write(
+            fixture.root.join("sessions/other.jsonl"),
+            root_rollout(40).replace(r#""cli_version":"#, r#""id":"other","cli_version":"#),
+        )
+        .unwrap();
+        assert_eq!(usage(), 140);
+        fs::write(&fixture.rollout, format!("{shared}{}", appended_total(130))).unwrap();
+        fs::write(
+            &copy,
+            format!("{shared}{}", appended_total(120).replace("10:02", "10:03")),
+        )
+        .unwrap();
+        assert_eq!(usage(), 190);
+        assert_eq!(usage(), 190);
+    }
+
+    #[test]
+    fn copied_files_count_once_in_models_and_hours_without_guessing_partial_hours() {
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        let shared =
+            root_rollout(100).replace(r#""cli_version":"#, r#""id":"shared","cli_version":"#);
+        let copy = fixture.root.join("sessions/second.jsonl");
+        fs::write(&fixture.rollout, &shared).unwrap();
+        fs::write(&copy, &shared).unwrap();
+        let check_models = |expected| {
+            let local = index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
+            assert_eq!(local.daily[&now.date()].observed_tokens, expected);
+            assert_eq!(local.top_model_usage.unwrap().observed_tokens, expected);
+            let connection = Connection::open(&fixture.database).unwrap();
+            assert_eq!(
+                load_model_usage_history(&connection, now.date())
+                    .unwrap()
+                    .iter()
+                    .map(|m| m.tokens)
+                    .sum::<u64>(),
+                expected
+            );
+            load_hourly_usage(&connection, now.date()).unwrap()
+        };
+        let hours = check_models(100);
+        assert_eq!(hours.iter().map(|h| h.tokens).sum::<u64>(), 100);
+        fs::write(
+            &fixture.rollout,
+            format!("{shared}{}", appended_total(130).replace("T10:", "T11:")),
+        )
+        .unwrap();
+        fs::write(
+            &copy,
+            format!("{shared}{}", appended_total(120).replace("T10:", "T11:")),
+        )
+        .unwrap();
+        assert!(check_models(150).is_empty());
+    }
+
+    #[test]
     fn bounded_scan_keeps_a_rejected_prefix_until_the_source_is_corrected() {
         let fixture = TempUsage::new();
         let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
@@ -7515,7 +8032,7 @@ mod tests {
     impl TempUsage {
         fn new() -> Self {
             static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
-            let root = env::temp_dir().join(format!(
+            let root = std::env::temp_dir().join(format!(
                 "touchgrassbar-codex-usage-{}-{}-{}",
                 std::process::id(),
                 OffsetDateTime::now_utc().unix_timestamp_nanos(),
@@ -7991,118 +8508,66 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_restores_complete_coverage_after_the_rollouts_return_unchanged() {
-        let first = TempUsage::new();
-        let second = TempUsage::new();
+    fn unassigned_work_does_not_inflate_overlapping_account_days() {
+        let fixture = TempUsage::new();
         let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
-        crate::database::prepare(&first.database).unwrap();
-        fs::write(
-            &first.rollout,
-            jsonl([
-                session_meta_line("2026-08-06T10:00:00Z", "retained", None, false),
-                token_count_line("2026-08-06T10:01:00Z", 120, 120),
-            ]),
-        )
-        .unwrap();
-        let scan = |source: &TempUsage| {
-            let local = index_local_usage_at(&first.database, &source.root, now).unwrap();
-            assert_eq!(local.daily[&now.date()].observed_tokens, 120);
-            local.period_scan_status(now.date(), 1)
+        for (account, tokens) in [("A", 100), ("B", 40)] {
+            let observation = AccountUsageObservation {
+                daily_tokens: BTreeMap::from([(now.date(), tokens)]),
+            };
+            store_account_usage(Some(&fixture.database), Some(account), &observation, now).unwrap();
+        }
+        let history = || {
+            load_daily_usage_history(
+                &Connection::open(&fixture.database).unwrap(),
+                now,
+                now.date(),
+                1,
+            )
+            .unwrap()
         };
-        assert_eq!(scan(&first), UsageScanStatus::Complete);
-        assert_eq!(scan(&second), UsageScanStatus::Unavailable);
-        crate::database::prepare(&first.database).unwrap();
-        assert_eq!(scan(&first), UsageScanStatus::Complete);
-        fs::remove_dir(second.root.join("sessions")).unwrap();
-        assert_eq!(scan(&second), UsageScanStatus::Unavailable);
-        assert_eq!(scan(&first), UsageScanStatus::Complete);
-    }
-
-    #[test]
-    fn reconnect_counts_each_retained_session_day_once_across_provider_homes() {
-        let first = TempUsage::new();
-        let second = TempUsage::new();
-        let now = OffsetDateTime::parse("2026-08-06T23:59:00Z", &Rfc3339).unwrap();
-        let rollout = |id, tokens| {
-            jsonl([
-                session_meta_line("2026-08-06T10:00:00Z", id, None, false),
-                json!({"timestamp":"2026-08-06T10:00:01Z","type":"turn_context","payload":{"model":"gpt-5.6-sol"}}),
-                token_count_line("2026-08-06T10:01:00Z", tokens, tokens),
-            ])
-        };
-        fs::write(&first.rollout, rollout("shared", 100)).unwrap();
-        fs::write(&second.rollout, rollout("distinct", 40)).unwrap();
-        let scan = |source: &TempUsage, at| {
-            index_local_usage_at(&first.database, &source.root, at).unwrap()
-        };
-        assert_eq!(scan(&first, now).daily[&now.date()].observed_tokens, 100);
-        let switched = scan(&second, now);
+        fs::write(&fixture.rollout, root_rollout(100)).unwrap();
+        index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
         assert!(matches!(
-            project_usage_periods(None, Some(&switched), now).today,
+            history()[&now.date()],
             UsageTotal::Current {
                 observed_tokens: 140,
                 coverage: UsageCoverage::Partial,
                 ..
             }
         ));
-        fs::copy(&first.rollout, second.root.join("sessions/copy.jsonl")).unwrap();
-        for home in [&second, &first, &second] {
-            let local = scan(home, now);
-            assert_eq!(local.daily[&now.date()].observed_tokens, 140);
-            assert_eq!(local.top_model_usage.unwrap().observed_tokens, 140);
-            let connection = Connection::open(&first.database).unwrap();
-            let hours = load_hourly_usage(&connection, now.date()).unwrap();
-            assert_eq!(hours.iter().map(|hour| hour.tokens).sum::<u64>(), 140);
-            let models = load_model_usage_history(&connection, now.date()).unwrap();
-            assert_eq!(models.iter().map(|model| model.tokens).sum::<u64>(), 140);
-        }
-        let retained = scan(&first, now + Duration::days(59));
-        assert_eq!(retained.daily[&now.date()].observed_tokens, 140);
-        let expired = scan(&second, now + Duration::days(60));
-        assert!(!expired.daily.contains_key(&now.date()));
-    }
-
-    #[test]
-    fn reconnect_keeps_the_largest_known_account_day_without_adding_overlapping_history() {
-        let fixture = TempUsage::new();
-        let before = OffsetDateTime::parse("2026-08-06T23:59:00Z", &Rfc3339).unwrap();
-        let after = before + Duration::minutes(2);
-        let refresh = |at, tokens| {
-            let observation = AccountUsageObservation {
-                daily_tokens: BTreeMap::from([(before.date(), tokens)]),
-            };
-            store_cached_account_usage(Some(&fixture.database), &observation, at).unwrap();
-        };
-        refresh(before, 340);
-        refresh(after, 120);
-        refresh(after, 120);
-        let history = || {
-            load_daily_usage_history(
-                &Connection::open(&fixture.database).unwrap(),
-                after,
-                after.date(),
-                60,
-            )
-            .unwrap()
-        };
+        fs::write(&fixture.rollout, root_rollout(150)).unwrap();
+        index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
         assert!(matches!(
-            history()[&before.date()],
+            history()[&now.date()],
             UsageTotal::Current {
-                observed_tokens: 340,
+                observed_tokens: 150,
                 coverage: UsageCoverage::Partial,
-                ref observed_at,
-                ..
-            } if observed_at == "2026-08-06T23:59:00Z"
-        ));
-        refresh(after + Duration::minutes(1), 400);
-        assert!(matches!(
-            history()[&before.date()],
-            UsageTotal::Current {
-                observed_tokens: 400,
-                coverage: UsageCoverage::Complete,
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn account_days_merge_once_and_keep_known_usage_when_reports_arrive_late() {
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        let path = Some(fixture.database.as_path());
+        for (account, tokens) in [
+            (None, 100),
+            (Some("A"), 100),
+            (Some("B"), 40),
+            (Some("A"), 0),
+            (Some("B"), 40),
+            (None, 10),
+        ] {
+            let observation = AccountUsageObservation {
+                daily_tokens: BTreeMap::from([(now.date(), tokens)]),
+            };
+            store_account_usage(path, account, &observation, now).unwrap();
+        }
+        let cached = load_cached_account_usage(path).unwrap();
+        assert_eq!(cached.observation.daily_tokens[&now.date()], 140);
     }
 
     #[test]
@@ -8132,10 +8597,16 @@ mod tests {
         store_cached_account_usage(Some(&fixture.database), &sparse, sparse_observed_at).unwrap();
 
         let cached = load_cached_account_usage(Some(&fixture.database)).unwrap();
-        assert_eq!(cached.observation, observation);
+        assert_eq!(
+            cached.observation.daily_tokens,
+            BTreeMap::from([(previous_day, 120), (observed_at.date(), 340)])
+        );
         assert_eq!(
             cached.observed_at_by_day,
-            observation.observed_at_by_day(observed_at)
+            BTreeMap::from([
+                (previous_day, observed_at),
+                (observed_at.date(), observed_at),
+            ])
         );
         assert_eq!(cached.observed_at, sparse_observed_at);
 
@@ -8161,10 +8632,16 @@ mod tests {
             },
             fallback_observed_at,
         );
-        assert_eq!(write_failure_fallback.observation, observation);
+        assert_eq!(
+            write_failure_fallback.observation.daily_tokens,
+            BTreeMap::from([(previous_day, 120), (observed_at.date(), 340)])
+        );
         assert_eq!(
             write_failure_fallback.observed_at_by_day,
-            observation.observed_at_by_day(observed_at)
+            BTreeMap::from([
+                (previous_day, observed_at),
+                (observed_at.date(), observed_at),
+            ])
         );
 
         store_cached_account_usage(
@@ -10592,42 +11069,6 @@ mod tests {
 
         let second = index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
         assert_eq!(second.daily[&now.date()].observed_tokens, 200);
-    }
-
-    #[test]
-    fn reconnect_resolves_a_copied_parent_in_the_current_home_only() {
-        let first = TempUsage::new();
-        let second = TempUsage::new();
-        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
-        fs::write(
-            &first.rollout,
-            parent_snapshot_rollout("parent", 1_000, 1_200),
-        )
-        .unwrap();
-        run_usage_passes(&first, now, 1);
-        fs::copy(&first.rollout, &second.rollout).unwrap();
-        fs::write(
-            second.root.join("sessions/child.jsonl"),
-            copied_child_rollout("child", "parent", 1_100),
-        )
-        .unwrap();
-        for _ in 0..3 {
-            index_local_usage_at(&first.database, &second.root, now).unwrap();
-        }
-        let daily = load_daily_usage_history(
-            &Connection::open(&first.database).unwrap(),
-            now,
-            now.date(),
-            1,
-        )
-        .unwrap();
-        assert!(matches!(
-            daily[&now.date()],
-            UsageTotal::Current {
-                observed_tokens: 1_300,
-                ..
-            }
-        ));
     }
 
     #[test]
@@ -14646,7 +15087,8 @@ mod tests {
         let today = Date::from_calendar_date(2026, Month::August, 9).unwrap();
         let evidence = load_fast_turn_evidence(&fixture.root, cutoff, today).unwrap();
         let connection = Connection::open(&fixture.database).unwrap();
-        reconcile_fast_turn_evidence(&connection, &fixture.root, &evidence).unwrap();
+        reconcile_fast_turn_evidence(&connection, std::slice::from_ref(&fixture.root), &evidence)
+            .unwrap();
 
         let retained = connection
             .prepare("SELECT path FROM codex_usage_files ORDER BY path")
@@ -14828,44 +15270,6 @@ mod tests {
                 .unwrap(),
             220_000
         );
-    }
-
-    #[test]
-    fn reconnect_keeps_priced_usage_when_another_codex_home_has_no_fast_trace() {
-        let first = TempUsage::new();
-        let second = TempUsage::new();
-        let now = OffsetDateTime::parse("2026-08-09T12:00:00Z", &Rfc3339).unwrap();
-        fs::write(
-            &first.rollout,
-            turn_rollout("turn-fast", "gpt-5.6-sol", 110_000).replacen(
-                r#""cli_version""#,
-                r#""id":"source-a","cli_version""#,
-                1,
-            ),
-        )
-        .unwrap();
-        let trace = Connection::open(first.root.join("logs_2.sqlite")).unwrap();
-        trace
-            .execute_batch(
-                "CREATE TABLE logs(ts INTEGER NOT NULL, feedback_log_body TEXT NOT NULL);",
-            )
-            .unwrap();
-        trace.execute(
-            "INSERT INTO logs(ts, feedback_log_body) VALUES(?1, ?2)",
-            params![
-                now.unix_timestamp(),
-                r#"turn.id=turn-fast websocket request: {"type":"response.create","service_tier":"priority"}"#,
-            ],
-        ).unwrap();
-        drop(trace);
-        let initial = run_usage_passes(&first, now, 1);
-        let price = initial.daily[&now.date()].api_equivalent_cost_usd.unwrap();
-        for home in [&second, &first] {
-            let local = index_local_usage_at(&first.database, &home.root, now).unwrap();
-            let usage = &local.daily[&now.date()];
-            assert_eq!(usage.observed_tokens, 110_000);
-            assert_eq!(usage.api_equivalent_cost_usd, Some(price));
-        }
     }
 
     #[test]

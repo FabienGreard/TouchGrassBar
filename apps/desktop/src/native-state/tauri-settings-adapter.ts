@@ -4,6 +4,7 @@ import {
   SETTINGS_NAVIGATION_EVENT,
   SETTINGS_RECOVERY_CLEAR_EVENT,
   trustedMacSchema,
+  macResultSchema,
 } from "@touchgrass/contracts";
 
 import type {
@@ -61,6 +62,17 @@ function createTauriSettingsAdapter(
       closedInvoke(bindings, "replace_recovery_key", "recovery-key-unavailable"),
     revokeProfileMac: (generation) =>
       closedInvoke(bindings, "revoke_profile_mac", "profile-macs-unavailable", { generation }),
+    createPairingCode: async () => {
+      const outcome = await closedInvoke(bindings, "manage_macs", "mac-settings-unavailable", {
+        operation: { kind: "pair" },
+      });
+      if (!outcome.ok) return outcome;
+      const result = macResultSchema.safeParse(outcome.value);
+      if (!result.success || result.data.kind !== "pair") {
+        return { fault: { code: "mac-settings-unavailable" }, ok: false };
+      }
+      return { ok: true, value: result.data.pairingCode };
+    },
     openLoginItemsSettings: async () => {
       const outcome = await closedInvoke(
         bindings,
@@ -80,7 +92,6 @@ function createTauriSettingsAdapter(
         "recover_profile",
         "profile-recovery-unavailable",
         {
-          mode: credentials.mode,
           recoveryKey: credentials.recoveryKey,
           touchGrassId: credentials.touchGrassId,
         },

@@ -1,7 +1,7 @@
 import { v } from "convex/values";
 
 import { components } from "../_generated/api";
-import { trustedDevices } from "../model/profile";
+import { MAX_TRUSTED_MACS, recoveryBlocksSessions, trustedDevices } from "../model/profile";
 import { freezeTransferDayUsage } from "../model/sync";
 import { rankingDayAt } from "../model/values";
 import {
@@ -36,7 +36,7 @@ export async function saveKey(
   }
 }
 
-export async function rotateVerifiedKey(
+async function rotateVerifiedKey(
   ctx: MutationCtx,
   authSubject: string,
   passwordHash: string,
@@ -106,24 +106,25 @@ async function authenticateMac(ctx: QueryCtx | MutationCtx, args: MacCredential)
   );
   if (!current) return null;
   const attempt = profile.recoveryAttemptId ? await ctx.db.get(profile.recoveryAttemptId) : null;
-  if (
-    attempt?.status === "committed" &&
-    attempt.authFinalizedAt === undefined &&
-    current._id === attempt.newDeviceId
-  )
-    return null;
+  if (recoveryBlocksSessions(attempt)) return null;
   return { profile, devices, current, attempt };
 }
 
 export const macAccess = internalQuery({
-  args: credentialFields,
+  args: { ...credentialFields, list: v.boolean() },
   returns: v.union(
     v.null(),
     v.object({
       authSubject: v.string(),
       digest: v.union(v.null(), v.string()),
       macs: v.array(
-        v.object({ generation: v.number(), activatedAt: v.number(), current: v.boolean() }),
+        v.object({
+          generation: v.number(),
+          activatedAt: v.number(),
+          current: v.boolean(),
+          incomplete: v.boolean(),
+          lastSyncedAt: v.union(v.number(), v.null()),
+        }),
       ),
     }),
   ),
@@ -131,16 +132,46 @@ export const macAccess = internalQuery({
     const access = await authenticateMac(ctx, args);
     if (!access) return null;
     const { profile, devices, current } = access;
-    const key = await savedKey(ctx, profile.authSubject);
-    return {
-      authSubject: profile.authSubject,
-      digest: key?.digest ?? null,
-      macs: devices.map((device) => ({
-        generation: device.generation,
-        activatedAt: device.createdAt,
-        current: device._id === current._id,
-      })),
-    };
+    const now = Date.now();
+    const macs = args.list
+      ? await Promise.all(
+          devices.map(async ({ createdAt, _id, generation }) => {
+            const settings = await ctx.db
+              .query("deviceProviderSettings")
+              .withIndex("by_device_id", (q) => q.eq("deviceId", _id))
+              .unique();
+            const reports = await Promise.all(
+              (["codex", "claude"] as const)
+                .filter((provider) => settings?.[`${provider}Enabled`] !== false)
+                .map((provider) =>
+                  ctx.db
+                    .query("usageBuckets")
+                    .withIndex("by_device_id_and_provider_and_ranking_day", (q) =>
+                      q.eq("deviceId", _id).eq("provider", provider),
+                    )
+                    .order("desc")
+                    .first(),
+                ),
+            );
+            const latest = Math.max(0, ...reports.map((report) => report?.syncedAt ?? 0));
+            return {
+              activatedAt: createdAt,
+              current: _id === current._id,
+              generation,
+              incomplete: reports.some(
+                (report) =>
+                  !report ||
+                  report.coverage === "partial" ||
+                  report.rankingDay !== rankingDayAt(now) ||
+                  report.observedAt < now - 5 * 60_000,
+              ),
+              lastSyncedAt: latest || null,
+            };
+          }),
+        )
+      : [];
+    const key = args.list ? await savedKey(ctx, profile.authSubject) : null;
+    return { authSubject: profile.authSubject, digest: key?.digest ?? null, macs };
   },
 });
 
@@ -191,7 +222,7 @@ export const replaceKey = internalMutation({
       args.newDigest,
       args.revokeGeneration,
     );
-    await ctx.db.patch(profile._id, { recoveryAttemptId: undefined });
+    await ctx.db.patch(profile._id, { recoveryAttemptId: undefined, macPairing: undefined });
     if (target) {
       const remaining = devices.filter((device) => device._id !== target._id);
       const next = remaining[0]!;
@@ -209,5 +240,80 @@ export const replaceKey = internalMutation({
       await freezeTransferDayUsage(ctx, profile._id, [target], next._id, rankingDayAt());
     }
     return true;
+  },
+});
+
+export const claimLinkedMac = internalMutation({
+  args: {
+    installationDigest: v.string(),
+    pairingDigest: v.union(v.string(), v.null()),
+    touchGrassId: v.string(),
+  },
+  returns: v.union(
+    v.null(),
+    v.object({
+      activeMacActivatedAt: v.number(),
+      activeMacGeneration: v.number(),
+      authSubject: v.string(),
+      displayName: v.string(),
+      touchGrassId: v.string(),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    if (!args.pairingDigest) return null;
+    const profile = await ctx.db
+      .query("tokenmaxxers")
+      .withIndex("by_public_id", (q) => q.eq("publicId", args.touchGrassId))
+      .unique();
+    if (!profile?.activeDeviceId) return null;
+    const attempt = profile.recoveryAttemptId ? await ctx.db.get(profile.recoveryAttemptId) : null;
+    if (attempt && attempt.authFinalizedAt === undefined) return null;
+    const devices = await trustedDevices(ctx, profile);
+    const primary = devices.find((device) => device._id === profile.activeDeviceId);
+    if (!primary) return null;
+    const existing = devices.find(
+      (device) => device.installationCredentialDigest === args.installationDigest,
+    );
+    const result = {
+      authSubject: profile.authSubject,
+      displayName: profile.displayName,
+      touchGrassId: profile.publicId,
+    };
+    if (existing) {
+      // A retry after a lost reply must use the same installation secret.
+      if (!existing.linked) return null;
+      return {
+        ...result,
+        activeMacGeneration: existing.generation,
+        activeMacActivatedAt: existing.createdAt,
+      };
+    }
+    const now = Date.now();
+    const pairing = profile.macPairing;
+    const generation = (profile.lastIssuedGeneration ?? primary.generation) + 1;
+    if (
+      !pairing ||
+      pairing.expiresAt <= now ||
+      pairing.digest !== args.pairingDigest ||
+      !devices.some((device) => device._id === pairing.issuer) ||
+      devices.length >= MAX_TRUSTED_MACS ||
+      !Number.isSafeInteger(generation)
+    )
+      return null;
+    const deviceId = await ctx.db.insert("devices", {
+      createdAt: now,
+      generation,
+      installationCredentialDigest: args.installationDigest,
+      lastSeenAt: now,
+      linked: true,
+      tokenmaxxerId: profile._id,
+      usageBackfillCompletedAt: null,
+    });
+    await ctx.db.patch(profile._id, {
+      macPairing: undefined,
+      lastIssuedGeneration: generation,
+      linkedDeviceIds: [...(profile.linkedDeviceIds ?? []), deviceId],
+    });
+    return { ...result, activeMacGeneration: generation, activeMacActivatedAt: now };
   },
 });

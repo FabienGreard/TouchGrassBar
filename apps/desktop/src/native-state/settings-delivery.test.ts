@@ -30,7 +30,6 @@ const settingsState = {
 
 const fakeRecoveryKey = "2".repeat(48);
 const recoveryCredentials = {
-  mode: "add" as const,
   recoveryKey: fakeRecoveryKey,
   touchGrassId: "TG-234567",
 };
@@ -46,6 +45,7 @@ function port(): SettingsPort & {
   let clearRecovery = ignoreRecoveryClear;
   return {
     clearRecovery: () => clearRecovery(),
+    createPairingCode: vi.fn(),
     hide: vi.fn(async () => ({ ok: true as const, value: undefined })),
     listProfileMacs: vi.fn(async () => ({ ok: true as const, value: [] })),
     replaceRecoveryKey: vi.fn(async () => ({ ok: true as const, value: settingsState })),
@@ -108,8 +108,22 @@ const readyProfile = {
   section: "profile",
   recoveryKeySuffix: "222",
 };
-const currentMac = { current: true, activatedAt: 123, generation: 1, hasCurrentKey: true };
-const otherMac = { current: false, activatedAt: 456, generation: 2, hasCurrentKey: false };
+const currentMac = {
+  current: true,
+  activatedAt: 123,
+  generation: 1,
+  lastSyncedAt: 456,
+  incomplete: false,
+  hasCurrentKey: true,
+};
+const otherMac = {
+  current: false,
+  activatedAt: 456,
+  generation: 2,
+  lastSyncedAt: null,
+  incomplete: true,
+  hasCurrentKey: false,
+};
 
 async function connectedSettings() {
   const native = port();
@@ -122,6 +136,24 @@ async function connectedSettings() {
 }
 
 describe("Settings delivery", () => {
+  test("a trusted Mac can pair without a Recovery Key while the Mac list loads", async () => {
+    const { delivery, native } = await connectedSettings();
+    const pairingCode = "X".repeat(24);
+    native.createPairingCode = vi.fn().mockResolvedValue({ ok: true, value: pairingCode });
+    let finishList!: (outcome: Awaited<ReturnType<SettingsPort["listProfileMacs"]>>) => void;
+    native.listProfileMacs = vi.fn().mockReturnValue(
+      new Promise((resolve) => {
+        finishList = resolve;
+      }),
+    );
+    const refresh = delivery.refreshMacs();
+    expect(await delivery.createPairingCode()).toBe(true);
+    finishList({ ok: true, value: [{ ...currentMac, hasCurrentKey: false }] });
+    await refresh;
+    expect(delivery.getSnapshot().pairingCode).toBe(pairingCode);
+    expect(await delivery.revealRecoveryKey()).toBe(false);
+  });
+
   test("a Settings read started before a key change cannot overwrite the reconciled key", async () => {
     const { delivery, native } = await connectedSettings();
     let finishRead!: (value: SettingsPortOutcome<unknown>) => void;
@@ -196,7 +228,16 @@ describe("Settings delivery", () => {
     expect(await delivery.revealRecoveryKey()).toBe(true);
     native.listProfileMacs = vi.fn().mockResolvedValue({
       ok: true,
-      value: [{ current: true, activatedAt: 123, generation: 1, hasCurrentKey: false }],
+      value: [
+        {
+          current: true,
+          activatedAt: 123,
+          generation: 1,
+          lastSyncedAt: 456,
+          incomplete: false,
+          hasCurrentKey: false,
+        },
+      ],
     });
     const refresh = delivery.refreshMacs();
     expect(delivery.getSnapshot().recoveryKey).toBeNull();
@@ -237,7 +278,16 @@ describe("Settings delivery", () => {
       .mockResolvedValueOnce({ ok: false, fault: { code: "profile-macs-unavailable" } })
       .mockResolvedValue({
         ok: true,
-        value: [{ current: true, activatedAt: 123, generation: 1, hasCurrentKey: true }],
+        value: [
+          {
+            current: true,
+            activatedAt: 123,
+            generation: 1,
+            lastSyncedAt: 456,
+            incomplete: false,
+            hasCurrentKey: true,
+          },
+        ],
       });
     const delivery = createSettingsDelivery(native);
     await delivery.activate();
@@ -258,8 +308,22 @@ describe("Settings delivery", () => {
       section: "profile",
       recoveryKeySuffix: "222",
     };
-    const current = { current: true, activatedAt: 123, generation: 1, hasCurrentKey: false };
-    const other = { current: false, activatedAt: 456, generation: 2, hasCurrentKey: false };
+    const current = {
+      current: true,
+      activatedAt: 123,
+      generation: 1,
+      lastSyncedAt: 456,
+      incomplete: false,
+      hasCurrentKey: false,
+    };
+    const other = {
+      current: false,
+      activatedAt: 456,
+      generation: 2,
+      lastSyncedAt: null,
+      incomplete: true,
+      hasCurrentKey: false,
+    };
     native.read = vi.fn().mockResolvedValue({ ok: true, value: active });
     native.listProfileMacs = vi
       .fn()
@@ -907,4 +971,23 @@ describe("Settings delivery", () => {
       },
     });
   });
+});
+
+test("Mac pairing requires Profile settings and clears the code when the window closes", async () => {
+  const native = port();
+  const code = "X".repeat(24);
+  native.createPairingCode = vi.fn(async () => ({
+    ok: true as const,
+    value: code,
+  }));
+  const delivery = createSettingsDelivery(native);
+  await delivery.activate();
+  expect(await delivery.createPairingCode()).toBe(false);
+  expect(native.createPairingCode).not.toHaveBeenCalled();
+  delivery.selectSection("profile");
+  await delivery.createPairingCode();
+  expect(native.createPairingCode).toHaveBeenCalledOnce();
+  expect(delivery.getSnapshot().pairingCode).toBe(code);
+  native.clearRecovery();
+  expect(delivery.getSnapshot().pairingCode).toBeNull();
 });

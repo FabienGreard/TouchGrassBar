@@ -9,11 +9,11 @@ use std::{
 };
 
 use convex::{ConvexClient, FunctionResult, Value};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
-use crate::lifecycle::{DesktopLifecycle, SettingsProfileAuthorization};
+use crate::lifecycle::{DesktopLifecycle, ProfileActivation, SettingsProfileAuthorization};
 use crate::sanitized::SanitizedProfileOutcome;
 
 const KEYCHAIN_SERVICE: &str = "app.touchgrass.bar.profile";
@@ -22,6 +22,8 @@ const UPDATE_DISPLAY_NAME_MUTATION: &str = "tokenmaxxers:updateDisplayName";
 const PREPARE_PATH: &str = "/api/auth/touchgrass/prepare";
 const SIGN_UP_PATH: &str = "/api/auth/sign-up/email";
 const SIGN_IN_PATH: &str = "/api/auth/sign-in/username";
+const CONNECT_MAC_PATH: &str = "/api/auth/touchgrass/mac";
+const MAC_UNAVAILABLE: &str = "Mac connection unavailable";
 const PREPARE_RECOVERY_PATH: &str = "/api/auth/touchgrass/recovery/prepare";
 const COMMIT_RECOVERY_PATH: &str = "/api/auth/touchgrass/recovery/commit";
 const MAC_SESSION_PATH: &str = "/api/auth/touchgrass/mac/session";
@@ -347,27 +349,10 @@ struct PreparedProfile {
 
 #[derive(Clone, Debug)]
 struct PreparedRecovery {
-    mode: RecoveryMode,
     state: RecoveryStage,
     expires_at_ms: u64,
     recovery_proof: Secret,
     touch_grass_id: String,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum RecoveryMode {
-    Recover,
-    Add,
-}
-
-impl RecoveryMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Recover => "recover",
-            Self::Add => "add",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -385,7 +370,7 @@ impl PreparedRecovery {
 
     fn encode(&self) -> Secret {
         Secret::new(format!(
-            "{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
             self.touch_grass_id,
             self.expires_at_ms,
             self.recovery_proof.expose(),
@@ -395,12 +380,11 @@ impl PreparedRecovery {
                 RecoveryStage::ServerCommitted => "server-committed",
                 RecoveryStage::LocalCommitted => "local-committed",
             },
-            self.mode.as_str()
         ))
     }
 
     fn decode(value: &Secret) -> Result<Self, ProfileError> {
-        let mut fields = value.expose().splitn(5, '\n');
+        let mut fields = value.expose().splitn(4, '\n');
         let (Some(touch_grass_id), Some(expires_at), Some(recovery_proof)) =
             (fields.next(), fields.next(), fields.next())
         else {
@@ -421,11 +405,6 @@ impl PreparedRecovery {
                 Some(_) => {
                     return Err(ProfileError::message("Profile recovery unavailable"));
                 }
-            },
-            mode: match fields.next() {
-                Some("recover") | None => RecoveryMode::Recover,
-                Some("add") => RecoveryMode::Add,
-                Some(_) => return Err(ProfileError::message("Profile recovery unavailable")),
             },
             expires_at_ms,
             recovery_proof: Secret::new(recovery_proof.to_owned()),
@@ -503,6 +482,8 @@ pub struct TrustedMac {
     activated_at: u64,
     current: bool,
     has_current_key: bool,
+    last_synced_at: Option<u64>,
+    incomplete: bool,
 }
 
 impl MacCredential {
@@ -514,7 +495,28 @@ impl MacCredential {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MacSession {
+    active_mac_activated_at: u64,
+    active_mac_generation: u64,
+    display_name: String,
+    touch_grass_id: String,
+    token: String,
+}
+
 trait ProfileTransport: Send + Sync {
+    fn pair_mac(
+        &self,
+        touch_grass_id: &str,
+        installation_credential: &Secret,
+        pairing_code: &Secret,
+    ) -> Result<MacSession, ProfileError>;
+    fn create_mac_pairing(
+        &self,
+        session: &Secret,
+        payload: BTreeMap<String, Value>,
+    ) -> Result<(), ProfileError>;
     fn prepare(&self) -> Result<PreparedProfile, ProfileError>;
     fn sign_up(
         &self,
@@ -541,7 +543,6 @@ trait ProfileTransport: Send + Sync {
     ) -> Result<(), ProfileError>;
     fn prepare_recovery(
         &self,
-        mode: RecoveryMode,
         touch_grass_id: &str,
         recovery_key: &Secret,
         replacement_recovery_key: &Secret,
@@ -684,6 +685,27 @@ pub(crate) struct ProfileProvisioningOutcome {
     pub(crate) profile: SanitizedProfileOutcome,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum MacOperation {
+    Pair,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum MacResult {
+    Pair {
+        #[schemars(regex(
+            pattern = "^[23456789ABCDEFGHJKMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz]{24}$"
+        ))]
+        pairing_code: String,
+    },
+}
+
 pub(crate) struct ProfileCoordinator {
     active_mac_authority: Mutex<Option<ActiveMacActivation>>,
     lifecycle: DesktopLifecycle,
@@ -784,25 +806,103 @@ impl ProfileCoordinator {
         }))
     }
 
+    pub(crate) fn manage_macs(
+        &self,
+        authorization: SettingsProfileAuthorization,
+        MacOperation::Pair: MacOperation,
+    ) -> Result<MacResult, ProfileError> {
+        let unavailable = ProfileError::message(MAC_UNAVAILABLE);
+        if !self.lifecycle.is_current_profile_settings(authorization) {
+            return Err(unavailable);
+        }
+        let credentials = self.active_sync_credentials()?.ok_or(unavailable)?;
+        let code = Secret::new(generate_secret(24)?);
+        let payload = BTreeMap::from([
+            (
+                "pairingCode".to_owned(),
+                Value::String(code.expose().to_owned()),
+            ),
+            (
+                "activeMacGeneration".to_owned(),
+                Value::Float64(credentials.active_mac_generation as f64),
+            ),
+            (
+                "installationCredential".to_owned(),
+                Value::String(credentials.installation_credential.expose().to_owned()),
+            ),
+        ]);
+        let request =
+            |session: &Secret| self.transport.create_mac_pairing(session, payload.clone());
+        match request(&credentials.session) {
+            Err(error) if error.is_authority_rejected() => {
+                let fresh = self
+                    .refresh_active_sync_session(&credentials.session)?
+                    .ok_or(unavailable)?;
+                request(&fresh)?
+            }
+            outcome => outcome?,
+        };
+        if !self.lifecycle.is_current_profile_settings(authorization) {
+            return Err(unavailable);
+        }
+        Ok(MacResult::Pair {
+            pairing_code: code.expose().to_owned(),
+        })
+    }
+
+    pub(crate) fn connect_mac(
+        &self,
+        touch_grass_id: &str,
+        pairing_code: &Secret,
+    ) -> Result<ProfileProvisioningOutcome, ProfileError> {
+        if !self.lifecycle.can_pair_mac()
+            || self
+                .custody
+                .read(SecretKind::RecoveryPreparation)?
+                .is_some()
+            || self.custody.read(SecretKind::RecoveryKey)?.is_some()
+            || !valid_touch_grass_id(touch_grass_id)
+            || pairing_code.expose().len() != 24
+            || !pairing_code
+                .expose()
+                .bytes()
+                .all(|byte| SECRET_ALPHABET.contains(&byte))
+        {
+            return Err(ProfileError::message(MAC_UNAVAILABLE));
+        }
+        // Keep the same credential if the connection fails after the server accepts the code.
+        let installation = self.ensure_secret(SecretKind::InstallationCredential, 52)?;
+        let result = self
+            .transport
+            .pair_mac(touch_grass_id, &installation, pairing_code)?;
+        let activation = ActiveMacActivation {
+            activated_at: result.active_mac_activated_at,
+            generation: result.active_mac_generation,
+        };
+        self.custody
+            .write(SecretKind::BetterAuthSession, &Secret::new(result.token))?;
+        self.lifecycle
+            .activate_existing_profile(
+                &result.display_name,
+                touch_grass_id,
+                ProfileActivation::Pair,
+            )
+            .map_err(ProfileError::message)?;
+        *self
+            .active_mac_authority
+            .lock()
+            .map_err(|_| ProfileError::message(MAC_UNAVAILABLE))? = Some(activation);
+        Ok(ProfileProvisioningOutcome {
+            activation,
+            profile: SanitizedProfileOutcome::Ready {
+                display_name: result.display_name,
+                touch_grass_id: touch_grass_id.to_owned(),
+            },
+        })
+    }
+
     pub(crate) fn recover_profile(
         &self,
-        touch_grass_id: &str,
-        recovery_key: &Secret,
-    ) -> Result<ProfileProvisioningOutcome, ProfileError> {
-        self.connect_mac(RecoveryMode::Recover, touch_grass_id, recovery_key)
-    }
-
-    pub(crate) fn add_mac(
-        &self,
-        touch_grass_id: &str,
-        recovery_key: &Secret,
-    ) -> Result<ProfileProvisioningOutcome, ProfileError> {
-        self.connect_mac(RecoveryMode::Add, touch_grass_id, recovery_key)
-    }
-
-    fn connect_mac(
-        &self,
-        mode: RecoveryMode,
         touch_grass_id: &str,
         recovery_key: &Secret,
     ) -> Result<ProfileProvisioningOutcome, ProfileError> {
@@ -811,7 +911,6 @@ impl ProfileCoordinator {
             let dummy_replacement_key = Secret::new("3".repeat(48));
             let dummy_attempt_id = Secret::new("4".repeat(32));
             let _ = self.transport.prepare_recovery(
-                mode,
                 "TG-222222",
                 &dummy_recovery_key,
                 &dummy_replacement_key,
@@ -822,7 +921,7 @@ impl ProfileCoordinator {
         let staged = match self.custody.read(SecretKind::RecoveryPreparation)? {
             Some(value) => {
                 let prepared = PreparedRecovery::decode(&value)?;
-                if prepared.mode == mode && prepared.matches_profile(touch_grass_id) {
+                if prepared.matches_profile(touch_grass_id) {
                     Some(prepared)
                 } else if prepared.state == RecoveryStage::Prepared {
                     self.clear_recovery_staging()?;
@@ -846,20 +945,18 @@ impl ProfileCoordinator {
         let mut prepared = match staged {
             Some(prepared) if prepared.expires_at_ms > unix_time_ms()? => prepared,
             Some(prepared) if server_committed => self.prepare_recovery(
-                mode,
                 &prepared.touch_grass_id,
                 &replacement_recovery_key,
                 RecoveryStage::ServerCommitted,
             )?,
             Some(prepared) if prepared.state == RecoveryStage::CommitSent => self
                 .prepare_recovery(
-                    mode,
                     &prepared.touch_grass_id,
                     recovery_key,
                     RecoveryStage::CommitSent,
                 )?,
             Some(_) | None => {
-                self.prepare_recovery(mode, touch_grass_id, recovery_key, RecoveryStage::Prepared)?
+                self.prepare_recovery(touch_grass_id, recovery_key, RecoveryStage::Prepared)?
             }
         };
         let current_recovery_key = if server_committed {
@@ -869,12 +966,6 @@ impl ProfileCoordinator {
         };
         let first_submission = prepared.state == RecoveryStage::Prepared;
         if first_submission {
-            if mode == RecoveryMode::Add
-                && let Err(error) = self.check_existing_mac(&prepared.touch_grass_id)
-            {
-                self.clear_recovery_staging()?;
-                return Err(error);
-            }
             prepared.state = RecoveryStage::CommitSent;
             self.custody
                 .write(SecretKind::RecoveryPreparation, &prepared.encode())?;
@@ -913,21 +1004,8 @@ impl ProfileCoordinator {
         )
     }
 
-    fn check_existing_mac(&self, touch_grass_id: &str) -> Result<(), ProfileError> {
-        if self.lifecycle.ready_touch_grass_id().as_deref() != Some(touch_grass_id) {
-            return Ok(());
-        }
-        let mac = self.mac_credential(touch_grass_id.to_owned())?;
-        match self.transport.trusted_macs(&mac, None) {
-            Err(error) if error.is_authority_rejected() => Ok(()),
-            Err(error) => Err(error),
-            Ok(_) => Err(ProfileError::message("This Mac is already connected")),
-        }
-    }
-
     fn prepare_recovery(
         &self,
-        mode: RecoveryMode,
         touch_grass_id: &str,
         recovery_key: &Secret,
         state: RecoveryStage,
@@ -938,7 +1016,6 @@ impl ProfileCoordinator {
         let _replacement_installation_credential =
             self.ensure_secret(SecretKind::ReplacementInstallationCredential, 52)?;
         let mut prepared = self.transport.prepare_recovery(
-            mode,
             touch_grass_id,
             recovery_key,
             &replacement_recovery_key,
@@ -979,7 +1056,11 @@ impl ProfileCoordinator {
         )?;
         self.custody.write(SecretKind::BetterAuthSession, session)?;
         self.lifecycle
-            .recover_profile(&committed.display_name, &committed.touch_grass_id)
+            .activate_existing_profile(
+                &committed.display_name,
+                &committed.touch_grass_id,
+                ProfileActivation::Recover,
+            )
             .map_err(ProfileError::message)?;
         *self
             .active_mac_authority
@@ -1024,7 +1105,6 @@ impl ProfileCoordinator {
     pub(crate) fn complete_local_recovery_if_ready(
         &self,
         touch_grass_id: &str,
-        mode: RecoveryMode,
     ) -> Result<bool, ProfileError> {
         let Some(prepared) = self.custody.read(SecretKind::RecoveryPreparation)? else {
             return Ok(false);
@@ -1034,7 +1114,7 @@ impl ProfileCoordinator {
             return Ok(false);
         }
         self.complete_recovery()?;
-        Ok(prepared.mode == mode && prepared.matches_profile(touch_grass_id))
+        Ok(prepared.matches_profile(touch_grass_id))
     }
 
     pub(crate) fn complete_recovery(&self) -> Result<(), ProfileError> {
@@ -1617,6 +1697,53 @@ struct ConvexTokenResponse {
 }
 
 impl ProfileTransport for HttpProfileTransport {
+    fn pair_mac(
+        &self,
+        touch_grass_id: &str,
+        installation_credential: &Secret,
+        pairing_code: &Secret,
+    ) -> Result<MacSession, ProfileError> {
+        let result: MacSession = self.mac_request(
+            CONNECT_MAC_PATH,
+            serde_json::json!({
+                "touchGrassId": touch_grass_id,
+                "installationCredential": installation_credential.expose(),
+                "pairingCode": pairing_code.expose(),
+            }),
+        )?;
+        if result.touch_grass_id != touch_grass_id
+            || !valid_touch_grass_id(&result.touch_grass_id)
+            || !(2..=MAX_SAFE_INTEGER).contains(&result.active_mac_generation)
+            || result.active_mac_activated_at > MAX_SAFE_INTEGER
+            || OffsetDateTime::from_unix_timestamp_nanos(
+                i128::from(result.active_mac_activated_at) * 1_000_000,
+            )
+            .is_err()
+            || result.display_name.trim().is_empty()
+            || result.display_name.chars().count() > 40
+            || result.token.is_empty()
+        {
+            return Err(ProfileError::authority_rejected());
+        }
+        Ok(result)
+    }
+
+    fn create_mac_pairing(
+        &self,
+        session: &Secret,
+        payload: BTreeMap<String, Value>,
+    ) -> Result<(), ProfileError> {
+        match self.mutate_profile(
+            session,
+            "tokenmaxxers:createMacPairing",
+            payload,
+            MAC_UNAVAILABLE,
+        )? {
+            Value::Null => Ok(()),
+            _ => Err(ProfileError::message(MAC_UNAVAILABLE)),
+        }
+    }
+
     fn prepare(&self) -> Result<PreparedProfile, ProfileError> {
         let response = self
             .client
@@ -1710,6 +1837,9 @@ impl ProfileTransport for HttpProfileTransport {
                 mac.generation == 0
                     || mac.generation > MAX_SAFE_INTEGER
                     || mac.activated_at > MAX_SAFE_INTEGER
+                    || mac
+                        .last_synced_at
+                        .is_some_and(|time| time > MAX_SAFE_INTEGER)
                     || (mac.has_current_key && !mac.current)
             })
         {
@@ -1743,7 +1873,6 @@ impl ProfileTransport for HttpProfileTransport {
 
     fn prepare_recovery(
         &self,
-        mode: RecoveryMode,
         touch_grass_id: &str,
         recovery_key: &Secret,
         replacement_recovery_key: &Secret,
@@ -1754,7 +1883,6 @@ impl ProfileTransport for HttpProfileTransport {
             .post(self.endpoint(PREPARE_RECOVERY_PATH)?)
             .json(&serde_json::json!({
                 "attemptId": attempt_id.expose(),
-                "mode": mode.as_str(),
                 "recoveryKey": recovery_key.expose(),
                 "replacementRecoveryKey": replacement_recovery_key.expose(),
                 "touchGrassId": touch_grass_id,
@@ -1776,7 +1904,6 @@ impl ProfileTransport for HttpProfileTransport {
             return Err(ProfileError::message("Profile recovery unavailable"));
         }
         Ok(PreparedRecovery {
-            mode,
             state: RecoveryStage::Prepared,
             expires_at_ms: response.expires_at,
             recovery_proof: Secret::new(response.recovery_proof),
@@ -1961,7 +2088,7 @@ mod tests {
 
     struct FakeTransport {
         delayed_revoke_key: Mutex<Option<Secret>>,
-        mac_list_failure: Mutex<Option<ProfileError>>,
+        paired: AtomicBool,
         current_key: Mutex<Option<Secret>>,
         second_mac_revoked: AtomicBool,
         lose_key_response: AtomicBool,
@@ -1994,7 +2121,7 @@ mod tests {
                 .collect::<String>();
             Self {
                 delayed_revoke_key: Mutex::new(None),
-                mac_list_failure: Mutex::new(None),
+                paired: AtomicBool::new(false),
                 current_key: Mutex::new(None),
                 second_mac_revoked: AtomicBool::new(false),
                 lose_key_response: AtomicBool::new(false),
@@ -2075,6 +2202,51 @@ mod tests {
     }
 
     impl ProfileTransport for FakeTransport {
+        fn pair_mac(
+            &self,
+            id: &str,
+            credential: &Secret,
+            code: &Secret,
+        ) -> Result<MacSession, ProfileError> {
+            if credential.expose().len() != 52
+                || id != self.touch_grass_id()
+                || code.expose() != "X".repeat(24)
+            {
+                return Err(ProfileError::authority_rejected());
+            }
+            self.account_exists.store(true, Ordering::SeqCst);
+            self.paired.store(true, Ordering::SeqCst);
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(ProfileError::message("request timed out"));
+            }
+            Ok(MacSession {
+                active_mac_activated_at: ACTIVE_MAC_ACTIVATED_AT,
+                active_mac_generation: 2,
+                display_name: "Fabien".to_owned(),
+                touch_grass_id: id.to_owned(),
+                token: generate_secret(52)?,
+            })
+        }
+
+        fn create_mac_pairing(
+            &self,
+            _session: &Secret,
+            payload: BTreeMap<String, Value>,
+        ) -> Result<(), ProfileError> {
+            assert_eq!(payload.len(), 3);
+            assert!(
+                matches!(payload.get("pairingCode"), Some(Value::String(code)) if code.len() == 24)
+            );
+            assert!(
+                matches!(payload.get("installationCredential"), Some(Value::String(credential)) if credential.len() == 52)
+            );
+            assert!(matches!(
+                payload.get("activeMacGeneration"),
+                Some(Value::Float64(1.0))
+            ));
+            Ok(())
+        }
+
         fn prepare(&self) -> Result<PreparedProfile, ProfileError> {
             if self.fail_next.swap(false, Ordering::SeqCst) {
                 return Err(ProfileError::message("Profile creation pending"));
@@ -2126,23 +2298,26 @@ mod tests {
             _mac: &MacCredential,
             recovery_key: Option<&Secret>,
         ) -> Result<Vec<TrustedMac>, ProfileError> {
-            if let Some(error) = self.mac_list_failure.lock().unwrap().take() {
-                return Err(error);
-            }
             let current = self.current_key.lock().unwrap();
+            let has_key = recovery_key.is_some()
+                && recovery_key.map(Secret::expose) == current.as_ref().map(Secret::expose);
+            let paired = self.paired.load(Ordering::SeqCst);
             let mut macs = vec![
                 TrustedMac {
                     generation: 1,
                     activated_at: ACTIVE_MAC_ACTIVATED_AT,
-                    current: true,
-                    has_current_key: recovery_key.is_some()
-                        && recovery_key.map(Secret::expose) == current.as_ref().map(Secret::expose),
+                    current: !paired,
+                    last_synced_at: Some(ACTIVE_MAC_ACTIVATED_AT),
+                    incomplete: false,
+                    has_current_key: !paired && has_key,
                 },
                 TrustedMac {
                     generation: 2,
                     activated_at: ACTIVE_MAC_ACTIVATED_AT + 1000,
-                    current: false,
-                    has_current_key: false,
+                    current: paired,
+                    has_current_key: paired && has_key,
+                    last_synced_at: None,
+                    incomplete: true,
                 },
             ];
             if self.second_mac_revoked.load(Ordering::SeqCst) {
@@ -2182,7 +2357,6 @@ mod tests {
 
         fn prepare_recovery(
             &self,
-            mode: RecoveryMode,
             _touch_grass_id: &str,
             recovery_key: &Secret,
             replacement_recovery_key: &Secret,
@@ -2194,7 +2368,6 @@ mod tests {
             *self.prepared_replacement_recovery_key.lock().unwrap() =
                 Some(replacement_recovery_key.expose().to_owned());
             Ok(PreparedRecovery {
-                mode,
                 state: RecoveryStage::Prepared,
                 expires_at_ms: u64::MAX,
                 recovery_proof: Secret::new(generate_secret(64)?),
@@ -2256,7 +2429,11 @@ mod tests {
             }
             Ok(EnsuredProfileAuthority {
                 active_mac_activated_at: ACTIVE_MAC_ACTIVATED_AT,
-                active_mac_generation: 1,
+                active_mac_generation: if self.paired.load(Ordering::SeqCst) {
+                    2
+                } else {
+                    1
+                },
                 touch_grass_id,
             })
         }
@@ -2391,6 +2568,125 @@ mod tests {
     }
 
     #[test]
+    fn pairing_preserves_the_existing_profile_and_refreshes_without_a_recovery_key() {
+        let fixture = ProfileFixture::new();
+        let id = fixture.transport.touch_grass_id();
+        let code = Secret::new("X".repeat(24));
+        assert!(
+            fixture
+                .coordinator
+                .connect_mac(id, &Secret::new("Y".repeat(24)))
+                .is_err()
+        );
+        assert!(fixture.lifecycle.should_show_bootstrap());
+        let outcome = fixture.coordinator.connect_mac(id, &code).unwrap();
+        assert_eq!(outcome.activation.generation, 2);
+        assert!(fixture.lifecycle.bootstrap_completion_ready());
+        assert_eq!(
+            fixture.lifecycle.ready_touch_grass_id().as_deref(),
+            Some(id)
+        );
+        assert!(!fixture.custody.contains(SecretKind::RecoveryKey));
+        let initial = fixture
+            .coordinator
+            .active_sync_credentials()
+            .unwrap()
+            .unwrap();
+        let restart = ProfileCoordinator::new(
+            fixture.lifecycle.clone(),
+            fixture.custody.clone(),
+            fixture.transport.clone(),
+        );
+        let session = restart
+            .refresh_active_sync_session(&initial.session)
+            .unwrap()
+            .unwrap();
+        assert_ne!(session.expose(), initial.session.expose());
+        assert_eq!(fixture.transport.sign_in_count(), 1);
+        let resumed = restart.active_sync_credentials().unwrap().unwrap();
+        assert_eq!(resumed.active_mac_generation, 2);
+        assert_eq!(
+            resumed.installation_credential.expose(),
+            initial.installation_credential.expose()
+        );
+        assert!(restart.connect_mac("TG-ZZZZ22", &code).is_err());
+        assert_eq!(
+            fixture.lifecycle.ready_touch_grass_id().as_deref(),
+            Some(id)
+        );
+        for boundary in fixture.public_boundaries() {
+            fixture.assert_public_boundary_is_sanitized(&boundary);
+            assert!(!boundary.contains(code.expose()));
+        }
+    }
+
+    #[test]
+    fn interrupted_pairing_reuses_the_installation_and_can_replace_a_lost_key() {
+        let fixture = ProfileFixture::new();
+        let id = fixture.transport.touch_grass_id();
+        let code = Secret::new("X".repeat(24));
+        fixture.transport.fail_next_attempt();
+        assert!(fixture.coordinator.connect_mac(id, &code).is_err());
+        assert!(fixture.lifecycle.should_show_bootstrap());
+        let installation = fixture
+            .custody
+            .read(SecretKind::InstallationCredential)
+            .unwrap()
+            .unwrap();
+
+        let restart = ProfileCoordinator::new(
+            fixture.lifecycle.clone(),
+            fixture.custody.clone(),
+            fixture.transport.clone(),
+        );
+        let paired = restart.connect_mac(id, &code).unwrap();
+        assert_eq!(paired.activation.generation, 2);
+        let credentials = restart.active_sync_credentials().unwrap().unwrap();
+        assert!(credentials.installation_credential.expose() == installation.expose());
+        fixture
+            .lifecycle
+            .request_settings_section(crate::lifecycle::SettingsSection::Profile);
+        let auth = fixture.lifecycle.authorize_profile_settings().unwrap();
+        assert!(restart.recovery_key(auth).is_err());
+        restart.replace_recovery_key(auth).unwrap();
+        assert!(restart.recovery_key(auth).is_ok());
+        let macs = restart.trusted_macs(auth).unwrap();
+        assert_eq!(macs.len(), 2);
+        assert!(
+            macs.iter()
+                .any(|mac| mac.current && mac.generation == 2 && mac.has_current_key)
+        );
+    }
+
+    #[test]
+    fn mac_management_requires_the_current_profile_settings_and_keeps_custody_private() {
+        let fixture = ProfileFixture::new();
+        fixture.complete_bootstrap();
+        fixture.coordinator.retry_pending().unwrap();
+        fixture
+            .lifecycle
+            .request_settings_section(crate::lifecycle::SettingsSection::Profile);
+        let auth = fixture.lifecycle.authorize_profile_settings().unwrap();
+        let MacResult::Pair { pairing_code } = fixture
+            .coordinator
+            .manage_macs(auth, MacOperation::Pair)
+            .unwrap();
+        assert_eq!(pairing_code.len(), 24);
+        for boundary in fixture.public_boundaries() {
+            assert!(!boundary.contains(&pairing_code));
+        }
+        fixture
+            .lifecycle
+            .request_settings_section(crate::lifecycle::SettingsSection::General);
+        assert!(
+            fixture
+                .coordinator
+                .manage_macs(auth, MacOperation::Pair)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn recovery_key_suffix_is_limited_to_the_real_final_characters() {
         let key = Secret::new("not-a-secret".to_owned());
 
@@ -2492,6 +2788,52 @@ mod tests {
         server.join().unwrap();
 
         assert_eq!(prepared.touch_grass_id, "TG-234567");
+    }
+
+    #[test]
+    fn only_a_new_mac_generation_can_pair_and_renew_without_a_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for (path, body) in [
+                (
+                    "/api/auth/touchgrass/mac",
+                    r#"{"touchGrassId":"TG-234567","activeMacGeneration":1,"activeMacActivatedAt":10,"displayName":"Owner","token":"first"}"#,
+                ),
+                (
+                    "/api/auth/touchgrass/mac",
+                    r#"{"touchGrassId":"TG-234567","activeMacGeneration":3,"activeMacActivatedAt":20,"displayName":"Owner","token":"paired"}"#,
+                ),
+                ("/api/auth/touchgrass/mac/session", r#"{"token":"renewed"}"#),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 4096];
+                let length = stream.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..length]);
+                assert!(request.starts_with(&format!("POST {path} ")));
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let transport = HttpProfileTransport {
+            auth_site_url: Some(Box::leak(format!("http://{address}").into_boxed_str())),
+            convex_url: None,
+            client: crate::native_https_client(),
+        };
+        let mac = MacCredential {
+            touch_grass_id: "TG-234567".to_owned(),
+            installation_credential: Secret::new("A".repeat(52)),
+        };
+        let code = Secret::new("X".repeat(24));
+        let pair = || transport.pair_mac(&mac.touch_grass_id, &mac.installation_credential, &code);
+        assert!(pair().is_err());
+        assert_eq!(pair().unwrap().active_mac_generation, 3);
+        assert_eq!(transport.mac_session(&mac).unwrap().expose(), "renewed");
+        server.join().unwrap();
     }
 
     #[test]
@@ -2633,6 +2975,14 @@ mod tests {
         assert_eq!(macs.len(), 2);
         assert!(macs[0].current && macs[0].has_current_key);
         assert!(!macs[1].current && !macs[1].has_current_key);
+        let response = serde_json::to_value(&macs).unwrap();
+        assert_eq!(response[0]["lastSyncedAt"], ACTIVE_MAC_ACTIVATED_AT);
+        assert_eq!(response[0]["incomplete"], false);
+        assert_eq!(
+            response[1].get("lastSyncedAt"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(response[1]["incomplete"], true);
         fixture.assert_public_boundary_is_sanitized(&serde_json::to_string(&macs).unwrap());
         fixture.custody.delete(SecretKind::RecoveryKey).unwrap();
         assert!(!fixture.coordinator.trusted_macs(authorization).unwrap()[0].has_current_key);
@@ -3189,11 +3539,7 @@ mod tests {
             }
         );
         restarted.mark_recovery_locally_committed().unwrap();
-        assert!(
-            restarted
-                .complete_local_recovery_if_ready("", RecoveryMode::Recover)
-                .unwrap()
-        );
+        assert!(restarted.complete_local_recovery_if_ready("").unwrap());
         for boundary in fixture.public_boundaries() {
             fixture.assert_public_boundary_is_sanitized(&boundary);
             assert!(!boundary.contains(key.expose()));
@@ -3259,77 +3605,6 @@ mod tests {
         assert!(fixture.coordinator.retry_pending().is_err());
         assert_eq!(fixture.transport.sign_in_count(), 0);
         assert!(fixture.lifecycle.ready_touch_grass_id().is_none());
-    }
-
-    #[test]
-    fn add_mac_checks_existing_authority_before_the_first_commit_even_without_an_id() {
-        let fixture = ProfileFixture::new();
-        fixture.complete_bootstrap();
-        fixture.coordinator.retry_pending().unwrap();
-        let key = fixture
-            .custody
-            .read(SecretKind::RecoveryKey)
-            .unwrap()
-            .unwrap();
-        let before = fixture
-            .coordinator
-            .active_sync_credentials()
-            .unwrap()
-            .unwrap();
-        for failure in [None, Some(ProfileError::message("offline"))] {
-            *fixture.transport.mac_list_failure.lock().unwrap() = failure;
-            assert!(fixture.coordinator.add_mac("", &key).is_err());
-            assert!(!fixture.custody.contains(SecretKind::RecoveryPreparation));
-            let after = fixture
-                .coordinator
-                .active_sync_credentials()
-                .unwrap()
-                .unwrap();
-            assert_eq!(after.active_mac_generation, before.active_mac_generation);
-            assert!(after.session.expose() == before.session.expose());
-            assert!(
-                after.installation_credential.expose() == before.installation_credential.expose()
-            );
-        }
-
-        *fixture.transport.mac_list_failure.lock().unwrap() =
-            Some(ProfileError::authority_rejected());
-        fixture.transport.fail_next_recovery_commit();
-        assert!(fixture.coordinator.add_mac("", &key).is_err());
-        let recovered = fixture.coordinator.add_mac("", &key).unwrap();
-        assert_eq!(recovered.activation.generation, 2);
-    }
-
-    #[test]
-    fn interrupted_add_mac_cannot_resume_as_a_recovery_that_ends_other_sessions() {
-        let fixture = ProfileFixture::new();
-        fixture
-            .transport
-            .account_exists
-            .store(true, Ordering::SeqCst);
-        fixture.transport.fail_next_recovery_commit();
-        let key = Secret::new("K".repeat(48));
-        let id = fixture.transport.touch_grass_id();
-        assert!(fixture.coordinator.add_mac(id, &key).is_err());
-        let restarted = ProfileCoordinator::new(
-            fixture.lifecycle.clone(),
-            fixture.custody.clone(),
-            fixture.transport.clone(),
-        );
-        assert!(restarted.recover_profile(id, &key).is_err());
-        let linked = restarted.add_mac(id, &key).unwrap();
-        assert_eq!(linked.activation.generation, 2);
-        assert_eq!(fixture.transport.recovery_prepare_count(), 1);
-        assert_eq!(
-            fixture.lifecycle.ready_touch_grass_id().as_deref(),
-            Some(id)
-        );
-        restarted.mark_recovery_locally_committed().unwrap();
-        assert!(
-            !restarted
-                .complete_local_recovery_if_ready(id, RecoveryMode::Recover)
-                .unwrap()
-        );
     }
 
     #[test]
@@ -3429,7 +3704,6 @@ mod tests {
             .write(
                 SecretKind::RecoveryPreparation,
                 &PreparedRecovery {
-                    mode: RecoveryMode::Recover,
                     state: RecoveryStage::CommitSent,
                     expires_at_ms: 0,
                     recovery_proof: Secret::new(generate_secret(64).unwrap()),
@@ -3517,13 +3791,13 @@ mod tests {
         assert!(
             fixture
                 .coordinator
-                .complete_local_recovery_if_ready(&touch_grass_id, RecoveryMode::Recover)
+                .complete_local_recovery_if_ready(&touch_grass_id)
                 .unwrap()
         );
         assert!(
             !fixture
                 .coordinator
-                .complete_local_recovery_if_ready(&touch_grass_id, RecoveryMode::Recover)
+                .complete_local_recovery_if_ready(&touch_grass_id)
                 .unwrap()
         );
         assert!(!fixture.custody.contains(SecretKind::ReplacementRecoveryKey));
@@ -3577,7 +3851,6 @@ mod tests {
             .write(
                 SecretKind::RecoveryPreparation,
                 &PreparedRecovery {
-                    mode: RecoveryMode::Recover,
                     state: RecoveryStage::ServerCommitted,
                     expires_at_ms: 0,
                     recovery_proof: staged.recovery_proof,

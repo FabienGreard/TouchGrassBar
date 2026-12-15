@@ -89,9 +89,9 @@ correction, or revision. A stale zero-token carryover is complete because the
 server has a newer historical revision. The Module removes it. A stale non-zero
 segment rebases and keeps its carryover tag.
 
-[ADR 0022](0022-connect-and-forget-macs.md) extends this rule to connected
+[ADR 0022](0022-share-usage-across-macs.md) extends this rule to connected
 Macs. Each Mac can retry pending uploads for UTC days after its activation
-day. The observation must be in that UTC day and within the 60-day limit.
+day. The observation must be in that UTC day. Pending uploads can outlive the 60-day display window.
 The Module sends the transfer-day carryover first, then pending days in date
 order and then current usage.
 

@@ -16,7 +16,6 @@ const bootstrapState = {
 } as const;
 
 const recoveryCredentials = {
-  mode: "add" as const,
   recoveryKey: "2".repeat(48),
   touchGrassId: "TG-234567",
 };
@@ -32,6 +31,7 @@ function port(): BootstrapPort {
         profileProvisioning: "profile-pending",
       },
     })),
+    connectMac: vi.fn(async () => ({ ok: true as const, value: undefined })),
     hide: vi.fn(async () => ({ ok: true as const, value: undefined })),
     read: vi.fn(async () => ({ ok: true as const, value: bootstrapState })),
     recoverProfile: vi.fn(async () => ({
@@ -153,6 +153,27 @@ describe("bootstrap delivery", () => {
     expect(native.hide).toHaveBeenCalledOnce();
   });
 
+  test("pairing closes onboarding without invoking recovery or retaining the code", async () => {
+    const native = port();
+    native.read = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        ...bootstrapState,
+        bootstrap: "completed" as const,
+        displayName: "Connected",
+        profileProvisioning: "ready" as const,
+        touchGrassId: "TG-234567",
+      },
+    }));
+    const delivery = createBootstrapDelivery(native);
+    const credentials = { pairingCode: "X".repeat(24), touchGrassId: "TG-234567" };
+    expect(await delivery.connectMac(credentials)).toBe(true);
+    expect(native.connectMac).toHaveBeenCalledWith(credentials);
+    expect(native.recoverProfile).not.toHaveBeenCalled();
+    expect(native.hide).toHaveBeenCalledOnce();
+    expect(JSON.stringify(delivery.getSnapshot())).not.toContain(credentials.pairingCode);
+  });
+
   test("recovers through native custody and closes only after Ready", async () => {
     const native = port();
     native.read = vi.fn(async () => ({
@@ -171,4 +192,25 @@ describe("bootstrap delivery", () => {
     expect(native.recoverProfile).toHaveBeenCalledWith(recoveryCredentials);
     expect(native.hide).toHaveBeenCalledOnce();
   });
+});
+
+test("failed pairing leaves the original setup options available", async () => {
+  const native = port();
+  native.connectMac = vi.fn(async () => ({
+    ok: false as const,
+    fault: { code: "mac-connection-unavailable" as const },
+  }));
+  const delivery = createBootstrapDelivery(native);
+  await delivery.read();
+  expect(
+    await delivery.connectMac({ pairingCode: "X".repeat(24), touchGrassId: "TG-234567" }),
+  ).toBe(false);
+  expect(delivery.getSnapshot()).toEqual({
+    phase: "ready",
+    snapshot: bootstrapState,
+    submitting: false,
+  });
+  expect(native.complete).not.toHaveBeenCalled();
+  expect(native.recoverProfile).not.toHaveBeenCalled();
+  expect(native.hide).not.toHaveBeenCalled();
 });

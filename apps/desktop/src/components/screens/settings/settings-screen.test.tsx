@@ -104,7 +104,7 @@ describe("settings screen", () => {
     expect(markup).not.toContain("local macOS Keychain");
     expect(markup).not.toContain('type="password"');
     expect(markup).not.toContain('data-slot="masked-recovery-key"');
-    expect(markup).toContain("Add this Mac or recover a Profile");
+    expect(markup).toContain("Recover a Profile");
     expect(markup).toMatch(
       /<button[^>]*data-variant="primary"[^>]*disabled=""[^>]*>Enter Recovery Key…<\/button>/,
     );

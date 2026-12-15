@@ -4,7 +4,6 @@ import betterAuthTest from "@convex-dev/better-auth/test";
 import doomerboardIndexTest from "@convex-dev/aggregate/test";
 import rateLimiterTest from "@convex-dev/rate-limiter/test";
 import { convexTest } from "convex-test";
-import { hashPassword } from "better-auth/crypto";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { api, components, internal } from "./_generated/api";
@@ -1329,10 +1328,28 @@ test("a saved key finds the right Profile without an ID or a unique Display Name
   }
 });
 
-async function connectMac(
+async function pairMac(
+  t: ReturnType<typeof testBackend>,
+  first: Awaited<ReturnType<typeof createRecoverableProfile>>,
+  letter: string,
+) {
+  const pairingCode = letter.repeat(24);
+  await first.authenticated.mutation(api.tokenmaxxers.createMacPairing, {
+    installationCredential: INSTALLATION_CREDENTIAL,
+    activeMacGeneration: 1,
+    pairingCode,
+  });
+  const mac = { installationCredential: letter.repeat(52), touchGrassId: first.touchGrassId };
+  const connected = await profilePost(t, "mac", { ...mac, pairingCode });
+  expect(connected.status).toBe(200);
+  const result = await json(connected);
+  expect(result).not.toHaveProperty("recoveryKey");
+  return { ...mac, generation: Number(result.activeMacGeneration) };
+}
+
+async function recoverMac(
   t: ReturnType<typeof testBackend>,
   profile: { touchGrassId: string; recoveryKey: string },
-  mode: "add" | "recover",
   letter: string,
 ) {
   const newRecoveryKey = replacementRecoveryKey(letter);
@@ -1340,7 +1357,6 @@ async function connectMac(
   const prepare = await profilePost(t, "recovery/prepare", {
     touchGrassId: profile.touchGrassId,
     recoveryKey: profile.recoveryKey,
-    mode,
     attemptId: recoveryAttemptId(letter),
     replacementRecoveryKey: newRecoveryKey,
   });
@@ -1366,7 +1382,7 @@ async function connectMac(
 test("adding a Mac preserves the first session and its pending uploads", async () => {
   const t = recoveryBackend();
   const first = await createRecoverableProfile(t);
-  const second = await connectMac(t, first, "add", "B");
+  const second = await pairMac(t, first, "B");
   expect(second.generation).toBe(2);
   expect(
     (await authFetch(t, "/api/auth/convex/token", { headers: bearer(first.session) })).status,
@@ -1381,9 +1397,16 @@ test("adding a Mac preserves the first session and its pending uploads", async (
   ).resolves.toMatchObject({ outcome: "committed" });
   const list = await profilePost(t, "mac/list", second);
   expect(list.status).toBe(200);
-  expect((await json(list)).macs).toEqual([
-    { generation: 2, activatedAt: Date.now(), current: true, hasCurrentKey: true },
+  expect((await json(list)).macs).toMatchObject([
     { generation: 1, activatedAt: Date.now(), current: false, hasCurrentKey: false },
+    {
+      generation: 2,
+      activatedAt: Date.now(),
+      current: true,
+      hasCurrentKey: false,
+      incomplete: true,
+      lastSyncedAt: null,
+    },
   ]);
 });
 
@@ -1410,9 +1433,9 @@ async function openMac(
 test("a trusted Mac can forget the newest Mac and replace the key without interrupting the others", async () => {
   const t = recoveryBackend();
   const first = await createRecoverableProfile(t);
-  const second = await connectMac(t, first, "add", "B");
+  const second = await pairMac(t, first, "B");
   const secondClient = await openMac(t, second);
-  const third = await connectMac(t, second, "add", "C");
+  const third = await pairMac(t, first, "C");
   const thirdClient = await openMac(t, third);
   const owner = {
     touchGrassId: first.touchGrassId,
@@ -1446,7 +1469,7 @@ test("a trusted Mac can forget the newest Mac and replace the key without interr
       await profilePost(t, "recovery/prepare", {
         touchGrassId: first.touchGrassId,
         attemptId: recoveryAttemptId("E"),
-        recoveryKey: third.recoveryKey,
+        recoveryKey: first.recoveryKey,
         replacementRecoveryKey: replacementRecoveryKey("F"),
       })
     ).status,
@@ -1463,10 +1486,9 @@ test("a trusted Mac can forget the newest Mac and replace the key without interr
       }),
     ).resolves.toMatchObject({ touchGrassId: first.touchGrassId });
   }
-  const recovered = await connectMac(
+  const recovered = await recoverMac(
     t,
     { touchGrassId: "", recoveryKey: replacement.newRecoveryKey },
-    "recover",
     "G",
   );
   expect(recovered.generation).toBe(4);
@@ -1481,7 +1503,6 @@ const upload = (
   codex: number,
   claude: number,
   revision: number,
-  cumulativeTokens?: number,
 ) => {
   const common = {
     apiEquivalentCost: null,
@@ -1493,6 +1514,17 @@ const upload = (
     revision,
   };
   return client.mutation(api.sync.dailyUsage, {
+    contributions: {
+      provider: "claude",
+      rankingDay: common.rankingDay,
+      entries: [
+        {
+          key: mac.installationCredential[0]!.toLowerCase().repeat(64),
+          tokens: claude,
+          account: false,
+        },
+      ],
+    },
     activeMacGeneration: mac.generation,
     installationCredential: mac.installationCredential,
     profileBackfillAnchor: null,
@@ -1502,7 +1534,6 @@ const upload = (
         provider: "codex",
         evidenceBasis: "provider-reported",
         observedTokens: codex,
-        ...(cumulativeTokens === undefined ? {} : { cumulativeTokens }),
       },
       { ...common, provider: "claude", evidenceBasis: "locally-derived", observedTokens: claude },
     ],
@@ -1520,10 +1551,10 @@ test("linked Macs build one daily score across retries, overlapping account tota
   });
   const firstMac = { installationCredential: INSTALLATION_CREDENTIAL, generation: 1 };
   await upload(first.authenticated, firstMac, 100, 10, 1);
-  const second = await connectMac(t, first, "add", "B");
+  const second = await pairMac(t, first, "B");
   const secondClient = await openMac(t, second);
-  await upload(secondClient, second, 120, 15, 1, 140);
-  expect(await upload(secondClient, second, 120, 15, 1, 140)).toMatchObject([
+  await upload(secondClient, second, 120, 15, 1);
+  expect(await upload(secondClient, second, 120, 15, 1)).toMatchObject([
     { outcome: "idempotent" },
     { outcome: "idempotent" },
   ]);
@@ -1536,7 +1567,7 @@ test("linked Macs build one daily score across retries, overlapping account tota
   const currentSecond = await openMac(t, second);
   await upload(currentFirst, firstMac, 60, 30, 1);
   await upload(currentSecond, second, 60, 20, 1);
-  const restored = await connectMac(t, second, "recover", "C");
+  const restored = await recoverMac(t, first, "C");
   const current = await openMac(t, restored);
   for (const days of [1, 7, 30] as const) {
     expect(await board(current, days)).toEqual([
@@ -1558,71 +1589,17 @@ test("linked Macs build one daily score across retries, overlapping account tota
   ).toMatchObject({ savedTokenmaxxerCount: 1 });
 });
 
-test("activation counts only uncovered provider tokens and preserves usage enabled on another Mac", async () => {
+test("the hourly recovery limit gives a definite refusal and leaves current Macs working", async () => {
   const t = recoveryBackend();
   const first = await createRecoverableProfile(t);
-  const snapshot = {
-    apiEquivalentCost: null,
-    correctionReason: null,
-    correctionRevision: null,
-    coverage: "complete" as const,
-    observedAt: Date.now(),
-    rankingDay: "2026-08-09",
-    revision: 1,
-    provider: "codex" as const,
-  };
-  await first.authenticated.mutation(api.sync.dailyUsage, {
-    activeMacGeneration: 1,
-    installationCredential: INSTALLATION_CREDENTIAL,
-    profileBackfillAnchor: null,
-    snapshots: [{ ...snapshot, observedTokens: 100, evidenceBasis: "locally-derived" }],
-  });
-  const second = await connectMac(t, first, "add", "B");
-  const third = await connectMac(t, second, "add", "C");
-  for (const mac of [third, second]) {
-    const client = await openMac(t, mac);
-    const authority = {
-      activeMacGeneration: Number(mac.generation),
-      installationCredential: mac.installationCredential,
-    };
-    await client.mutation(api.sync.dailyUsage, {
-      ...authority,
-      profileBackfillAnchor: null,
-      snapshots: [
-        {
-          ...snapshot,
-          observedTokens: 40,
-          cumulativeTokens: 140,
-          evidenceBasis: "provider-reported",
-        },
-      ],
-    });
-    expect(
-      await client.query(api.doomerboards.global, { scope: "codex", windowDays: 1 }),
-    ).toMatchObject([{ tokenScore: 140 }]);
-    await client.mutation(api.sync.providerSettings, {
-      ...authority,
-      enabledProviders: ["claude"],
-      revision: 1,
-    });
-  }
-  expect(
-    await first.authenticated.query(api.doomerboards.global, { scope: "codex", windowDays: 1 }),
-  ).toMatchObject([{ tokenScore: 140 }]);
-});
-
-test("the hourly connection limit gives a definite refusal and leaves current Macs working", async () => {
-  const t = recoveryBackend();
-  const first = await createRecoverableProfile(t);
-  const second = await connectMac(t, first, "add", "B");
-  const third = await connectMac(t, second, "add", "C");
-  const fourth = await connectMac(t, third, "add", "D");
+  const second = await recoverMac(t, first, "B");
+  const third = await recoverMac(t, second, "C");
+  const fourth = await recoverMac(t, third, "D");
   const request = {
     touchGrassId: first.touchGrassId,
     attemptId: recoveryAttemptId("E"),
     recoveryKey: fourth.recoveryKey,
     replacementRecoveryKey: replacementRecoveryKey("F"),
-    mode: "add",
   };
   const prepare = await profilePost(t, "recovery/prepare", request);
   const commit = await profilePost(t, "recovery/commit", {
@@ -1636,10 +1613,10 @@ test("the hourly connection limit gives a definite refusal and leaves current Ma
   await openMac(t, fourth);
 });
 
-test("every connected Mac can retry an in-day observation after midnight until the retention boundary", async () => {
+test("every connected Mac can retry an in-day observation after midnight across the retention boundary", async () => {
   const t = recoveryBackend();
   const first = await createRecoverableProfile(t);
-  const added = await connectMac(t, first, "add", "B");
+  const added = await pairMac(t, first, "B");
   const observedAt = Date.parse("2026-08-10T23:59:59Z");
   const snapshot = {
     apiEquivalentCost: null,
@@ -1676,148 +1653,251 @@ test("every connected Mac can retry an in-day observation after midnight until t
     (await openMac(t, added)).mutation(api.sync.dailyUsage, batch),
   ).resolves.toMatchObject([{ outcome: "idempotent" }]);
   vi.setSystemTime(observedAt + 60 * 86_400_000);
-  await expect((await openMac(t, added)).mutation(api.sync.dailyUsage, batch)).rejects.toThrow(
-    "retained UTC",
-  );
-});
-
-test("switching to a provider report cannot erase the known usage of another Mac", async () => {
-  const t = recoveryBackend();
-  const first = await createRecoverableProfile(t);
-  const added = await connectMac(t, first, "add", "B");
-  vi.setSystemTime(new Date("2026-08-10T12:00:00Z"));
-  const client = await openMac(t, added);
-  const owner = {
-    touchGrassId: first.touchGrassId,
-    installationCredential: INSTALLATION_CREDENTIAL,
-  };
-  const firstClient = await openMac(t, owner);
-  const before = {
-    apiEquivalentCost: null,
-    correctionReason: null,
-    correctionRevision: null,
-    coverage: "complete" as const,
-    observedAt: Date.now(),
-    rankingDay: "2026-08-10",
-    revision: 1,
-    provider: "codex" as const,
-    observedTokens: 100,
-    evidenceBasis: "locally-derived" as const,
-  };
-  const batch = {
-    activeMacGeneration: 1,
-    installationCredential: INSTALLATION_CREDENTIAL,
-    profileBackfillAnchor: null,
-    snapshots: [before],
-  };
-  await firstClient.mutation(api.sync.dailyUsage, batch);
-  await client.mutation(api.sync.dailyUsage, {
-    ...batch,
-    activeMacGeneration: added.generation,
-    installationCredential: added.installationCredential,
-    snapshots: [{ ...before, observedTokens: 40 }],
-  });
-  expect(await board(client, 1)).toMatchObject([{ tokenScore: 140 }]);
-  await firstClient.mutation(api.sync.dailyUsage, {
+  await expect(
+    (await openMac(t, added)).mutation(api.sync.dailyUsage, batch),
+  ).resolves.toMatchObject([{ outcome: "idempotent" }]);
+  const current = await openMac(t, added);
+  await current.mutation(api.sync.dailyUsage, {
     ...batch,
     snapshots: [
-      { ...before, observedTokens: 110, evidenceBasis: "provider-reported", revision: 2 },
+      {
+        ...snapshot,
+        rankingDay: new Date().toISOString().slice(0, 10),
+        observedAt: Date.now(),
+        observedTokens: 7,
+      },
     ],
   });
-  expect(await board(client, 1)).toMatchObject([{ tokenScore: 140 }]);
-  await client.mutation(api.sync.dailyUsage, {
-    ...batch,
-    activeMacGeneration: added.generation,
-    installationCredential: added.installationCredential,
-    snapshots: [{ ...before, observedTokens: 50, revision: 2 }],
+  expect(await board(current, 30)).toMatchObject([{ tokenScore: 7 }]);
+});
+
+async function pairingFixture() {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-08-05T00:00:00.000Z"));
+  vi.stubEnv("BETTER_AUTH_SECRET", `${crypto.randomUUID()}${crypto.randomUUID()}`);
+  vi.stubEnv("CONVEX_SITE_URL", "https://example.convex.site");
+  const t = testBackend();
+  const profile = await createRecoverableProfile(t);
+  const first = { activeMacGeneration: 1, installationCredential: INSTALLATION_CREDENTIAL };
+  const second = { activeMacGeneration: 2, installationCredential: "B".repeat(52) };
+  const pairingCode = "Q".repeat(24);
+  const connect = (installationCredential: string, code?: string) =>
+    authFetch(t, code ? "/api/auth/touchgrass/mac" : "/api/auth/touchgrass/mac/session", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        pairingCode: code,
+        touchGrassId: profile.touchGrassId,
+        installationCredential,
+      }),
+    });
+  const session = async (token: unknown) => {
+    const linkedToken = await authFetch(t, "/api/auth/convex/token", {
+      headers: bearer(String(token)),
+    });
+    expect(linkedToken.status).toBe(200);
+    const payload = jwtPayload(String((await json(linkedToken)).token));
+    return t.withIdentity({
+      sessionId: String(payload.sessionId),
+      subject: profile.user.id,
+      tokenIdentifier: `touchgrass|${profile.user.id}`,
+    });
+  };
+  return { connect, session, first, second, pairingCode, profile, t };
+}
+
+test("pairing keeps the original session, binds each credential, and revokes one Mac", async () => {
+  const { connect, session, first, second, pairingCode, profile, t } = await pairingFixture();
+  await profile.authenticated.mutation(api.tokenmaxxers.createMacPairing, {
+    ...first,
+    pairingCode,
   });
-  expect(await board(client, 1)).toMatchObject([{ tokenScore: 150 }]);
+  vi.advanceTimersByTime(301_000);
+  expect((await connect(second.installationCredential, pairingCode)).status).toBe(401);
+  await profile.authenticated.mutation(api.tokenmaxxers.createMacPairing, {
+    ...first,
+    pairingCode,
+  });
+  const result = await connect(second.installationCredential, pairingCode);
+  expect(result.status).toBe(200);
+  const linked = await json(result);
+  expect(linked).toMatchObject({
+    activeMacGeneration: 2,
+    displayName: "Fabien",
+    touchGrassId: profile.touchGrassId,
+  });
+  expect((await connect("C".repeat(52), pairingCode)).status).toBe(401);
+  const other = await session(linked.token);
+  const ensure = { displayName: "Fabien", expectedTouchGrassId: profile.touchGrassId };
+  await expect(
+    other.mutation(api.tokenmaxxers.ensureProfile, {
+      ...ensure,
+      installationCredential: INSTALLATION_CREDENTIAL,
+    }),
+  ).rejects.toThrow("authority-rejected");
+  await expect(
+    other.mutation(api.tokenmaxxers.ensureProfile, {
+      ...ensure,
+      installationCredential: second.installationCredential,
+    }),
+  ).resolves.toMatchObject({ activeMacGeneration: 2 });
+  const owner = {
+    touchGrassId: profile.touchGrassId,
+    installationCredential: first.installationCredential,
+  };
+  const retry = await connect(second.installationCredential, pairingCode);
+  expect(await json(retry)).toMatchObject({ activeMacGeneration: 2 });
   expect(
     (
       await profilePost(t, "mac/replace-key", {
         ...owner,
-        revokeGeneration: added.generation,
-        newRecoveryKey: replacementRecoveryKey("C"),
+        revokeGeneration: 2,
+        newRecoveryKey: replacementRecoveryKey("D"),
       })
     ).status,
   ).toBe(200);
-  expect(await board(firstClient, 1)).toMatchObject([{ tokenScore: 150 }]);
+  expect((await connect(second.installationCredential)).status).toBe(401);
+  expect((await json(await profilePost(t, "mac/list", owner))).macs).toMatchObject([
+    { current: true, generation: 1 },
+  ]);
 });
 
-test("the owner can forget an added Mac even if it disappears at the instant of commit", async () => {
+test("the added Mac can renew, remove the first Mac, and keep recovery separate", async () => {
+  const { connect, session, first, second, pairingCode, profile, t } = await pairingFixture();
+  await profile.authenticated.mutation(api.tokenmaxxers.createMacPairing, {
+    ...first,
+    pairingCode,
+  });
+  const result = await connect(second.installationCredential, pairingCode);
+  expect(result.status).toBe(200);
+  const renewed = await json(await connect(second.installationCredential));
+  const other = await session(renewed.token);
+  await other.mutation(api.tokenmaxxers.createMacPairing, {
+    ...second,
+    pairingCode: "C".repeat(24),
+  });
+  const owner = {
+    touchGrassId: profile.touchGrassId,
+    installationCredential: second.installationCredential,
+  };
+  const saved = replacementRecoveryKey("D");
+  expect(
+    (
+      await profilePost(t, "mac/replace-key", {
+        ...owner,
+        revokeGeneration: 1,
+        newRecoveryKey: saved,
+      })
+    ).status,
+  ).toBe(200);
+  expect((await connect(first.installationCredential)).status).toBe(401);
+  expect((await json(await profilePost(t, "mac/list", owner))).macs).toMatchObject([
+    { current: true, lastSyncedAt: null, incomplete: true },
+  ]);
+  const newRecoveryKey = replacementRecoveryKey("F");
+  const recoveryProof = await prepareRecovery(
+    t,
+    { ...profile, recoveryKey: saved },
+    recoveryAttemptId("E"),
+    newRecoveryKey,
+  );
+  const committed = await authFetch(t, "/api/auth/touchgrass/recovery/commit", {
+    body: JSON.stringify({
+      currentRecoveryKey: saved,
+      installationCredential: "C".repeat(52),
+      newRecoveryKey,
+      recoveryProof,
+    }),
+    headers: { "content-type": "application/json" },
+    method: "POST",
+  });
+  expect(committed.status).toBe(200);
+  expect((await connect(second.installationCredential)).status).toBe(401);
+});
+
+test("failed pairing attempts cannot block a Mac session renewal or recovery", async () => {
+  const { connect, first, second, pairingCode, profile, t } = await pairingFixture();
+  await profile.authenticated.mutation(api.tokenmaxxers.createMacPairing, {
+    ...first,
+    pairingCode,
+  });
+  expect((await connect(second.installationCredential, pairingCode)).status).toBe(200);
+  for (let index = 0; index < touchGrassAuthPolicy.failedRecoveryKey.attempts; index++) {
+    expect((await connect("C".repeat(52), pairingCode)).status).toBe(401);
+  }
+  expect((await connect("C".repeat(52), pairingCode)).status).toBe(429);
+  expect((await connect(second.installationCredential)).status).toBe(200);
+  await prepareRecovery(t, profile, recoveryAttemptId("E"), replacementRecoveryKey("F"));
+});
+
+test("a paired Mac can replace a lost key and invalidate a pending code without signing anyone out", async () => {
   const t = recoveryBackend();
   const first = await createRecoverableProfile(t);
+  const mac = await pairMac(t, first, "B");
+  const second = await openMac(t, mac);
   const owner = {
     touchGrassId: first.touchGrassId,
     installationCredential: INSTALLATION_CREDENTIAL,
   };
-  const attemptId = recoveryAttemptId("B");
-  const newKey = replacementRecoveryKey("C");
-  const credential = "D".repeat(52);
-  const attempt = { attemptDigest: await recoveryDigest(attemptId), authSubject: first.user.id };
+  const pairingCode = "J".repeat(24);
+  await first.authenticated.mutation(api.tokenmaxxers.createMacPairing, {
+    activeMacGeneration: 1,
+    installationCredential: INSTALLATION_CREDENTIAL,
+    pairingCode,
+  });
+  const newRecoveryKey = replacementRecoveryKey("F");
+  const replace = { ...mac, newRecoveryKey };
+  for (let i = 0; i < 2; i++)
+    expect((await profilePost(t, "mac/replace-key", replace)).status).toBe(200);
   expect(
     (
-      await profilePost(t, "recovery/prepare", {
+      await profilePost(t, "mac", {
         touchGrassId: first.touchGrassId,
-        attemptId,
-        mode: "add",
-        recoveryKey: first.recoveryKey,
-        replacementRecoveryKey: newKey,
+        installationCredential: "G".repeat(52),
+        pairingCode,
       })
     ).status,
-  ).toBe(200);
-  expect(
-    await t.mutation(internal.auth.profileRecovery.claimRecoveryAttempt, {
-      ...attempt,
-      currentRecoveryKeyIsValid: true,
-      currentRecoveryKeyDigest: await recoveryDigest(first.recoveryKey),
-      installationCredentialDigest: await installationCredentialDigest(credential),
-      replacementRecoveryKeyDigest: await recoveryDigest(newKey),
-      replacementReusesCurrentKey: false,
-    }),
-  ).toBe(true);
-  const commit = {
-    ...attempt,
-    installationCredential: credential,
-    passwordHash: await hashPassword(newKey),
-  };
-  await expect(
-    t.mutation(internal.auth.profileRecovery.commitRecoveryAttempt, commit),
-  ).resolves.toMatchObject({ authFinalized: true });
-  const forget = await profilePost(t, "mac/replace-key", {
-    ...owner,
-    revokeGeneration: 2,
-    newRecoveryKey: replacementRecoveryKey("E"),
-  });
-  expect(forget.status).toBe(200);
-  await openMac(t, owner);
-  expect(
-    (await profilePost(t, "mac/session", { ...owner, installationCredential: credential })).status,
   ).toBe(401);
-});
-
-test("identical local observations count once and subsequent work on both Macs adds up", async () => {
-  const t = recoveryBackend();
-  const first = await createRecoverableProfile(t);
-  const second = await connectMac(t, first, "add", "B");
-  vi.setSystemTime(new Date("2026-08-10T12:00:00Z"));
-  const mac = {
-    installationCredential: INSTALLATION_CREDENTIAL,
-    generation: 1,
-    touchGrassId: first.touchGrassId,
+  const originalList = await json(
+    await profilePost(t, "mac/list", { ...owner, recoveryKey: first.recoveryKey }),
+  );
+  const currentList = await json(
+    await profilePost(t, "mac/list", { ...mac, recoveryKey: newRecoveryKey }),
+  );
+  expect(originalList.macs).toMatchObject([
+    { current: true, hasCurrentKey: false },
+    { current: false, hasCurrentKey: false },
+  ]);
+  expect(currentList.macs).toMatchObject([
+    { current: false, hasCurrentKey: false },
+    { current: true, hasCurrentKey: true },
+  ]);
+  expect(JSON.stringify(currentList)).not.toContain(newRecoveryKey);
+  for (const [client, credential, generation] of [
+    [first.authenticated, owner, 1],
+    [second, mac, 2],
+  ] as const) {
+    await expect(
+      client.mutation(api.sync.providerSettings, {
+        activeMacGeneration: generation,
+        installationCredential: credential.installationCredential,
+        revision: 1,
+        enabledProviders: ["codex"],
+      }),
+    ).resolves.toMatchObject({ outcome: "committed" });
+  }
+  const attempt = {
+    touchGrassId: "",
+    attemptId: recoveryAttemptId("E"),
+    replacementRecoveryKey: replacementRecoveryKey("H"),
   };
-  const left = await openMac(t, mac);
-  const right = await openMac(t, second);
-  await upload(left, mac, 0, 100, 1);
-  await upload(right, second, 0, 100, 1);
-  await upload(right, second, 0, 100, 1);
-  expect(await board(left, 1)).toMatchObject([{ tokenScore: 100 }]);
-  vi.advanceTimersByTime(1000);
-  await upload(right, second, 0, 140, 2);
-  expect(await board(left, 1)).toMatchObject([{ tokenScore: 140 }]);
-  vi.advanceTimersByTime(1000);
-  await upload(left, mac, 0, 140, 2);
-  expect(await board(left, 1)).toMatchObject([{ tokenScore: 180 }]);
-  vi.advanceTimersByTime(86_400_000);
-  expect(await board(await openMac(t, mac), 7)).toMatchObject([{ tokenScore: 180 }]);
+  expect(
+    (await profilePost(t, "recovery/prepare", { ...attempt, recoveryKey: first.recoveryKey }))
+      .status,
+  ).toBe(401);
+  const access = await profilePost(t, "recovery/prepare", {
+    ...attempt,
+    recoveryKey: newRecoveryKey,
+  });
+  expect(await json(access)).toMatchObject({ touchGrassId: first.touchGrassId });
 });

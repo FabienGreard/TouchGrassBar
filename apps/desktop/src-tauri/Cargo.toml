@@ -51,11 +51,15 @@ zeroize = "1"
 objc2 = { version = "=0.6.4", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "=0.3.2", features = [
   "NSAccessibilityProtocols",
+  "NSApplication",
   "NSButton",
   "NSControl",
   "NSEvent",
   "NSScreen",
+  "NSOpenPanel",
+  "NSPanel",
   "NSResponder",
+  "NSSavePanel",
   "NSStatusBar",
   "NSStatusBarButton",
   "NSStatusItem",
@@ -63,7 +67,10 @@ objc2-app-kit = { version = "=0.3.2", features = [
   "NSWindow",
   "objc2-core-foundation",
 ] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSString"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+  "NSString",
+  "NSURL",
+] }
 objc2-service-management = { version = "=0.3.2", default-features = false, features = [
   "std",
   "SMAppService",

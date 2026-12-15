@@ -13,7 +13,7 @@ export type AuthUserReference = {
 };
 
 // Limit the work in a single transaction that revokes every Mac.
-export const MAX_TRUSTED_MACS = 64;
+export const MAX_TRUSTED_MACS = 33;
 
 export async function trustedDevices(ctx: QueryCtx | MutationCtx, profile: Doc<"tokenmaxxers">) {
   if (!profile.activeDeviceId) return [];
@@ -32,11 +32,7 @@ function deviceSession(profile: Doc<"tokenmaxxers">, device: Doc<"devices">) {
 }
 
 export function recoveryBlocksSessions(attempt: Doc<"profileRecoveryAttempts"> | null) {
-  return (
-    attempt?.status === "committed" &&
-    attempt.mode !== "add" &&
-    attempt.authFinalizedAt === undefined
-  );
+  return attempt?.status === "committed" && attempt.authFinalizedAt === undefined;
 }
 
 export async function profileSessionIsAuthorized(
@@ -70,6 +66,17 @@ function assertInstallationCredential(installationCredential: string) {
 
 export async function installationCredentialDigest(installationCredential: string) {
   assertInstallationCredential(installationCredential);
+  return credentialDigest(installationCredential);
+}
+
+export async function macPairingDigest(code: string) {
+  if (!/^[23456789ABCDEFGHJKMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz]{24}$/.test(code)) {
+    return rejectAuthority();
+  }
+  return credentialDigest(`mac-pairing:${code}`);
+}
+
+async function credentialDigest(installationCredential: string) {
   const digest = await crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(installationCredential),

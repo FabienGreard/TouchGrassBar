@@ -6,8 +6,27 @@ import {
 } from "@/native-state/tauri-settings-adapter";
 
 describe("Tauri Settings adapter", () => {
+  test("only requests pairing codes through the pairing command", async () => {
+    const pairingCode = "X".repeat(24);
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce({ kind: "pair", pairingCode })
+      .mockResolvedValueOnce({ kind: "revoke" });
+    const adapter = createTauriSettingsAdapter({ invoke, listen: vi.fn() });
+    expect(await adapter.createPairingCode()).toEqual({ ok: true, value: pairingCode });
+    expect(invoke).toHaveBeenCalledWith("manage_macs", { operation: { kind: "pair" } });
+    expect((await adapter.createPairingCode()).ok).toBe(false);
+  });
+
   test("does not offer an ambiguous Mac to forget", async () => {
-    const mac = { generation: 1, activatedAt: 12345678, current: true, hasCurrentKey: true };
+    const mac = {
+      generation: 1,
+      activatedAt: 12345678,
+      lastSyncedAt: null,
+      incomplete: false,
+      current: true,
+      hasCurrentKey: true,
+    };
     const invoke = vi
       .fn()
       .mockResolvedValueOnce([{ ...mac, generation: 0 }])
@@ -18,7 +37,14 @@ describe("Tauri Settings adapter", () => {
   });
 
   test("accepts only safe Mac details from the profile commands", async () => {
-    const mac = { generation: 1, activatedAt: 12345678, current: true, hasCurrentKey: true };
+    const mac = {
+      generation: 1,
+      activatedAt: 12345678,
+      lastSyncedAt: null,
+      incomplete: false,
+      current: true,
+      hasCurrentKey: true,
+    };
     const invoke = vi
       .fn()
       .mockResolvedValueOnce([mac])
@@ -49,7 +75,6 @@ describe("Tauri Settings adapter", () => {
   });
 
   const recoveryCredentials = {
-    mode: "add" as const,
     recoveryKey: "2".repeat(48),
     touchGrassId: "TG-234567",
   };

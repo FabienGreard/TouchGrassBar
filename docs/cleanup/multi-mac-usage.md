@@ -1,0 +1,57 @@
+# Verify the upgrade for multiple Macs and provider accounts
+
+- **Status:** rehearsed
+- **Owner issue:** [#117](https://github.com/FabienGreard/TouchGrassBar/issues/117)
+- **Implementation:** [commit b343fcf9](https://github.com/FabienGreard/TouchGrassBar/commit/b343fcf99ab14c3f16e6201703df736b9605fa50) (local candidate)
+
+## Scope
+
+Only local Convex and disposable SQLite fixtures are in scope for this
+rehearsal. No cloud deployment or app release has authorization here.
+
+SQLite format 10 adds the default provider accounts in lifecycle version 6.
+Codex index 12 and Claude index 8 store private Usage Contributions. The
+parser versions are 27 and 17 respectively. Convex adds device links, `recoveryKeys`,
+`usageContributions`, optional pairing and usage fields, and a daily bucket
+index that separates paired Macs from recovery segments. Existing Profiles
+and snapshots need no server backfill.
+
+## Execution plan
+
+1. For an authorized release, install the matching backend first. Verify
+   that an earlier client can still send an existing pending snapshot.
+2. Upgrade a Mac with recorded usage and a pending upload. Reopen it twice.
+   Check the Profile, default accounts and queue before the next refresh.
+3. Pair a second Mac. Let both scans finish. Retry interrupted uploads with
+   the same installation credentials. Compare daily and rolling scores.
+4. Remove one Mac. Verify that only the remaining Mac can sync and that
+   the Profile retains all accepted usage. Record counts and outcomes only.
+
+## Verification
+
+On 2026-12-15, all 62 release fixtures passed local validation. The native
+upgrade and reopen suite passed. A waiting upload from version 0.1.3 survived
+the upgrade and 65 offline days. Simulated paired Macs produced 140 tokens
+per provider for shared and distinct usage. In both reconnect orders the
+total increased to 190 once. The 1-, 7- and 30-day scores matched. All 63
+backend sync tests passed. Release verification on two Macs remains open.
+
+The #64 integration uses distinct generations, stores the connected device
+references on the Profile and changes the Recovery Key when the owner forgets
+a Mac. The earlier rehearsal applies to the #117 commit above.
+
+## Recovery
+
+Stop the rollout if a check fails. Preserve the SQLite database, its backup,
+the Keychain and pending uploads. Resume with a corrected forward version.
+Do not reset a Profile, run recovery to pair a Mac or clear provider data.
+
+## Cleanup targets
+
+The schema, upgrade steps, optional snapshot fields and regression tests
+remain in use. Remove only `docs/cleanup/multi-mac-usage.md` after verification.
+
+## Exit condition
+
+The owner issue links to release evidence that all four steps passed for the
+approved backend and desktop version with no lost or duplicate tokens.

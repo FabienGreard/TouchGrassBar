@@ -1,10 +1,11 @@
 import { bootstrapStateSchema, type BootstrapState } from "@touchgrass/contracts";
 
-import type { ProfileRecoveryCredentials } from "@/components/dialogs/recovery-dialog";
+import type { MacPairing, ProfileRecoveryCredentials } from "@/components/dialogs/recovery-dialog";
 
 type BootstrapPortFaultCode =
   | "bootstrap-completion-unavailable"
   | "bootstrap-state-unavailable"
+  | "mac-connection-unavailable"
   | "profile-recovery-unavailable"
   | "surface-unavailable";
 
@@ -13,6 +14,7 @@ type BootstrapPortOutcome<Value> =
   | { fault: { code: BootstrapPortFaultCode }; ok: false };
 
 type BootstrapPort = {
+  connectMac: (credentials: MacPairing) => Promise<BootstrapPortOutcome<void>>;
   complete: (displayName: string) => Promise<BootstrapPortOutcome<unknown>>;
   hide: () => Promise<BootstrapPortOutcome<void>>;
   read: () => Promise<BootstrapPortOutcome<unknown>>;
@@ -65,6 +67,34 @@ function createBootstrapDelivery(port: BootstrapPort) {
     return readInFlight;
   };
 
+  function openExistingProfile(credentials: ProfileRecoveryCredentials | MacPairing) {
+    if (submissionInFlight !== null) return submissionInFlight;
+    publish({ ...current, submitting: true });
+    submissionInFlight = (async () => {
+      const recovered =
+        "pairingCode" in credentials
+          ? await port.connectMac(credentials)
+          : await port.recoverProfile(credentials);
+      if (!recovered.ok) {
+        publish({ ...current, submitting: false });
+        return false;
+      }
+      // A failed refresh must not prompt for the consumed key or pairing code.
+      const state = await port.read();
+      if (!state.ok || !accept(state.value) || current.snapshot?.profileProvisioning !== "ready") {
+        publish({ phase: "degraded", snapshot: null, submitting: false });
+      }
+      const hidden = await port.hide();
+      if (!hidden.ok) {
+        publish({ ...current, phase: "degraded", submitting: false });
+      }
+      return true;
+    })().finally(() => {
+      submissionInFlight = null;
+    });
+    return submissionInFlight;
+  }
+
   return {
     complete(displayName: string) {
       if (submissionInFlight !== null) return submissionInFlight;
@@ -99,34 +129,8 @@ function createBootstrapDelivery(port: BootstrapPort) {
       await port.hide();
     },
     read,
-    recoverProfile(credentials: ProfileRecoveryCredentials) {
-      if (submissionInFlight !== null) return submissionInFlight;
-      publish({ ...current, submitting: true });
-      submissionInFlight = (async () => {
-        const recovered = await port.recoverProfile(credentials);
-        if (!recovered.ok) {
-          publish({ ...current, submitting: false });
-          return false;
-        }
-        // Native recovery has committed. A failed refresh must not prompt for the consumed key.
-        const state = await port.read();
-        if (
-          !state.ok ||
-          !accept(state.value) ||
-          current.snapshot?.profileProvisioning !== "ready"
-        ) {
-          publish({ phase: "degraded", snapshot: null, submitting: false });
-        }
-        const hidden = await port.hide();
-        if (!hidden.ok) {
-          publish({ ...current, phase: "degraded", submitting: false });
-        }
-        return true;
-      })().finally(() => {
-        submissionInFlight = null;
-      });
-      return submissionInFlight;
-    },
+    connectMac: (credentials: MacPairing) => openExistingProfile(credentials),
+    recoverProfile: (credentials: ProfileRecoveryCredentials) => openExistingProfile(credentials),
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);

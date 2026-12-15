@@ -37,7 +37,6 @@ export const usageSnapshotValidator = v.object({
   evidenceBasis: evidenceBasisValidator,
   observedAt: v.number(),
   observedTokens: v.number(),
-  cumulativeTokens: v.optional(v.number()),
   provider: providerValidator,
   rankingDay: v.string(),
   revision: v.number(),

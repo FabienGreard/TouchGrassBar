@@ -10,7 +10,12 @@ import { useRef, useState } from "react";
 
 import type { TrustedMac } from "@touchgrass/contracts";
 
+import { PairingCode } from "./pairing-code";
+
 type ProfileAccess = {
+  pairingCode: string | null;
+  createPairingCode: () => Promise<boolean>;
+  hideCode: () => void;
   macs: readonly TrustedMac[] | null | undefined;
   forgetMac: (generation: number) => Promise<boolean>;
   refreshMacs: () => void;
@@ -18,12 +23,19 @@ type ProfileAccess = {
 };
 
 function ConnectedMacs({ access }: { access: ProfileAccess }) {
+  const [pairing, setPairing] = useState<"idle" | "creating" | "failed">("idle");
   const [target, setTarget] = useState<TrustedMac | "replace" | null>(null);
   const [status, setStatus] = useState<"idle" | "saving" | "failed" | "saved">("idle");
   const opener = useRef<HTMLButtonElement>(null);
   const statusText = useRef<HTMLParagraphElement>(null);
   const saving = status === "saving";
   const replacing = target === "replace";
+
+  async function createPairingCode() {
+    setPairing("creating");
+    const created = await access.createPairingCode();
+    setPairing(created ? "idle" : "failed");
+  }
 
   function confirm(button: HTMLButtonElement, action: TrustedMac | "replace") {
     opener.current = button;
@@ -51,10 +63,29 @@ function ConnectedMacs({ access }: { access: ProfileAccess }) {
     <section className="grid gap-2 border-t border-sheet-line pt-4">
       <div className="flex items-center justify-between gap-2">
         <h2 className="m-0 text-[14px]">Connected Macs</h2>
-        <Button size="quiet" type="button" variant="ghost" onClick={access.refreshMacs}>
-          Refresh list
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button size="quiet" type="button" variant="ghost" onClick={access.refreshMacs}>
+            Refresh list
+          </Button>
+          <Button
+            onClick={() => void createPairingCode()}
+            disabled={pairing === "creating"}
+            type="button"
+          >
+            {pairing === "creating"
+              ? "Creating code…"
+              : access.pairingCode
+                ? "New code"
+                : "Add a Mac"}
+          </Button>
+        </div>
       </div>
+      {access.pairingCode ? <PairingCode code={access.pairingCode} hide={access.hideCode} /> : null}
+      {pairing === "failed" ? (
+        <p className="m-0 text-[10px]" role="alert">
+          Could not create a pairing code. Check your connection and try again.
+        </p>
+      ) : null}
       {access.macs ? (
         <ul className="m-0 grid list-none divide-y divide-sheet-line rounded-[12px] border border-sheet-line bg-sheet-row px-3">
           {access.macs.map((mac) => (
@@ -66,6 +97,12 @@ function ConnectedMacs({ access }: { access: ProfileAccess }) {
                 </strong>
                 <small className="block text-[9px] text-sheet-muted">
                   Connected {new Date(mac.activatedAt).toLocaleString()}
+                </small>
+                <small className="block text-[9px] text-sheet-muted">
+                  {mac.incomplete ? "Incomplete · " : ""}
+                  {mac.lastSyncedAt == null
+                    ? "No usage uploaded"
+                    : `Last upload ${new Date(mac.lastSyncedAt).toLocaleString()}`}
                 </small>
               </span>
               {!mac.current ? (
@@ -101,7 +138,7 @@ function ConnectedMacs({ access }: { access: ProfileAccess }) {
         </Button>
       </div>
       <p className="m-0 text-[10px]" ref={statusText} role="status" tabIndex={-1}>
-        {status === "saved" ? "Save the new Recovery Key. Select View above." : ""}
+        {status === "saved" ? "Save the new Recovery Key. Select View in Recovery." : ""}
       </p>
       <Dialog
         open={target !== null}

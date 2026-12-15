@@ -16,9 +16,9 @@ Requires an Apple silicon Mac running macOS 15 or later.
 
 ## Use the same Profile on your Macs
 
-Open **Settings → Profile** and save your TouchGrass ID and Recovery Key in a password manager. On another Mac, select **I have a Profile** during setup. Enter the key and select **Add this Mac**. Your Macs can now send usage to the same Doomerboard score.
+Open **Settings → Profile** and save your TouchGrass ID and Recovery Key in a password manager. Select **Connected Macs → Add a Mac**. On the new Mac, select **I have a Profile** during setup. Enter your TouchGrass ID and the pairing code within five minutes. Your Macs can now send usage to the same Doomerboard score.
 
-To disconnect a lost Mac, open **Settings → Profile → Connected Macs** on a trusted Mac and select **Forget Mac**. Save the new Recovery Key each time you add or forget a Mac. See [Profile and recovery](docs/product.md#profile-and-recovery) if you lose the key or replace all your Macs.
+To disconnect a lost Mac, open **Settings → Profile → Connected Macs** on a trusted Mac and select **Forget Mac**. Save the replacement Recovery Key after you forget a Mac. See [Profile and recovery](docs/product.md#profile-and-recovery) if you lose the key or replace all your Macs.
 
 ## Workspace
 

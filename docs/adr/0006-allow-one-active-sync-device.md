@@ -4,7 +4,7 @@ status: superseded by ADR-0022
 
 # Synchronization authority
 
-[ADR 0022](0022-connect-and-forget-macs.md) replaces the original restriction on concurrent synchronization. Each trusted Mac can synchronize the same Profile.
+[ADR 0022](0022-share-usage-across-macs.md) replaces the original restriction on concurrent synchronization. Each trusted Mac can synchronize the same Profile.
 
 Routine usage and Provider Enablement synchronization update the Profile's
 `lastSyncedAt`. They do not rewrite the device authority document to record

@@ -19,9 +19,15 @@ pub const LIFECYCLE_CONTRACT_VERSION: u8 = 4;
 pub const SETTINGS_CONTRACT_VERSION: u8 = 5;
 pub const SETTINGS_NAVIGATION_EVENT: &str = "settings-navigation-requested";
 pub const SETTINGS_RECOVERY_CLEAR_EVENT: &str = "settings-recovery-clear-requested";
-pub(crate) const DATABASE_SCHEMA_VERSION: i64 = 5;
+pub(crate) const DATABASE_SCHEMA_VERSION: i64 = 6;
 pub(crate) const DATABASE_SCHEMA_MODULE: &str = "desktop-lifecycle";
 const PUBLIC_BACKFILL_WINDOW_DAYS: u8 = 30;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileActivation {
+    Pair,
+    Recover,
+}
 
 #[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -397,6 +403,27 @@ impl SqliteLifecycleStore {
                 )
                 .map_err(|_| "lifecycle persistence unavailable")?;
         }
+        if version <= 5 {
+            connection
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                     CREATE TABLE provider_accounts (
+                       provider TEXT NOT NULL CHECK (provider IN ('codex', 'claude')),
+                       slot INTEGER NOT NULL CHECK (slot >= 1),
+                       root TEXT NOT NULL CHECK ((slot = 1 AND root = '') OR (slot > 1 AND root LIKE '/%')),
+                       connected INTEGER NOT NULL CHECK (connected IN (0, 1)),
+                       generation INTEGER NOT NULL CHECK (generation >= 1),
+                       quota_json TEXT,
+                       failed INTEGER NOT NULL CHECK (failed IN (0, 1)),
+                       PRIMARY KEY (provider, slot)
+                     ) STRICT;
+                     INSERT INTO provider_accounts (provider, slot, root, connected, generation, failed)
+                     VALUES ('codex', 1, '', 1, 1, 0), ('claude', 1, '', 1, 1, 0);
+                     UPDATE touchgrassbar_schema_versions SET version = 6 WHERE module = 'desktop-lifecycle';
+                     COMMIT;",
+                )
+                .map_err(|_| "lifecycle persistence unavailable")?;
+        }
         Ok(())
     }
 
@@ -544,7 +571,7 @@ impl SqliteLifecycleStore {
         let transaction = connection
             .transaction()
             .map_err(|_| "lifecycle persistence unavailable")?;
-        transaction
+        let updated = transaction
             .execute(
                 "UPDATE lifecycle_state
                  SET bootstrap_completed = 1,
@@ -553,10 +580,13 @@ impl SqliteLifecycleStore {
                      profile_retry_pending = 1,
                      backfill_window_days = ?1,
                      display_name = ?2
-                 WHERE singleton = 1",
+                 WHERE singleton = 1 AND profile_provisioning != 'ready'",
                 params![PUBLIC_BACKFILL_WINDOW_DAYS, display_name],
             )
             .map_err(|_| "lifecycle persistence unavailable")?;
+        if updated != 1 {
+            return Err("profile lifecycle unavailable");
+        }
         transaction
             .commit()
             .map_err(|_| "lifecycle persistence unavailable")?;
@@ -585,10 +615,11 @@ impl SqliteLifecycleStore {
             .ok_or("profile lifecycle unavailable")
     }
 
-    fn recover_profile(
+    fn activate_existing_profile(
         &self,
         display_name: &str,
         touch_grass_id: &str,
+        activation: ProfileActivation,
     ) -> Result<(), &'static str> {
         let display_name = display_name.trim();
         if display_name.is_empty()
@@ -611,8 +642,12 @@ impl SqliteLifecycleStore {
                      display_name = ?1,
                      touch_grass_id = ?2,
                      recovery_disclosure_pending = 0
-                 WHERE singleton = 1",
-                params![display_name, touch_grass_id],
+                 WHERE singleton = 1 AND (bootstrap_completed = 0 OR ?3)",
+                params![
+                    display_name,
+                    touch_grass_id,
+                    activation == ProfileActivation::Recover,
+                ],
             )
             .map_err(|_| "lifecycle persistence unavailable")?;
         (updated == 1)
@@ -684,7 +719,7 @@ impl SqliteLifecycleStore {
     }
 }
 
-fn provider_storage_key(provider: CodingProvider) -> &'static str {
+pub(crate) fn provider_storage_key(provider: CodingProvider) -> &'static str {
     match provider {
         CodingProvider::Codex => "codex",
         CodingProvider::Claude => "claude",
@@ -843,14 +878,15 @@ impl DesktopLifecycle {
         }
     }
 
-    pub(crate) fn recover_profile(
+    pub(crate) fn activate_existing_profile(
         &self,
         display_name: &str,
         touch_grass_id: &str,
+        activation: ProfileActivation,
     ) -> Result<(), &'static str> {
         match &self.inner.store {
             LifecycleStore::Persistent(store) => {
-                store.recover_profile(display_name, touch_grass_id)
+                store.activate_existing_profile(display_name, touch_grass_id, activation)
             }
             LifecycleStore::Unavailable => Err("lifecycle persistence unavailable"),
         }
@@ -861,6 +897,11 @@ impl DesktopLifecycle {
             LifecycleStore::Persistent(store) => store.update_display_name(display_name),
             LifecycleStore::Unavailable => Err("lifecycle persistence unavailable"),
         }
+    }
+
+    pub(crate) fn can_pair_mac(&self) -> bool {
+        self.record()
+            .is_ok_and(|record| record.bootstrap == BootstrapStatus::Required)
     }
 
     pub(crate) fn bootstrap_completion_ready(&self) -> bool {
@@ -1076,6 +1117,26 @@ mod tests {
         assert!(record.public_participation_authorized);
         assert!(record.profile_retry_pending);
         assert_eq!(record.backfill_window_days, Some(30));
+    }
+
+    #[test]
+    fn pairing_keeps_the_profile_after_restart_without_history_backfill() {
+        let database = TestDatabase::new();
+        let lifecycle = DesktopLifecycle::open_with_detector(&database.0, detector()).unwrap();
+        lifecycle
+            .activate_existing_profile("Fabien", "TG-ABC234", ProfileActivation::Pair)
+            .unwrap();
+        drop(lifecycle);
+
+        let restart = DesktopLifecycle::open_with_detector(&database.0, detector()).unwrap();
+        assert_eq!(restart.record().unwrap().backfill_window_days, None);
+        assert!(
+            restart
+                .activate_existing_profile("Other", "TG-BCD345", ProfileActivation::Pair)
+                .is_err()
+        );
+        assert!(restart.complete_bootstrap("Other").is_err());
+        assert_eq!(restart.ready_touch_grass_id().as_deref(), Some("TG-ABC234"));
     }
 
     #[test]

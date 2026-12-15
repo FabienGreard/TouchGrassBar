@@ -50,10 +50,8 @@ function ProfileSettings({
     (recoveryKeyVisible ? onHideRecoveryKey === undefined : onRevealRecoveryKey === undefined);
 
   useEffect(() => {
-    if (recoveryKey === null || onHideRecoveryKey === undefined) return;
-    focusAndSelectRecoveryInput(recoveryInput.current);
-    return () => onHideRecoveryKey();
-  }, [onHideRecoveryKey, recoveryKey]);
+    if (recoveryKey !== null) focusAndSelectRecoveryInput(recoveryInput.current);
+  }, [recoveryKey]);
 
   function toggleRecoveryKey() {
     if (recoveryKeyVisible) {
@@ -94,6 +92,9 @@ function ProfileSettings({
           touchGrassId={profile.touchGrassId}
         />
       )}
+      {profile?.access ? (
+        <ConnectedMacs access={profile.access} key={profile.touchGrassId} />
+      ) : null}
       <section
         className="mt-1 border-t border-sheet-line pt-5"
         data-profile-recovery-state="native-required"
@@ -106,7 +107,7 @@ function ProfileSettings({
           {outdated ? (
             <p className="m-0 text-[10px] leading-4" role="note">
               The key on this Mac is missing or out of date. Get the current key from another
-              trusted Mac or select Replace key below.
+              trusted Mac or select Replace key in Connected Macs.
             </p>
           ) : profile === null || profile.recoveryKeySuffix === null ? (
             <div data-profile-recovery-key-state="unavailable">
@@ -212,7 +213,7 @@ function ProfileSettings({
           )}
           <div className="flex items-center justify-between gap-6 border-t border-sheet-line pt-4">
             <span>
-              <strong className="block text-[11px]">Add this Mac or recover a Profile</strong>
+              <strong className="block text-[11px]">Recover a Profile</strong>
               <small className="mt-0.5 block text-[9px] leading-4 text-sheet-muted">
                 Use a saved key. If you forgot the ID, try the key alone.
               </small>
@@ -229,9 +230,6 @@ function ProfileSettings({
             <small aria-live="polite" className="block text-[9px] text-sheet-muted">
               Profile recovery failed. Try again.
             </small>
-          ) : null}
-          {profile?.access ? (
-            <ConnectedMacs access={profile.access} key={profile.touchGrassId} />
           ) : null}
         </div>
       </section>

@@ -20,6 +20,7 @@ import type * as http from "../http.js";
 import type * as internal_migrations from "../internal/migrations.js";
 import type * as internal_recompute from "../internal/recompute.js";
 import type * as model_authority from "../model/authority.js";
+import type * as model_contributions from "../model/contributions.js";
 import type * as model_diagnosticValues from "../model/diagnosticValues.js";
 import type * as model_diagnostics from "../model/diagnostics.js";
 import type * as model_doomerboard from "../model/doomerboard.js";
@@ -51,6 +52,7 @@ declare const fullApi: ApiFromModules<{
   "internal/migrations": typeof internal_migrations;
   "internal/recompute": typeof internal_recompute;
   "model/authority": typeof model_authority;
+  "model/contributions": typeof model_contributions;
   "model/diagnosticValues": typeof model_diagnosticValues;
   "model/diagnostics": typeof model_diagnostics;
   "model/doomerboard": typeof model_doomerboard;

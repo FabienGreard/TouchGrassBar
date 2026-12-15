@@ -55,7 +55,7 @@ For the current Ranking Day, whether Observed Usage is `current`, `stale`, or `u
 _Avoid_: Coverage, evidence basis, corrected
 
 **Observed Usage**:
-Coding-provider consumption selected from exactly one source for one provider and Ranking Day. Select provider-reported usage when it is at least as large as valid local usage. A smaller or absent account bucket cannot erase validated local usage; select the local total with its own coverage. The two sources are never added for the same day. If neither source has valid evidence, usage is unavailable. An omitted provider bucket is not proof of zero usage.
+The largest proved token total for one Coding Provider and Ranking Day. Compare the sum of distinct account totals, the sum of distinct local work and the accepted Daily Usage Aggregates. The same work can occur in all three. Keep the known total when a source fails. An omitted bucket does not prove zero usage.
 _Avoid_: Quota usage, billed usage, exact usage
 
 **Observed Tokens**:
@@ -75,8 +75,12 @@ An approximate estimate of what Observed Tokens would cost at published per-toke
 _Avoid_: Spend, bill, actual cost
 
 **Daily Usage Aggregate**:
-A summary of Observed Usage for one Coding Provider, one Tokenmaxxer, and one Ranking Day. It contains only the aggregate, Usage Evidence Basis, Usage Coverage, observation time, revision, and the best defensible API-Equivalent Cost with its pricing basis when available. It is the most detailed usage record that may leave the Tokenmaxxer's Mac.
+A summary of Observed Usage for one Coding Provider, one Tokenmaxxer, and one Ranking Day. It includes the Usage Evidence Basis, Usage Coverage, observation time, revision and any supported API-Equivalent Cost.
 _Avoid_: Raw usage, usage log
+
+**Usage Contribution**:
+A private token count for one piece of work or one account total. Its key lets Macs identify copies within one Profile, Coding Provider and Ranking Day. A higher count replaces a lower count for the same key. An explicit Claude replacement retires the old message key.
+_Avoid_: Raw activity, quota, public score
 
 **Usage Snapshot**:
 A cumulative Daily Usage Aggregate sent by an Active Mac with a monotonically increasing revision. Equal or older revisions are ignored. A higher revision may correct a synchronized Ranking Day, but a decrease requires an explicit provider replacement or parser correction; a missing local record never subtracts usage. A later account fetch alone does not prove a correction. A larger validated Codex local total can replace a delayed account total at the same observation time. A completed parser replay can explicitly correct an earlier local count. “Corrected” describes the audited change, not a lasting public status.
@@ -132,7 +136,7 @@ A Tokenmaxxer's editable, non-unique public label. It is shown with the TouchGra
 _Avoid_: Username, handle, account name
 
 **Recovery Key**:
-A generated private credential that proves ownership of a Profile. Adding a Mac, forgetting a Mac and recovery each replace the key. An Active Mac can replace a lost key. Without a trusted Mac or the current key, the owner cannot recover the Profile.
+A generated private credential that proves ownership of a Profile. Pairing leaves the key on the original Mac. Forgetting a Mac and recovery each replace the key. An Active Mac can replace a lost key. Without a trusted Mac or the current key, the owner cannot recover the Profile.
 _Avoid_: Private ID, password, recovery code
 
 **Active Mac**:

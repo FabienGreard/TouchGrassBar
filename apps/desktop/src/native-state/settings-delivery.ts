@@ -13,6 +13,7 @@ type SettingsPortFaultCode =
   | "display-name-update-unavailable"
   | "launch-at-login-unavailable"
   | "login-items-settings-unavailable"
+  | "mac-settings-unavailable"
   | "navigation-stream-unavailable"
   | "profile-macs-unavailable"
   | "profile-recovery-unavailable"
@@ -28,6 +29,7 @@ type SettingsPortOutcome<Value> =
   | { fault: { code: SettingsPortFaultCode }; ok: false };
 
 type SettingsPort = {
+  createPairingCode: () => Promise<SettingsPortOutcome<string>>;
   hide: () => Promise<SettingsPortOutcome<void>>;
   listProfileMacs: () => Promise<SettingsPortOutcome<readonly TrustedMac[]>>;
   openLoginItemsSettings: () => Promise<SettingsPortOutcome<void>>;
@@ -50,6 +52,7 @@ type SettingsPort = {
 };
 
 type SettingsDeliverySnapshot = {
+  pairingCode: string | null;
   phase: "degraded" | "loading" | "ready";
   profileMacs: readonly TrustedMac[] | null | undefined;
   recoveryFailed: boolean;
@@ -63,6 +66,7 @@ type SettingsDeliverySnapshot = {
 function createSettingsDelivery(port: SettingsPort) {
   let activationRevision = 0;
   let current: SettingsDeliverySnapshot = {
+    pairingCode: null,
     phase: "loading",
     profileMacs: undefined,
     recoveryFailed: false,
@@ -99,9 +103,14 @@ function createSettingsDelivery(port: SettingsPort) {
 
   const clearRecoveryKey = () => {
     recoveryRevision += 1;
-    if (current.recoveryKey !== null || current.revealingRecoveryKey) {
+    if (
+      current.pairingCode !== null ||
+      current.recoveryKey !== null ||
+      current.revealingRecoveryKey
+    ) {
       publish({
         ...current,
+        pairingCode: null,
         recoveryKey: null,
         revealingRecoveryKey: false,
       });
@@ -110,7 +119,7 @@ function createSettingsDelivery(port: SettingsPort) {
 
   const invalidateKey = (profileMacs: readonly TrustedMac[] | null) => {
     keyNeedsVerification = true;
-    clearRecoveryKey();
+    if (current.recoveryKey !== null || current.revealingRecoveryKey) clearRecoveryKey();
     publish({
       ...current,
       profileMacs,
@@ -192,6 +201,7 @@ function createSettingsDelivery(port: SettingsPort) {
     publish({
       phase: "ready",
       profileMacs: profileChanged ? undefined : current.profileMacs,
+      pairingCode: current.pairingCode,
       recoveryFailed: current.recoveryFailed,
       recoveryKey: current.recoveryKey,
       revealingRecoveryKey: current.revealingRecoveryKey,
@@ -335,6 +345,23 @@ function createSettingsDelivery(port: SettingsPort) {
       return true;
     },
     read,
+    async createPairingCode() {
+      if (
+        selectedSection !== "profile" ||
+        !recoveryClearAvailable ||
+        changingKey ||
+        recoveryInFlight
+      )
+        return false;
+      clearRecoveryKey();
+      const revision = recoveryRevision;
+      if (!(await sectionSelection) || revision !== recoveryRevision) return false;
+      const result = await port.createPairingCode();
+      if (!result.ok || revision !== recoveryRevision || selectedSection !== "profile")
+        return false;
+      publish({ ...current, pairingCode: result.value });
+      return true;
+    },
     recoverProfile(credentials: ProfileRecoveryCredentials) {
       if (changingKey) return Promise.resolve(false);
       if (recoveryInFlight !== null) return recoveryInFlight;
@@ -367,7 +394,7 @@ function createSettingsDelivery(port: SettingsPort) {
         return Promise.resolve(false);
       if (revealInFlight !== null) return revealInFlight;
       const revision = ++recoveryRevision;
-      publish({ ...current, revealingRecoveryKey: true });
+      publish({ ...current, pairingCode: null, revealingRecoveryKey: true });
       revealInFlight = (async () => {
         if (!(await sectionSelection)) {
           publish({ ...current, revealingRecoveryKey: false });

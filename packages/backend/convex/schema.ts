@@ -37,6 +37,13 @@ export default defineSchema({
     .index("by_touch_grass_id_key_and_expires_at", ["touchGrassIdKey", "expiresAt"]),
 
   tokenmaxxers: defineTable({
+    macPairing: v.optional(
+      v.object({
+        digest: v.string(),
+        expiresAt: v.number(),
+        issuer: v.id("devices"),
+      }),
+    ),
     linkedDeviceIds: v.optional(v.array(v.id("devices"))),
     lastIssuedGeneration: v.optional(v.number()),
     activeDeviceId: v.optional(v.id("devices")),
@@ -55,7 +62,7 @@ export default defineSchema({
 
   devices: defineTable({
     linkedSessionId: v.optional(v.string()),
-    sharedGeneration: v.optional(v.number()),
+    linked: v.optional(v.boolean()),
     tokenmaxxerId: v.id("tokenmaxxers"),
     installationCredentialDigest: v.string(),
     generation: v.number(),
@@ -97,7 +104,6 @@ export default defineSchema({
     .index("by_expiresAt", ["expiresAt"]),
 
   profileRecoveryAttempts: defineTable({
-    mode: v.optional(v.union(v.literal("add"), v.literal("recover"))),
     activatedAt: v.optional(v.number()),
     attemptDigest: v.string(),
     authFinalizationClaim: v.optional(v.string()),
@@ -117,15 +123,7 @@ export default defineSchema({
     .index("by_tokenmaxxer_id", ["tokenmaxxerId"]),
 
   usageBuckets: defineTable({
-    cumulativeTokens: v.optional(v.number()),
-    sharedLocalTokens: v.optional(v.number()),
-    priorLocalUsage: v.optional(
-      v.object({
-        observedAt: v.number(),
-        observedTokens: v.number(),
-        apiEquivalentCost,
-      }),
-    ),
+    linked: v.optional(v.literal(true)),
     deviceId: v.id("devices"),
     tokenmaxxerId: v.id("tokenmaxxers"),
     provider,
@@ -144,10 +142,12 @@ export default defineSchema({
   })
     .index("by_device_id", ["deviceId"])
     .index("by_device_id_and_provider_and_ranking_day", ["deviceId", "provider", "rankingDay"])
-    .index("by_tokenmaxxer_id_and_provider_and_ranking_day", [
+    .index("by_tokenmaxxerId_provider_rankingDay_linked_observedTokens", [
       "tokenmaxxerId",
       "provider",
       "rankingDay",
+      "linked",
+      "observedTokens",
     ]),
 
   usageTransferBoundaries: defineTable({
@@ -184,7 +184,23 @@ export default defineSchema({
     updatedAt: v.number(),
   }).index("by_device_id", ["deviceId"]),
 
+  usageContributions: defineTable({
+    tokenmaxxerId: v.id("tokenmaxxers"),
+    provider,
+    rankingDay: v.string(),
+    account: v.boolean(),
+    key: v.string(),
+    tokens: v.number(),
+  }).index("by_tokenmaxxerId_provider_rankingDay_key", [
+    "tokenmaxxerId",
+    "provider",
+    "rankingDay",
+    "key",
+  ]),
+
   userDailyUsage: defineTable({
+    accountTokens: v.optional(v.number()),
+    localTokens: v.optional(v.number()),
     tokenmaxxerId: v.id("tokenmaxxers"),
     provider,
     rankingDay: v.string(),

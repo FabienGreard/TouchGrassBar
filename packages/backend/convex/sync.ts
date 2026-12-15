@@ -2,6 +2,7 @@ import { v } from "convex/values";
 
 import { mutation } from "./_generated/server";
 import { requireAuthUser } from "./auth";
+import { contributionBatch } from "./model/contributions";
 import { applyProviderSettings, applyUsageSnapshots } from "./model/sync";
 import { providerValidator, usageSnapshotValidator } from "./model/values";
 
@@ -49,6 +50,7 @@ export const dailyUsage = mutation({
     installationCredential: v.string(),
     profileBackfillAnchor: v.union(v.string(), v.null()),
     snapshots: v.array(usageSnapshotValidator),
+    contributions: v.optional(contributionBatch),
   },
   returns: v.array(acknowledgement),
   handler: async (ctx, args) => {
@@ -60,6 +62,7 @@ export const dailyUsage = mutation({
       args.activeMacGeneration,
       args.snapshots,
       args.profileBackfillAnchor,
+      args.contributions,
     );
   },
 });

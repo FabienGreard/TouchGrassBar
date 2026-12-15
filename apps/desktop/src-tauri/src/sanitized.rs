@@ -52,7 +52,7 @@ use crate::usage_sync::{
     load_active_usage_sync_generation, load_next_pending_usage_batch,
     load_usage_sync_generation_state, mark_generation_authority_rejected,
     migrate_usage_sync_schema_from_v6, queue_provider_settings, queue_usage_for_commit,
-    replace_profile_generation, stage_usage_sync_corrections,
+    replace_profile_generation, stage_usage_sync_corrections, usage_sync_activation_day,
 };
 
 mod sync_status;
@@ -568,6 +568,13 @@ impl RefreshAttempt {
             provider_cancellation: None,
             deadline: Instant::now() + REFRESH_ATTEMPT_TIMEOUT,
             sources,
+        }
+    }
+
+    pub(crate) fn bounded_to(&self, budget: Duration) -> Self {
+        Self {
+            deadline: self.deadline.min(Instant::now() + budget),
+            ..self.clone()
         }
     }
 
@@ -1146,10 +1153,13 @@ impl SqliteReadModelStore {
                         .map_err(|_| "native state persistence unavailable")?;
                 let recovery_day = recovery.observed_at.to_offset(time::UtcOffset::UTC).date();
                 let current_day = now.to_offset(time::UtcOffset::UTC).date();
-                // Later generations cannot submit an ordinary closed-day row.
-                // Do not replay it under a day the backend would reject or relabel it.
+                // The activation day has a separate carryover. Replay later days under their original dates.
                 if generation > 1 && recovery_day != current_day {
-                    continue;
+                    let activation_day = usage_sync_activation_day(&transaction, generation)
+                        .map_err(|_| "native state persistence unavailable")?;
+                    if recovery_day <= activation_day || recovery_day > current_day {
+                        continue;
+                    }
                 }
                 let updates = queue_usage_for_commit(
                     &transaction,
@@ -1189,6 +1199,10 @@ impl SqliteReadModelStore {
         match usage_sync {
             UsageSyncCommit::QueueCurrent(corrections) => {
                 if let Some(generation) = active_mac_generation {
+                    // A provider can commit new work without changing the daily total.
+                    pending_usage_changed |= pending_before
+                        .as_ref()
+                        .is_some_and(PendingUsageBatch::has_contributions);
                     if previous_enabled_providers != enabled_providers {
                         pending_usage_changed |=
                             queue_provider_settings(&transaction, generation, enabled_providers)
@@ -1307,12 +1321,12 @@ impl SqliteReadModelStore {
                     return Err("native state persistence unavailable");
                 }
                 if !acknowledgements.usage.is_empty()
-                    || (batch.is_empty_profile_backfill()
+                    || (batch.requires_usage_mutation()
                         && acknowledgements.usage_mutation_completed)
                 {
                     apply_usage_acknowledgements(&transaction, batch, &acknowledgements.usage)
                         .map_err(|_| "native state persistence unavailable")?;
-                } else if batch.has_usage_snapshots()
+                } else if (batch.has_usage_snapshots() || batch.has_contributions())
                     && !acknowledgements
                         .provider_settings
                         .as_ref()
@@ -3290,14 +3304,21 @@ impl NativeCore {
             .lock()
             .map_err(|_| "native state unavailable")?;
         let enabled_providers = self.inner.projection.enabled_providers()?;
-        match &*store {
+        let mut pending = match &*store {
             ReadModelStore::Persistent(persistent) => persistent.pending_usage_batch(
                 active_mac_generation,
                 self.inner.clock.now(),
                 &enabled_providers,
             ),
             ReadModelStore::Memory => Ok(None),
+        }?;
+        if let Some(batch) = &mut pending
+            && let SanitizedProfileOutcome::Ready { touch_grass_id, .. } =
+                self.inner.projection.snapshot()?.profile
+        {
+            batch.scope_to_profile(&touch_grass_id);
         }
+        Ok(pending)
     }
 
     #[cfg(test)]
@@ -3822,7 +3843,7 @@ impl ProviderSnapshot {
         }
     }
 
-    fn needs_refresh(&self, now: OffsetDateTime) -> bool {
+    pub(crate) fn needs_refresh(&self, now: OffsetDateTime) -> bool {
         match self {
             Self::Unavailable { .. } => false,
             Self::Stale { .. } => true,
@@ -3872,7 +3893,7 @@ impl ProviderSnapshot {
         }
     }
 
-    fn transition_on_restore(&self) -> (Self, bool) {
+    pub(crate) fn transition_on_restore(&self) -> (Self, bool) {
         match self {
             Self::Current {
                 provider,
@@ -4356,6 +4377,8 @@ pub fn native_contract_export() -> Value {
         "doomerboardContractVersion": DOOMERBOARD_CONTRACT_VERSION,
         "doomerboardViewSchema": doomerboard_view_schema(),
         "panelAddTokenmaxxerEvent": PANEL_ADD_TOKENMAXXER_EVENT,
+        "macResultSchema": schema_for!(crate::profile::MacResult),
+        "providerAccountsSchema": schema_for!(Vec<crate::providers::accounts::AccountSummary>),
         "refreshReceiptSchema": schema_for!(RefreshReceipt),
         "revisionNoticeEvent": REVISION_NOTICE_EVENT,
         "revisionNoticeSchema": schema_for!(RevisionNotice),
@@ -4365,7 +4388,7 @@ pub fn native_contract_export() -> Value {
         "settingsRecoveryClearEvent": SETTINGS_RECOVERY_CLEAR_EVENT,
         "settingsStateSchema": settings_state_schema(),
         "stateSchema": native_contract_schema(),
-        "trustedMacSchema": schema_for!(crate::profile::TrustedMac),
+        "trustedMacSchema": schemars::generate::SchemaSettings::default().for_serialize().into_generator().into_root_schema_for::<crate::profile::TrustedMac>(),
         "updateContractVersion": UPDATE_CONTRACT_VERSION,
         "updateStateChangedEvent": UPDATE_STATE_CHANGED_EVENT,
         "updateStateSchema": update_state_schema(),
@@ -9728,6 +9751,40 @@ mod tests {
             .unwrap()
             .expect("provider settings remain pending");
         assert!(pending.snapshots().is_empty());
+    }
+
+    #[test]
+    fn persistence_recovery_replays_a_closed_day_after_mac_activation() {
+        let activation = test_time().date().with_hms(23, 50, 0).unwrap().assume_utc();
+        let failed_at = activation + time::Duration::days(1) + time::Duration::minutes(5);
+        let database = TestDatabase::new();
+        let clock = Arc::new(FixtureClock::new(activation));
+        let source = Arc::new(ScriptedRefreshSource::new([
+            Ok(Some(observed_state(activation, 42))),
+            Ok(Some(observed_state(failed_at, 43))),
+            Ok(None),
+        ]));
+        let core = NativeCore::open_without_launch(&database.0, clock.clone(), source).unwrap();
+        core.request_refresh(RefreshSource::Launch).unwrap();
+        core.wait_for_refresh_completion().unwrap();
+        core.activate_usage_sync_generation(2).unwrap();
+
+        install_sanitized_snapshot_failure(&database.0);
+        clock.advance(Duration::from_secs(24 * 60 * 60) + REFRESH_INTERVAL);
+        core.request_refresh(RefreshSource::Manual).unwrap();
+        core.wait_for_refresh_completion().unwrap();
+        remove_sanitized_snapshot_failure(&database.0);
+        clock.advance(Duration::from_secs(10 * 60));
+        core.request_refresh(RefreshSource::Schedule).unwrap();
+        core.wait_for_refresh_completion().unwrap();
+
+        let pending = core.pending_usage_sync_batch(2).unwrap().unwrap();
+        assert_eq!(pending.snapshots().len(), 1);
+        assert_eq!(
+            pending.snapshots()[0].ranking_day,
+            failed_at.date().to_string()
+        );
+        assert_eq!(pending.snapshots()[0].observed_tokens, 43);
     }
 
     #[test]

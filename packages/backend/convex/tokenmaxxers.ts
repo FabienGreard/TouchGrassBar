@@ -1,9 +1,15 @@
 import { v } from "convex/values";
 
-import { mutation, query } from "./_generated/server";
+import { mutation, query, type MutationCtx } from "./_generated/server";
 import { requireAuthUser } from "./auth";
 import { rejectAuthority } from "./model/authority";
-import { claimActiveDevice, ensureTokenmaxxer, tokenmaxxerForAuthUser } from "./model/profile";
+import {
+  requireActiveDevice,
+  macPairingDigest,
+  claimActiveDevice,
+  ensureTokenmaxxer,
+  tokenmaxxerForAuthUser,
+} from "./model/profile";
 import { validTouchGrassId } from "./model/touchGrassId";
 import { MAX_SAVED_TOKENMAXXERS } from "./model/values";
 
@@ -184,6 +190,36 @@ export const removeFromMyTokenmaxxers = mutation({
     if (edge) {
       await ctx.db.delete(edge._id);
     }
+    return null;
+  },
+});
+
+const macCredentials = v.object({
+  activeMacGeneration: v.number(),
+  installationCredential: v.string(),
+});
+
+async function currentMac(ctx: MutationCtx, args: typeof macCredentials.type) {
+  return requireActiveDevice(
+    ctx,
+    await requireAuthUser(ctx),
+    args.installationCredential,
+    args.activeMacGeneration,
+  );
+}
+
+export const createMacPairing = mutation({
+  args: macCredentials.extend({ pairingCode: v.string() }).fields,
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const { device, tokenmaxxer } = await currentMac(ctx, args);
+    await ctx.db.patch(tokenmaxxer._id, {
+      macPairing: {
+        digest: await macPairingDigest(args.pairingCode),
+        expiresAt: Date.now() + 5 * 60_000,
+        issuer: device._id,
+      },
+    });
     return null;
   },
 });

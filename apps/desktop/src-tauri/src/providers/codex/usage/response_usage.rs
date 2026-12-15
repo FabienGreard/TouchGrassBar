@@ -119,6 +119,10 @@ impl ResponseRecord {
         }
         Ok(record)
     }
+    pub(super) fn response_id(&self) -> &str {
+        &self.response_id
+    }
+
     pub(super) fn thread_id(&self) -> &str {
         &self.thread_id
     }

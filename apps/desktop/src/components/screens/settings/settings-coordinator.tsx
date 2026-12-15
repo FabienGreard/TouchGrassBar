@@ -95,6 +95,9 @@ function SettingsCoordinator({
       ? {
           access: {
             macs: view.profileMacs,
+            hideCode: delivery.hideRecoveryKey,
+            createPairingCode: delivery.createPairingCode,
+            pairingCode: view.pairingCode,
             forgetMac: delivery.forgetMac,
             refreshMacs: delivery.refreshMacs,
             replaceRecoveryKey: delivery.replaceRecoveryKey,

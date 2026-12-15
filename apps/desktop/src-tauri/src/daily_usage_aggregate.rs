@@ -37,6 +37,7 @@ impl Default for DailyCostEvidence {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DailyUsageEvidence {
+    pub(crate) unresolved_overlap: bool,
     pub(crate) observed_tokens: u64,
     pub(crate) coverage: UsageCoverage,
     pub(crate) observed_through: Option<OffsetDateTime>,
@@ -187,7 +188,7 @@ fn select_usage_day(
         return Some(SelectedUsageDay {
             observed_tokens,
             evidence_basis: UsageEvidenceBasis::ProviderReported,
-            coverage: if incomplete {
+            coverage: if incomplete || local.is_some_and(|local| local.unresolved_overlap) {
                 UsageCoverage::Partial
             } else {
                 UsageCoverage::Complete
@@ -207,7 +208,11 @@ fn select_usage_day(
     Some(SelectedUsageDay {
         observed_tokens: local.observed_tokens,
         evidence_basis: UsageEvidenceBasis::LocallyDerived,
-        coverage: local.coverage,
+        coverage: if local.unresolved_overlap {
+            UsageCoverage::Partial
+        } else {
+            local.coverage
+        },
         observed_at: provider.map_or(observed_at, |(_, account_at)| observed_at.max(account_at)),
     })
 }
@@ -1277,6 +1282,7 @@ mod tests {
         coverage: UsageCoverage,
     ) -> DailyUsageEvidence {
         DailyUsageEvidence {
+            unresolved_overlap: false,
             observed_tokens,
             coverage,
             observed_through: Some(now - Duration::minutes(1)),

@@ -29,7 +29,7 @@ React owns:
 - Loading, stale, unavailable, and error presentation
 - User intent delivered to Rust through narrow Tauri commands
 
-React cannot read provider source material, cookies, raw logs, local paths, Convex session material, or local storage. Credentials remain native-owned, except that Profile Settings may receive the stored Recovery Key through one narrow command after the Tokenmaxxer selects **View**, and the shared recovery dialog may hold the entered Recovery Key in volatile component state until it sends one narrow recovery intent. React receives versioned Sanitized Desktop State and bounded view data for all other presentation. Release WebViews are network-dark; development may allow only the localhost Vite/HMR connection.
+React cannot read provider source material, cookies, raw logs, local paths, Convex session material, or local storage. Pairing codes stay in volatile dialog state. Other credentials remain native-owned, except that Profile Settings may receive the stored Recovery Key through one narrow command after the Tokenmaxxer selects **View**, and the shared recovery dialog may hold the entered Recovery Key in volatile component state until it sends one narrow recovery intent. React receives versioned Sanitized Desktop State and bounded view data for all other presentation. Release WebViews are network-dark; development may allow only the localhost Vite/HMR connection.
 
 #### Desktop React module layout
 
@@ -66,7 +66,8 @@ An Astro and Tailwind CSS static marketing and distribution site. It has no auth
 Convex owns public Tokenmaxxer Profiles, Active Mac authority, revisioned Usage Buckets, server-derived daily usage, materialized scores, My Tokenmaxxers, and Doomerboard projections. Better Auth owns generated-credential hashing and sessions.
 
 The backend rejects raw provider material. Usage synchronization accepts
-validated cumulative daily snapshots from each Active Mac. A separate
+validated daily snapshots and private Usage Contributions from each Active Mac.
+A separate
 submission endpoint accepts bounded Failure Reports under an enrolled
 device's report credential. Only internal support queries can read these
 reports. Convex calculates all daily totals, combined scores, ranks, and
@@ -115,9 +116,9 @@ Shared strict TypeScript and Oxlint configuration.
 ## Trust boundaries
 
 1. Rust reads local provider sources and immediately reduces them into private parser metadata, sanitized Quota Snapshots, and Daily Usage Aggregates.
-2. DTOs in the sanitized contract, the deliberate Profile Settings Recovery Key reveal, and the entered Profile recovery credentials may serialize across narrow Tauri commands. Privileged provider credentials and session types are separate and non-serializable through commands.
-3. React sends narrow typed intents and receives Sanitized Desktop State, bounded sanitized views, or the stored Recovery Key after the explicit **View** action. The recovery dialog holds its entered credentials only in volatile component state. React has no generic transport command or direct provider, filesystem, Keychain, or network access.
-4. Rust synchronizes validated cumulative Usage Snapshots through the official Convex Rust client. It submits bounded Failure Reports separately through the Convex HTTP API with a credential that grants report submission only.
+2. DTOs in the sanitized contract, pairing codes, the deliberate Profile Settings Recovery Key reveal, and the entered Profile recovery credentials may serialize across narrow Tauri commands. Privileged provider credentials and session types are separate and non-serializable through commands.
+3. React sends narrow typed intents and receives Sanitized Desktop State, bounded sanitized views, a pairing code, or the stored Recovery Key after the explicit **View** action. The recovery dialog holds its entered credentials only in volatile component state. React has no generic transport command or direct provider, filesystem, Keychain, or network access.
+4. Rust synchronizes validated Usage Snapshots and Usage Contributions through the official Convex Rust client. It submits bounded Failure Reports separately through the Convex HTTP API with a credential that grants report submission only.
 5. Convex validates the live Profile and Active Mac generation, synchronizes the monotonic enabled-provider setting, then updates Daily Usage, filtered scores, and Aggregate projections transactionally.
 6. Rust sanitizes Convex results before React receives them.
 
@@ -141,13 +142,15 @@ Production WebViews deny arbitrary HTTP and WebSocket egress through CSP and rec
 
 Rust owns one transactional SQLite database in Application Support. It separates private parser checkpoints and deduplication metadata, sanitized provider/read-model state, effective-dated pricing versions, and a synchronization outbox. Raw provider content is never copied into the database. The Recovery Key, Better Auth session, and opaque installation credential are separate non-synchronizing Keychain items. Provider credentials remain in provider-owned storage and exist in TouchGrassBar memory only while needed. Profile creation stores the Recovery Key without displaying it. Settings State may contain only its real final three characters for the masked field. Profile Settings may request the full stored Recovery Key through one narrow command and hold it in React memory only while the inline field is visible. After reveal, an explicit Copy action may place the key on the macOS clipboard, which remains outside TouchGrassBar's clearing guarantees. This exception is recorded in [ADR 0015](adr/0015-allow-a-deliberate-recovery-key-reveal-in-react.md). The shared recovery dialog may hold the entered Recovery Key in volatile React state until it sends the narrow recovery command. It does not persist, log, preview, or include the value in evidence. This exception is recorded in [ADR 0019](adr/0019-use-the-shared-react-profile-recovery-dialog.md).
 
-The native core retains 60 UTC Ranking Days of sanitized Daily Usage Aggregates and synchronization deduplication metadata. The Codex provider account cache uses the same 60-day UTC window and does not store future account buckets. Provider-private cost-detail indexes retain only the current UTC Ranking Day and the preceding 29 days. The Claude index stores salted frame and message keys, approved token and pricing metadata, and bounded file checkpoints. It does not store transcript content. Model and pricing details are removed after the 30-day cost window. File checkpoints remain only while they can contribute to the 60-day aggregate and trend window. Pricing versions remain while referenced. A stale Quota Snapshot retains every last-known Quota Lane until the next full provider report replaces it. At reset, the old lane leaves the active headroom set, but its allowance, remaining value, and reset time remain in the sanitized snapshot. Profile creation queues at most the approved 30-day aggregate backfill.
+SQLite keeps the connected provider folders and quota results on each Mac. Only Rust reads the folder paths. Each probe receives the folder for its own account. The provider writes private Usage Contributions to SQLite with its parser results. Rust scopes each key to the Profile, provider and UTC day before upload. A pending contribution stays in the queue until Convex accepts that value. An acknowledgement for an earlier count cannot remove a later change.
+
+Pending uploads can outlive the history window. The native core retains 60 UTC Ranking Days of sanitized Daily Usage Aggregates and synchronization deduplication metadata. The Codex provider account cache uses the same 60-day UTC window and does not store future account buckets. Provider-private cost-detail indexes retain only the current UTC Ranking Day and the preceding 29 days. The Claude index stores salted frame and message keys, approved token and pricing metadata, and bounded file checkpoints. It does not store transcript content. Model and pricing details are removed after the 30-day cost window. File checkpoints remain only while they can contribute to the 60-day aggregate and trend window. Pricing versions remain while referenced. A stale Quota Snapshot retains every last-known Quota Lane until the next full provider report replaces it. At reset, the old lane leaves the active headroom set, but its allowance, remaining value, and reset time remain in the sanitized snapshot. Profile creation queues at most the approved 30-day aggregate backfill.
 
 The usage chart defaults to Combined and Today. Today uses recorded hourly buckets in UTC; the 7-day and 30-day views use Daily Usage Aggregates. The optional `usageHistory` projection in the native snapshot contains at most three provider scopes, 30 daily buckets and 24 hourly buckets per scope, and one model winner for each period. Rust builds this projection during refresh, before the revision comparison. Panel reads use only the cached projection. Provider disablement and UTC day changes clear obsolete projections. Model winners use the full local model counts for the selected period; private or unknown model names do not enter IPC.
 
 Codex index version 11 stores independent response checkpoints and the dates of known response gaps. Parser version 25 counts each response once, including compaction, and does not repeat previous cumulative usage when a task resumes. It records accepted hourly and daily tokens in the same transaction. A smaller account bucket cannot erase validated local usage; source selection follows ADR 0016. Replay, file replacement, and fork re-accounting replace both projections. The index removes hour detail after its UTC day ends. Claude hour detail uses the existing deduplicated messages. Both adapters use the current pricing catalog. A chart does not distribute a provider-reported daily total over hours. Missing hours become zero only after a complete scan reconciles hourly and daily tokens. When the sums differ, the UI identifies the local hourly detail. The shared chart and controls also serve the landing page; synthetic records are confined to its demo and browser fixtures.
 
-Each aggregate update and Pending Usage Snapshot upsert commits in one SQLite transaction. The outbox contains one latest cumulative revision per Active Mac generation, provider, and Ranking Day; uploads are bounded and idempotent, and acknowledged revisions alone leave the queue. Adding a Mac preserves each existing queue. The server rejects uploads from a revoked generation. See [ADR 0022](adr/0022-connect-and-forget-macs.md).
+Each aggregate update and Pending Usage Snapshot upsert commits in one SQLite transaction. The outbox contains one latest cumulative revision per Active Mac generation, provider, and Ranking Day; uploads are bounded and idempotent, and acknowledged revisions alone leave the queue. Adding a Mac preserves each existing queue. The server rejects uploads from a revoked generation. See [ADR 0022](adr/0022-share-usage-across-macs.md).
 
 SQLite and IPC schemas use explicit forward-only versions. One database coordinator inspects the complete SQLite format without a write, rejects an unknown or newer format, creates and verifies one durable backup, runs registered module migrations in a deterministic order, and checks structural and domain invariants. It issues an opaque Ready token only after every check succeeds. Native persistence, provider work, synchronization, and update checks require that token. An open or migration failure stops those operations and never deletes, resets, or partly accepts the database. Every official release keeps one sanitized database fixture. The release gate upgrades and reopens every fixture with the exact candidate code and records the result in release evidence. [ADR 0017](adr/0017-coordinate-forward-sqlite-compatibility.md) records this contract.
 
@@ -189,19 +192,13 @@ Requests during an attempt produce one rerun.
 
 Each Coding Provider can request delivery as soon as its own commit completes.
 It does not wait for another provider. Outbox changes, safe synchronization
-status, and the Sanitized Desktop State revision commit atomically. The current
-UTC Ranking Day is normally eligible. On first Profile creation, generation one
-also queues each derivable provider day from the creation Ranking Day and the
-preceding 29 UTC days. This atomic batch includes derivable history for a
-disabled provider because the enabled-provider setting controls scores, not
-fact retention. An explicit creation-day marker completes an empty or sparse
-backfill. Missing days then stay missing. Later historical writes require a
-higher revision for an existing day. One exception lets a row first observed
-as current after the creation day retry after its UTC day closes when it waited
-behind the atomic Profile batch. One bounded transfer-day carryover can preserve
-partial coverage after an Active Mac change. The external Interface does not
-change. This decision is recorded in
-[ADR 0018](adr/0018-separate-pending-usage-synchronization-from-profile-provisioning.md).
+status, and the Sanitized Desktop State revision commit atomically. A generation-one Mac can send its activation day and the preceding
+29 days. An explicit marker completes an empty or sparse backfill. Later scans
+can add missing days within that window. A queued upload can retry after its
+UTC day closes. On recovery, one bounded transfer-day carryover can preserve
+partial coverage. Pairing keeps each existing queue active. See
+[ADR 0018](adr/0018-separate-pending-usage-synchronization-from-profile-provisioning.md)
+and [ADR 0022](adr/0022-share-usage-across-macs.md).
 
 ## Refresh and backend transport
 

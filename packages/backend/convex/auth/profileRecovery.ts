@@ -6,11 +6,10 @@ import {
   installationCredentialDigest,
   profileSessionIsAuthorized,
   trustedDevices,
-  MAX_TRUSTED_MACS,
 } from "../model/profile";
 import { rateLimiter } from "../model/rateLimits";
 import { freezeTransferDayUsage } from "../model/sync";
-import { rotateVerifiedKey, saveKey, savedKey } from "./trustedMacs";
+import { saveKey, savedKey } from "./trustedMacs";
 import { rankingDayAt } from "../model/values";
 
 const RECOVERY_ATTEMPT_LIFETIME_MS = 5 * 60 * 1_000;
@@ -22,7 +21,6 @@ const recoveryCommitResult = v.object({
   activeMacActivatedAt: v.number(),
   activeMacGeneration: v.number(),
   authFinalized: v.boolean(),
-  preserveSessions: v.boolean(),
   displayName: v.string(),
   touchGrassId: v.string(),
 });
@@ -41,7 +39,6 @@ async function recoveryAttemptByDigest(ctx: MutationCtx, attemptDigest: string) 
 
 export const prepareRecoveryAttempt = internalMutation({
   args: recoveryAttemptArgs.extend({
-    mode: v.optional(v.union(v.literal("add"), v.literal("recover"))),
     touchGrassId: v.string(),
   }).fields,
   returns: v.union(v.object({ expectedGeneration: v.number(), expiresAt: v.number() }), v.null()),
@@ -63,12 +60,7 @@ export const prepareRecoveryAttempt = internalMutation({
     }
     const generation = tokenmaxxer.lastIssuedGeneration ?? activeDevice.generation;
     const existing = await recoveryAttemptByDigest(ctx, args.attemptDigest);
-    if (
-      existing &&
-      ((existing.mode ?? "recover") !== (args.mode ?? "recover") ||
-        existing.tokenmaxxerId !== tokenmaxxer._id)
-    )
-      return null;
+    if (existing && existing.tokenmaxxerId !== tokenmaxxer._id) return null;
     if (tokenmaxxer.recoveryAttemptId !== undefined) {
       const activeAttempt = await ctx.db.get(tokenmaxxer.recoveryAttemptId);
       if (
@@ -119,14 +111,11 @@ export const prepareRecoveryAttempt = internalMutation({
       };
     }
 
-    if (args.mode === "add" && (tokenmaxxer.linkedDeviceIds?.length ?? 0) + 1 >= MAX_TRUSTED_MACS)
-      return null;
     const expiresAt = Date.now() + RECOVERY_ATTEMPT_LIFETIME_MS;
     const recoveryAttemptId = await ctx.db.insert("profileRecoveryAttempts", {
       attemptDigest: args.attemptDigest,
       expectedDeviceId: activeDevice._id,
       expectedGeneration: generation,
-      mode: args.mode ?? "recover",
       expiresAt,
       status: "prepared",
       tokenmaxxerId: tokenmaxxer._id,
@@ -172,8 +161,7 @@ export const claimRecoveryAttempt = internalMutation({
     if (
       devices.some(
         (device) => device.installationCredentialDigest === args.installationCredentialDigest,
-      ) ||
-      (attempt.mode === "add" && devices.length >= MAX_TRUSTED_MACS)
+      )
     )
       return false;
     if (
@@ -224,7 +212,6 @@ export const claimRecoveryAttempt = internalMutation({
 export const commitRecoveryAttempt = internalMutation({
   args: recoveryAttemptArgs.extend({
     installationCredential: v.string(),
-    passwordHash: v.optional(v.string()),
   }).fields,
   returns: v.union(recoveryCommitResult, v.null()),
   handler: async (ctx, args) => {
@@ -248,7 +235,6 @@ export const commitRecoveryAttempt = internalMutation({
         activeMacActivatedAt: attempt.activatedAt,
         activeMacGeneration: attempt.expectedGeneration + 1,
         authFinalized: attempt.authFinalizedAt !== undefined,
-        preserveSessions: attempt.mode === "add",
         displayName: tokenmaxxer.displayName,
         touchGrassId: tokenmaxxer.publicId,
       };
@@ -268,68 +254,45 @@ export const commitRecoveryAttempt = internalMutation({
     ) {
       return null;
     }
-    // Adding a Mac has no old sessions to delete. Rotate the key in this
-    // transaction so losing the new Mac cannot block the remaining owners.
-    if (attempt.mode === "add") {
-      if (!args.passwordHash || !attempt.replacementRecoveryKeyDigest) return null;
-      await rotateVerifiedKey(
-        ctx,
-        args.authSubject,
-        args.passwordHash,
-        attempt.replacementRecoveryKeyDigest,
-      );
-    }
     const activatedAt = Date.now();
     const generation = attempt.expectedGeneration + 1;
     const newDeviceId = await ctx.db.insert("devices", {
       createdAt: activatedAt,
       generation,
-      ...(attempt.mode === "add"
-        ? { sharedGeneration: oldDevice.sharedGeneration ?? oldDevice.generation }
-        : {}),
       installationCredentialDigest: await installationCredentialDigest(args.installationCredential),
       lastSeenAt: activatedAt,
       tokenmaxxerId: tokenmaxxer._id,
       usageBackfillCompletedAt: null,
     });
-    const preserveSessions = attempt.mode === "add";
     const devices = await trustedDevices(ctx, tokenmaxxer);
-    if (preserveSessions) {
-      await ctx.db.patch(oldDevice._id, {
-        linkedSessionId: tokenmaxxer.activeAuthSessionId ?? undefined,
-      });
-    } else {
-      for (const device of devices) {
-        await ctx.db.patch(device._id, { revokedAt: activatedAt, linkedSessionId: undefined });
-      }
+    for (const device of devices) {
+      await ctx.db.patch(device._id, { revokedAt: activatedAt, linkedSessionId: undefined });
     }
     await ctx.db.patch(tokenmaxxer._id, {
-      linkedDeviceIds: preserveSessions ? devices.map((device) => device._id) : undefined,
+      macPairing: undefined,
+      linkedDeviceIds: undefined,
       lastIssuedGeneration: generation,
       activeAuthSessionId: null,
       activeDeviceId: newDeviceId,
       authSessionGeneration: generation,
     });
-    if (!preserveSessions)
-      await freezeTransferDayUsage(
-        ctx,
-        tokenmaxxer._id,
-        devices,
-        newDeviceId,
-        rankingDayAt(activatedAt),
-      );
+    await freezeTransferDayUsage(
+      ctx,
+      tokenmaxxer._id,
+      devices,
+      newDeviceId,
+      rankingDayAt(activatedAt),
+    );
     await ctx.db.patch(attempt._id, {
       activatedAt,
       committedAt: activatedAt,
-      ...(preserveSessions ? { authFinalizedAt: activatedAt } : {}),
       newDeviceId,
       status: "committed",
     });
     return {
       activeMacActivatedAt: activatedAt,
       activeMacGeneration: generation,
-      authFinalized: preserveSessions,
-      preserveSessions,
+      authFinalized: false,
       displayName: tokenmaxxer.displayName,
       touchGrassId: tokenmaxxer.publicId,
     };
