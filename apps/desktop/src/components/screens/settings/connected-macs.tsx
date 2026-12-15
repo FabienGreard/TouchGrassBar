@@ -92,7 +92,7 @@ function ConnectedMacs({ access, touchGrassId }: { access: ProfileAccess; touchG
                   aria-label={`Forget Mac ${mac.generation}`}
                   onClick={(event) => confirm(event.currentTarget, mac)}
                   type="button"
-                  variant="secondary"
+                  variant="ghost"
                 >
                   Forget Mac…
                 </Button>

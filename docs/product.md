@@ -71,7 +71,7 @@ In **Settings → Providers**, select **Manage Claude accounts** or **Manage Cod
 - For a new sign-in, give the account a name. Select **Continue in Claude Code** or **Continue in Codex**. Sign in through the coding tool in your browser. The new account appears after the tool confirms the sign-in. Your default account stays connected. To work in the new profile, select **Copy launch command** and paste the command in Terminal in your project folder.
 - If you already use another signed-in profile, select **Connect an existing profile**. Give it a name and choose its `CLAUDE_CONFIG_DIR` or `CODEX_HOME` folder. This option includes its local history.
 
-In Settings, click an account name to edit it on this Mac. Press Return to save or Escape to cancel. **Show in menu bar** selects the account that supplies the panel quota. **Disconnect** stops refreshes for that account and keeps its history and sign-in. If you disconnect the selected account, the first remaining connected account supplies the quota.
+In Settings, click an account name to edit it on this Mac. Press Return to save or Escape to cancel. **Disconnect** stops refreshes for that account and keeps its history and sign-in. If you disconnect the selected account, the first remaining connected account supplies the quota.
 
 If a provider has more than one connected account, the menu bar panel shows dots below its quota. Select a dot or swipe horizontally on the provider card to change accounts. With a dot in focus, use the left and right arrow keys. The panel remembers one selection per provider on this Mac. This changes the quota in the panel and the menu bar meter. The coding tool keeps its current sign-in. Usage totals still include all connected accounts.
 

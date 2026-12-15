@@ -73,14 +73,7 @@ function AccountList({ accountAdapter = providerAccounts, displayName, provider 
     refetchInterval: 5_000,
   });
   const change = useMutation({
-    mutationFn: ({
-      action,
-      account,
-    }: {
-      action: "connect" | "select" | "copy";
-      account: AccountSummary;
-    }) => {
-      if (action === "select") return accountAdapter.select(provider, account.slot);
+    mutationFn: ({ action, account }: { action: "connect" | "copy"; account: AccountSummary }) => {
       if (action === "copy") return accountAdapter.copyLaunchCommand(provider, account.slot);
       return accountAdapter.setConnected(provider, account.slot, !account.connected);
     },
@@ -136,21 +129,6 @@ function AccountList({ accountAdapter = providerAccounts, displayName, provider 
                   />
                 </div>
                 {account.slot === 1 ? <span className="shrink-0">· Default</span> : null}
-                {account.connected ? <span aria-hidden="true">·</span> : null}
-                {account.connected && account.selected ? (
-                  <span className="shrink-0">Menu bar</span>
-                ) : account.connected ? (
-                  <Button
-                    aria-label={`Show ${label} in menu bar`}
-                    type="button"
-                    size="link"
-                    variant="link"
-                    disabled={change.isPending}
-                    onClick={() => change.mutate({ action: "select", account })}
-                  >
-                    Show in menu bar
-                  </Button>
-                ) : null}
               </div>
               <AccountQuota account={account} />
               {account.managed && account.connected ? (
@@ -214,7 +192,7 @@ function AccountList({ accountAdapter = providerAccounts, displayName, provider 
           setSetupTrigger(event.currentTarget);
         }}
         type="button"
-        variant="secondary"
+        variant="primary"
       >
         Add {displayName} account…
       </Button>

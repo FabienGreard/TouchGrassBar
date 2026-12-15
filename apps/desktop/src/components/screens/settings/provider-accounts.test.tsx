@@ -43,7 +43,7 @@ async function clickAccountButton(name: string) {
 }
 
 test.each(["Claude", "Codex"])(
-  "guides a separate %s sign-in and keeps the original menu bar account",
+  "guides a separate %s sign-in and keeps switching in the panel",
   async (name) => {
     render(
       <QueryClientProvider client={new QueryClient()}>
@@ -61,9 +61,7 @@ test.each(["Claude", "Codex"])(
     await screen.findByText("Team");
     await clickAccountButton("Copy launch command for Team");
     await screen.findByText("Preview only. The clipboard did not change.");
-    expect(screen.getByText("Menu bar")).toBeTruthy();
-    await clickAccountButton("Show Team in menu bar");
-    await screen.findByRole("button", { name: `Show ${name} account 1 in menu bar` });
+    expect(screen.queryAllByRole("button", { name: /show .* in menu bar/i })).toHaveLength(0);
     fireEvent.click(screen.getByText("Team"));
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByRole("textbox", { name: "Account name" })).toHaveProperty("value", "Team");
@@ -74,7 +72,7 @@ test.each(["Claude", "Codex"])(
     await screen.findByText("Studio");
     await clickAccountButton("Disconnect Studio");
     await screen.findByText("Disconnected");
-    expect(screen.queryByRole("button", { name: `Show ${name} account 1 in menu bar` })).toBeNull();
+    expect(screen.getByRole("button", { name: "Reconnect Studio" })).toBeTruthy();
     expect(invoke).not.toHaveBeenCalled();
   },
 );

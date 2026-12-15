@@ -139,7 +139,7 @@ test("one horizontal trackpad gesture advances once and vertical scrolling leave
   expect(screen.getByText("74%")).toBeTruthy();
 });
 
-test("the carousel follows arrow keys and keeps the chosen account in Settings", async () => {
+test("the carousel follows arrow keys and keeps focus on the chosen account", async () => {
   openPreview("/?window=panel&fixture=current&syncStatus=synced");
   const first = await screen.findByRole("button", { name: "Show Codex account 1 of 2" });
   first.focus();
@@ -148,10 +148,6 @@ test("the carousel follows arrow keys and keeps the chosen account in Settings",
   expect(
     document.activeElement === screen.getByRole("button", { name: "Show Codex account 2 of 2" }),
   ).toBe(true);
-  fireEvent.click(screen.getByRole("button", { name: "Expand development preview" }));
-  fireEvent.click(screen.getByRole("link", { name: "Settings" }));
-  openAccounts();
-  await screen.findByRole("button", { name: "Show Codex account 1 in menu bar" });
 });
 
 test("the carousel skips a disconnected account and hides dots for a single account", async () => {
@@ -184,16 +180,19 @@ test("the dots select a subscription independently for each provider", async () 
   expect(screen.getByText("80%")).toBeTruthy();
 });
 
-test("the viewer panel shows the selected sample quota and keeps the selection on return to Settings", async () => {
-  openPreview();
-  openAccounts();
-  fireEvent.click(await screen.findByRole("button", { name: "Show Codex account 2 in menu bar" }));
-  await screen.findByRole("button", { name: "Show Codex account 1 in menu bar" });
+test("the panel keeps the selected quota through a visit to Settings", async () => {
+  openPreview("/?window=panel&fixture=current&syncStatus=synced");
+  fireEvent.click(await screen.findByRole("button", { name: "Show Codex account 2 of 2" }));
+  await screen.findByText("39%");
   fireEvent.click(screen.getByRole("button", { name: "Expand development preview" }));
+  fireEvent.click(screen.getByRole("link", { name: "Settings" }));
+  openAccounts();
+  await screen.findByRole("button", { name: "Rename Codex account 2" });
+  expect(screen.queryByText("Menu bar")).toBeNull();
   fireEvent.click(screen.getByRole("link", { name: "Panel" }));
   await screen.findByText("39%");
   expect(screen.getByText("80%")).toBeTruthy();
-  fireEvent.click(screen.getByRole("link", { name: "Settings" }));
-  fireEvent.click(screen.getByRole("button", { name: "Manage Codex accounts" }));
-  await screen.findByRole("button", { name: "Show Codex account 1 in menu bar" });
+  expect(
+    screen.getByRole("button", { name: "Show Codex account 2 of 2" }).getAttribute("aria-current"),
+  ).toBe("true");
 });
