@@ -26,10 +26,11 @@ function CodeField({ code }: { code: string }) {
         value={code}
       />
       <Button
+        size="settings"
         aria-label="Copy pairing code"
         onClick={() => void copyText()}
         type="button"
-        variant="secondary"
+        variant="ghost"
       >
         <span aria-live="polite">
           {copyStatus === "copied"
@@ -85,6 +86,7 @@ export function PairingCode({
     >
       <DialogTrigger asChild>
         <Button
+          size="settings"
           onClick={(event) =>
             setContainer(event.currentTarget.closest<HTMLElement>('[data-slot="native-window"]'))
           }
@@ -99,22 +101,22 @@ export function PairingCode({
         position={container ? "container" : "viewport"}
       >
         <DialogTitle className="m-0 text-[15px] font-bold">Add a Mac</DialogTitle>
-        <DialogDescription className="mt-1 mb-4 text-[11px] leading-4 text-sheet-muted">
+        <DialogDescription className="mt-1 mb-4 text-[12px] leading-[18px] text-sheet-muted">
           On the new Mac, select “I have a Profile” during setup. Enter this ID and code within five
           minutes. You can use the code once.
         </DialogDescription>
-        <div className="mb-3 flex items-center justify-between text-[11px]">
+        <div className="mb-3 flex items-center justify-between text-[12px]">
           <span className="font-semibold">TouchGrass ID</span>
           <code className="select-text">{touchGrassId}</code>
         </div>
         <div className="grid gap-1">
-          <span className="text-[11px] font-semibold">Pairing code</span>
+          <span className="text-[12px] font-semibold">Pairing code</span>
           {state === "creating" ? (
-            <p className="m-0 text-[11px]" role="status">
+            <p className="m-0 text-[12px]" role="status">
               Creating code…
             </p>
           ) : state === "failed" ? (
-            <p className="m-0 text-[11px]" role="alert">
+            <p className="m-0 text-[12px]" role="alert">
               Could not create a pairing code. Check your connection and try again.
             </p>
           ) : code ? (
@@ -123,6 +125,7 @@ export function PairingCode({
         </div>
         <div className="mt-5 flex items-center justify-between gap-2">
           <Button
+            size="settings"
             disabled={state === "creating"}
             onClick={() => void create()}
             type="button"
@@ -131,7 +134,9 @@ export function PairingCode({
             New code
           </Button>
           <DialogClose asChild>
-            <Button type="button">Done</Button>
+            <Button size="settings" type="button">
+              Done
+            </Button>
           </DialogClose>
         </div>
       </DialogContent>

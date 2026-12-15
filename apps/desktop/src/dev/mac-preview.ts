@@ -112,6 +112,8 @@ export function useMacPreview(
   return {
     surface: surface === "second-mac" ? ("onboarding" as const) : surface,
     secondMac: surface === "second-mac",
+    showPanel: () => setSurface("panel"),
+    showSettings: () => setSurface("settings"),
     showProfile,
     openSecondMac: () => {
       setCode(null);

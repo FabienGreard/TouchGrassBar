@@ -66,9 +66,16 @@ A full provider observation is required to initialize a Quota Snapshot. A sparse
 
 Observed Usage records three independent facts: its evidence basis is provider-reported or locally derived; its coverage is complete or partial; and current-day availability is current, stale, or unavailable. A period is mixed when its selected Ranking Days use both evidence bases. Complete means the selected evidence proves its declared provider scope and supported token categories through the observation time. Any known gap makes it partial. Partial Observed Tokens still contribute their known value to Token Score, with no imputation. Missing usage is unavailable, never zero or estimated. Completed historical days remain available with their recorded coverage rather than becoming stale with age.
 
-The default account stays connected after an update. In **Settings → Providers**, select **Add Codex account** or **Add Claude account**. Select a separate folder where the coding tool is already signed in. Use `CODEX_HOME` for Codex or `CLAUDE_CONFIG_DIR` for Claude. Cancel to leave all accounts unchanged. Disconnecting an account stops its refresh and keeps its history. The coding tool stays signed in.
+In **Settings → Providers**, select **Manage accounts** for Claude or Codex. Select **Add Claude account** or **Add Codex account**.
 
-Settings shows the last known quota and any failure for each account. The panel shows the first connected account's quota. A quota reset leaves recorded usage unchanged.
+- For a new sign-in, give the account a name. Select **Continue in Claude Code** or **Continue in Codex**. Sign in through the coding tool in your browser. The new account appears after the tool confirms the sign-in. Your default account stays connected. To work in the new profile, select **Copy launch command** and paste the command in Terminal in your project folder.
+- If you already use another signed-in profile, select **Connect an existing profile**. Give it a name and choose its `CLAUDE_CONFIG_DIR` or `CODEX_HOME` folder. This option includes its local history.
+
+In Settings, click an account name to edit it on this Mac. Click outside the name or press Return to save. Press Escape to cancel. **Disconnect** stops refreshes for that account and keeps its history and sign-in. If you disconnect the selected account, the first remaining connected account supplies the quota.
+
+If a provider has more than one connected account, the menu bar panel shows dots below its quota. Select a dot or swipe horizontally on the provider card to change accounts. With a dot in focus, use the left and right arrow keys. The panel remembers one selection per provider on this Mac. This changes the quota in the panel and the menu bar meter. The coding tool keeps its current sign-in. Usage totals still include all connected accounts.
+
+Settings shows the available limits for each account. If Claude Code reports only one limit, Settings identifies the other limit as unavailable. A missing limit does not indicate a failed sign-in. A quota reset leaves recorded usage unchanged.
 
 TouchGrassBar counts each distinct piece of local work once across accounts and Macs. It also keeps the largest reported daily total for each identified account. It compares the sum of account totals with the local total and the accepted snapshots. The largest proved total wins. When the overlap is unknown, the result can be low. Incomplete data stays visible. Missing data never proves zero usage.
 

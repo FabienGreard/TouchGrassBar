@@ -62,6 +62,11 @@ function settings(pairingCode: string | null = null) {
 test("Connected Macs shows upload coverage and creates a separate pairing code", async () => {
   const access = settings();
   expect(screen.getAllByRole("heading", { name: "Connected Macs" })).toHaveLength(1);
+  const macs = within(screen.getByRole("region", { name: "Connected Macs" }));
+  const recovery = within(screen.getByRole("region", { name: "Recovery" }));
+  expect(macs.getByRole("button", { name: "Forget Mac 1" })).toBeDefined();
+  expect(recovery.getByRole("button", { name: "Replace key…" })).toBeDefined();
+  expect(recovery.getByRole("button", { name: "Enter Recovery Key…" })).toBeDefined();
   expect(screen.getByText("Incomplete · No usage uploaded")).toBeDefined();
   expect(screen.getAllByText(/Last upload/)).toHaveLength(2);
   fireEvent.click(screen.getByRole("button", { name: "Add a Mac" }));

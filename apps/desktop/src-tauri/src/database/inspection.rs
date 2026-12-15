@@ -132,7 +132,8 @@ pub(super) fn inspect_registered_modules(connection: &Connection) -> Result<(), 
     let lifecycle_version = explicit_lifecycle_version.unwrap_or(database_format);
     let has_lifecycle = table_exists(connection, "lifecycle_state")?;
     let has_provider_settings = table_exists(connection, "provider_settings")?;
-    if !matches!(lifecycle_version, 0 | 4 | 5 | 6)
+    if !matches!(lifecycle_version, 0 | 4..=7)
+        || (lifecycle_version >= 6 && explicit_lifecycle_version.is_none())
         || (lifecycle_version == 0 && (has_lifecycle || has_provider_settings))
         || (lifecycle_version >= 4 && !has_lifecycle)
         || (lifecycle_version == 4 && has_provider_settings)
@@ -344,6 +345,11 @@ fn inspect_known_table_columns(
             *expected
         };
         let expected = match (*table, versions.read_model, versions.codex, versions.claude) {
+            ("provider_accounts", _, _, _) if versions.lifecycle == 6 => expected
+                .strip_suffix(&["name", "managed", "selected"])
+                .ok_or(DatabaseOpenError::MigrationFailed {
+                    stage: "inspect-table-columns",
+                })?,
             ("usage_sync_generation_activations", 6, _, _) => LEGACY_USAGE_SYNC_ACTIVATION_COLUMNS,
             ("codex_usage_file_model_days", _, 2 | 3, _) => LEGACY_CODEX_MODEL_DAY_COLUMNS,
             ("codex_usage_files", _, 2 | 3, _) => LEGACY_CODEX_FILE_COLUMNS,
@@ -648,6 +654,9 @@ fn inspect_known_object_definitions(
         let definition = normalize_sql(definition);
         let definition_is_known = KNOWN_OBJECT_DEFINITIONS.contains(&definition.as_str());
         let definition_matches_version = match (object_type.as_str(), name.as_str()) {
+            ("table", "provider_accounts") => {
+                (versions.lifecycle == 7) == definition.contains("managedintegernotnull")
+            }
             ("table", "sanitized_desktop_state") => match versions.read_model {
                 4 => definition.contains("check(schema_version=4)"),
                 5 => definition.contains("check(schema_version=5)"),

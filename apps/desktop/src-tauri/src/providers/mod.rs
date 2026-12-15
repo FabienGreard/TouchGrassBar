@@ -3,6 +3,7 @@ mod claude;
 mod codex;
 pub(crate) mod contributions;
 pub(crate) mod failure_capture;
+pub(crate) mod login;
 mod process;
 mod registry;
 

@@ -29,9 +29,11 @@ function SettingsToggleRow({
       data-slot="settings-toggle-row"
     >
       <span>
-        <strong className="block text-[12px]">{label}</strong>
+        <strong className="block text-[13px] font-semibold">{label}</strong>
         {description ? (
-          <small className="mt-0.5 block text-[9px] text-sheet-muted">{description}</small>
+          <small className="mt-0.5 block text-[12px] leading-[18px] text-sheet-muted">
+            {description}
+          </small>
         ) : null}
       </span>
       <Switch

@@ -32,8 +32,28 @@ export const providerAccounts = {
     }
     return result.data;
   },
-  add(provider: CodingProvider) {
-    return change("add_provider_account", { provider });
+  add(provider: CodingProvider, name: string) {
+    return change("add_provider_account", { provider, name });
+  },
+  async signIn(provider: CodingProvider, name: string, signal: AbortSignal) {
+    if (signal.aborted) return "cancelled" as const;
+    const requestId = crypto.randomUUID();
+    const cancel = () => void request("cancel_provider_sign_in", { requestId });
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      return await change("sign_in_provider_account", { provider, name, requestId });
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  },
+  select(provider: CodingProvider, slot: number) {
+    return change("select_provider_account", { provider, slot });
+  },
+  rename(provider: CodingProvider, slot: number, name: string) {
+    return change("rename_provider_account", { provider, slot, name });
+  },
+  copyLaunchCommand(provider: CodingProvider, slot: number) {
+    return change("copy_provider_launch_command", { provider, slot });
   },
   setConnected(provider: CodingProvider, slot: number, connected: boolean) {
     return change("set_provider_account_connected", { provider, slot, connected });

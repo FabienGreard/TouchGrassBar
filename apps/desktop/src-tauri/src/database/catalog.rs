@@ -457,6 +457,19 @@ pub(super) const KNOWN_OBJECT_DEFINITIONS: &[&str] = &[
         "primarykey(provider,slot))strict"
     ),
     concat!(
+        "createtableprovider_accounts(",
+        "providertextnotnullcheck(providerin('codex','claude')),",
+        "slotintegernotnullcheck(slot>=1),",
+        "roottextnotnullcheck((slot=1androot='')or(slot>1androotlike'/%')),",
+        "connectedintegernotnullcheck(connectedin(0,1)),",
+        "generationintegernotnullcheck(generation>=1),",
+        "quota_jsontext,readingtextnotnullcheck(readingin('complete','partial','failed')),",
+        "nametextcheck(nameisnullorlength(trim(name))between1and32),",
+        "managedintegernotnulldefault0check(managed=0or(managed=1andslot>1)),",
+        "selectedintegernotnulldefault0check(selected=0or(selected=1andconnected=1)),",
+        "primarykey(provider,slot))strict"
+    ),
+    concat!(
         "createtableprovider_settings(",
         "providertextprimarykeycheck(providerin('codex','claude')),",
         "enabledintegernotnullcheck(enabledin(0,1)))"
@@ -771,7 +784,7 @@ pub(super) const PRIMARY_KEYS: &[(&str, &[&str])] = &[
 ];
 
 pub(super) const NULLABLE_COLUMNS: &[(&str, &[&str])] = &[
-    ("provider_accounts", &["quota_json"]),
+    ("provider_accounts", &["quota_json", "name"]),
     (
         "claude_usage_daily",
         &[
@@ -858,6 +871,8 @@ pub(super) const NULLABLE_COLUMNS: &[(&str, &[&str])] = &[
 ];
 
 pub(super) const COLUMN_DEFAULTS: &[(&str, &str, &str)] = &[
+    ("provider_accounts", "managed", "0"),
+    ("provider_accounts", "selected", "0"),
     ("usage_contributions", "pending", "1"),
     ("claude_usage_daily", "cost_modeled", "0"),
     ("claude_usage_daily", "priced_tokens", "0"),
@@ -1146,6 +1161,9 @@ pub(super) const TABLE_CHECKS: &[(&str, &[&str])] = &[
             "check(connectedin(0,1))",
             "check(generation>=1)",
             "check(readingin('complete','partial','failed'))",
+            "check(nameisnullorlength(trim(name))between1and32)",
+            "check(managed=0or(managed=1andslot>1))",
+            "check(selected=0or(selected=1andconnected=1))",
         ],
     ),
     (
@@ -1506,6 +1524,9 @@ pub(super) const TABLE_COLUMNS: &[(&str, &[&str])] = &[
             "generation",
             "quota_json",
             "reading",
+            "name",
+            "managed",
+            "selected",
         ],
     ),
     ("provider_settings", &["provider", "enabled"]),

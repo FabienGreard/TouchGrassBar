@@ -27,19 +27,24 @@ import {
 } from "@/native-state/doomerboard-query";
 import type { SanitizedDesktopStateDelivery } from "@/native-state/sanitized-desktop-state-delivery";
 import { createTauriDoomerboardAdapter } from "@/native-state/tauri-doomerboard-adapter";
+import { providerAccounts } from "@/native-state/tauri-provider-accounts-adapter";
 import { createTauriUpdateAdapter } from "@/native-state/tauri-update-adapter";
 import { createUpdateDelivery } from "@/native-state/update-delivery";
 
-type PanelPresentation = Pick<
-  PanelViewProps,
-  | "nativeGlass"
-  | "currentProfile"
-  | "doomerboardLoading"
-  | "doomerboardRows"
-  | "onUpdate"
-  | "onRemoveFriend"
-  | "tokenmaxxerRows"
-  | "updateState"
+type PanelPresentation = Partial<
+  Pick<
+    PanelViewProps,
+    | "accountActions"
+    | "onSettings"
+    | "nativeGlass"
+    | "currentProfile"
+    | "doomerboardLoading"
+    | "doomerboardRows"
+    | "onUpdate"
+    | "onRemoveFriend"
+    | "tokenmaxxerRows"
+    | "updateState"
+  >
 >;
 
 type PanelScreenProps = {
@@ -387,6 +392,7 @@ function PanelScreen({
 
   return (
     <PanelView
+      accountActions={hasNativeRuntime ? providerAccounts : presentation.accountActions}
       addTokenmaxxerFailure={addTokenmaxxerFailure}
       addTokenmaxxerOpen={addTokenmaxxerOpen}
       addTokenmaxxerSubmitting={addTokenmaxxerInFlight}
@@ -486,6 +492,7 @@ function PanelScreen({
       }
       onSettings={() => {
         if (hasNativeRuntime) void invoke("open_settings");
+        else presentation.onSettings?.();
       }}
       onUpdate={
         updateActionsAvailable

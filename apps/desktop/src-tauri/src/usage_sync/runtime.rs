@@ -1168,6 +1168,7 @@ mod tests {
             providers: vec![
                 ProviderPresentation {
                     provider: CodingProvider::Codex,
+                    account: None,
                     display_name: "Codex".to_owned(),
                     presence: ProviderPresenceStatus::Detected,
                     quota: ProviderSnapshot::Unavailable {
@@ -1179,6 +1180,7 @@ mod tests {
                 },
                 ProviderPresentation {
                     provider: CodingProvider::Claude,
+                    account: None,
                     display_name: "Claude".to_owned(),
                     presence: ProviderPresenceStatus::NotDetected,
                     quota: ProviderSnapshot::Unavailable {

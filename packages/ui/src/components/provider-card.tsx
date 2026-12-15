@@ -1,9 +1,13 @@
 import type { ProviderPresentation, ProviderSnapshot, QuotaLane } from "@touchgrass/contracts";
+import type { ReactNode, WheelEventHandler } from "react";
 
 import { ProviderMark } from "./provider-mark";
 import { QuotaProgress } from "./quota-progress";
 
 type ProviderCardProps = {
+  accountLabel?: string | undefined;
+  accountControls?: ReactNode;
+  onWheel?: WheelEventHandler<HTMLElement> | undefined;
   presentation: ProviderPresentation;
   referenceTime?: string | undefined;
   timeZone?: string | undefined;
@@ -126,7 +130,14 @@ function ProviderQuotaLane({
   );
 }
 
-function ProviderCard({ presentation, referenceTime, timeZone }: ProviderCardProps) {
+function ProviderCard({
+  presentation,
+  referenceTime,
+  timeZone,
+  accountControls,
+  accountLabel,
+  onWheel,
+}: ProviderCardProps) {
   const { displayName: label, quota: provider } = presentation;
   const hasCachedQuotaOrObservedUsage =
     provider.availability !== "unavailable" ||
@@ -141,10 +152,11 @@ function ProviderCard({ presentation, referenceTime, timeZone }: ProviderCardPro
 
   return (
     <section
+      onWheel={onWheel}
       aria-busy={loading || undefined}
       aria-labelledby={`${provider.provider}-heading`}
       className={`border-b border-pearl-line bg-provider-row px-4 py-[15px] contrast-more:border-pearl-ink contrast-more:bg-pearl-highlight ${
-        loading ? "pointer-events-none" : ""
+        loading && !accountControls ? "pointer-events-none" : ""
       }`}
       data-provider-availability={provider.availability}
       data-provider-presence={presentation.presence}
@@ -154,14 +166,26 @@ function ProviderCard({ presentation, referenceTime, timeZone }: ProviderCardPro
         <span className="grid h-[29px] w-[29px] place-items-center overflow-hidden rounded-[7px] border border-input bg-pearl-control shadow-control contrast-more:border-pearl-ink">
           <ProviderMark provider={provider.provider} />
         </span>
-        <span className="flex min-w-0 flex-col gap-0.5">
-          <strong className="text-[13px]" id={`${provider.provider}-heading`}>
-            {label}
-          </strong>
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <strong className="text-[13px]" id={`${provider.provider}-heading`}>
+              {label}
+            </strong>
+            {accountLabel ? (
+              <span
+                aria-live="polite"
+                className="truncate text-[11px] text-pearl-muted contrast-more:text-pearl-ink"
+                title={accountLabel}
+              >
+                <span aria-hidden="true">· </span>
+                <span>{accountLabel}</span>
+              </span>
+            ) : null}
+          </div>
           <small className="truncate text-[10px] text-pearl-muted contrast-more:text-pearl-ink">
             {quotaLabel(primaryLane, referenceTime, timeZone)}
           </small>
-        </span>
+        </div>
         <strong
           aria-label={quotaAriaLabel(label, percentage)}
           className={percentage === null ? "text-[21px] text-usage-unavailable" : "text-[21px]"}
@@ -188,6 +212,7 @@ function ProviderCard({ presentation, referenceTime, timeZone }: ProviderCardPro
           />
         ))}
       </div>
+      {accountControls}
     </section>
   );
 }

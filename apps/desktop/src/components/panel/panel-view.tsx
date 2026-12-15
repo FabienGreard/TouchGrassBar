@@ -15,7 +15,7 @@ import {
 } from "@/components/panel/doomerboard";
 import { LoadingPanel } from "@/components/panel/loading-panel";
 import { PanelHeader, type PanelUpdateAction } from "@/components/panel/panel-header";
-import { ProviderCard } from "@/components/panel/provider-card";
+import { ProviderCard, type PanelAccountActions } from "@/components/panel/provider-card";
 import { UsageOverview } from "@/components/panel/usage-overview";
 import { defaultDoomerboardQuery, type DoomerboardQuery } from "@/native-state/doomerboard-query";
 
@@ -76,6 +76,7 @@ function updateActionPresentation(
 }
 
 type PanelViewProps = {
+  accountActions?: PanelAccountActions | undefined;
   addTokenmaxxerFailure?: AddTokenmaxxerFailure | null | undefined;
   addTokenmaxxerOpen?: boolean | undefined;
   addTokenmaxxerSubmitting?: boolean | undefined;
@@ -102,6 +103,7 @@ type PanelViewProps = {
 };
 
 function PanelView({
+  accountActions,
   addTokenmaxxerFailure = null,
   addTokenmaxxerOpen = false,
   addTokenmaxxerSubmitting = false,
@@ -155,7 +157,11 @@ function PanelView({
             <>
               <div>
                 {visibleProviders.map((provider) => (
-                  <ProviderCard key={provider.provider} presentation={provider} />
+                  <ProviderCard
+                    key={provider.provider}
+                    presentation={provider}
+                    accountActions={accountActions}
+                  />
                 ))}
               </div>
               <UsageOverview

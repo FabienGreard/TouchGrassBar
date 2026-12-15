@@ -150,10 +150,11 @@ pub(super) fn probe_usage(
     ]);
     command.env("DISABLE_AUTOUPDATER", "1");
     if let Some(root) = config_root {
-        command
-            .env("CLAUDE_CONFIG_DIR", root)
-            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-            .env_remove("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR");
+        crate::providers::login::configure_profile(
+            &mut command,
+            crate::providers::CodingProvider::Claude,
+            root,
+        );
     }
     for (key, _) in env::vars_os() {
         if key.to_string_lossy().starts_with("ANTHROPIC_") {

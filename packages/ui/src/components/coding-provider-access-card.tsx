@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { CodingProvider } from "@touchgrass/contracts";
 
 import {
@@ -14,7 +15,9 @@ const providerInstallationGuides: Record<CodingProvider, string> = {
 };
 
 function CodingProviderAccessCard({
+  accountAction,
   busy = false,
+  children,
   displayName: label,
   enabled,
   installationGuideFailed = false,
@@ -25,7 +28,9 @@ function CodingProviderAccessCard({
   savingEnabled = false,
   state,
 }: {
+  accountAction?: ReactNode;
   busy?: boolean;
+  children?: ReactNode;
   displayName: string;
   enabled?: boolean | undefined;
   installationGuideFailed?: boolean;
@@ -36,21 +41,19 @@ function CodingProviderAccessCard({
   savingEnabled?: boolean | undefined;
   state: CodingProviderAccessState;
 }) {
-  const hasExpandedDetail =
-    enabled !== false && (state === "needs-access" || state === "not-installed");
-  const settingsCardClass =
-    enabled === undefined
-      ? undefined
-      : enabled === false || state === "detected" || state === "unavailable"
-        ? "relative h-[108px] pr-14"
-        : "relative min-h-[188px] pr-14";
-  let copy: string;
+  const settings = enabled !== undefined;
+  const detailTitle = settings ? "block text-[12px]" : "block text-[10px]";
+  const detailText = settings
+    ? "mt-1 block text-[11px] leading-4"
+    : "mt-1 block text-[9px] leading-4";
+  let copy: string | undefined;
   if (enabled === false) {
     copy = `${label} shows as unavailable in the panel. Its quota and usage are excluded from totals.`;
   } else if (state === "unavailable") {
     copy = `TouchGrassBar could not check ${label} on this Mac. It will try again.`;
   } else if (state === "detected") {
-    copy = `${label} was detected on this Mac. No credentials or private provider data were read.`;
+    if (!settings)
+      copy = `${label} was detected on this Mac. No credentials or private provider data were read.`;
   } else if (state === "needs-access") {
     copy = `${label} is installed, but TouchGrassBar cannot read its local state yet.`;
   } else {
@@ -68,63 +71,57 @@ function CodingProviderAccessCard({
     enabled === false || state === "detected" || onCheck === undefined ? null : (
       <Button
         aria-label={busy ? `Checking ${label}` : `Check ${label} again`}
-        className={enabled === undefined ? undefined : "-mr-1.5 mb-1"}
+        className={settings ? "-mr-3" : undefined}
         disabled={busy}
         onClick={onCheck}
-        size="quiet"
+        size={settings ? "settings" : "quiet"}
         type="button"
         variant="ghost"
       >
         {busy ? "Checking…" : "Check again"}
       </Button>
     );
-  const action =
-    enabled === undefined ? (
-      (checkAction ?? undefined)
-    ) : (
-      <>
-        <Switch
-          aria-label={`Show ${label} and include its quota and usage in totals`}
-          checked={enabled}
-          className="absolute top-5 right-5"
-          disabled={savingEnabled || onEnabledChange === undefined}
-          size="sm"
-          {...(onEnabledChange === undefined ? {} : { onCheckedChange: onEnabledChange })}
-        />
-        <span
-          className={
-            hasExpandedDetail ? "mt-1.5 -mr-9 flex h-5 items-center" : "-mr-9 flex h-5 items-center"
-          }
-          data-slot={hasExpandedDetail ? "provider-expanded-action" : "provider-action-spacer"}
-          {...(checkAction === null ? { "aria-hidden": true } : {})}
-        >
-          {checkAction}
-        </span>
-      </>
-    );
+  const controls = settings ? (
+    <div className="ml-auto flex items-center gap-4">
+      {accountAction}
+      <Switch
+        aria-label={`Show ${label} and include its quota and usage in totals`}
+        checked={enabled}
+        disabled={savingEnabled || onEnabledChange === undefined}
+        {...(onEnabledChange === undefined ? {} : { onCheckedChange: onEnabledChange })}
+      />
+    </div>
+  ) : undefined;
 
   return (
     <ProviderConnectionCard
-      action={action}
-      className={settingsCardClass}
+      action={checkAction}
+      aria-label={settings ? label : undefined}
+      className={settings ? "gap-x-3 border-sheet-row-border bg-sheet-row px-4" : undefined}
+      controls={controls}
       data-coding-provider-access-state={state}
       data-provider-enabled={enabled}
       description={copy}
       detail={
         enabled === false || state === "unavailable" ? undefined : state === "needs-access" ? (
           <div className="mt-3 rounded-[9px] border border-[#e3d1a6] bg-[#fff8e8] px-3 py-2.5">
-            <strong className="block text-[10px]">Finish local access</strong>
-            <small className="mt-1 block text-[9px] leading-4 text-[#6d5a32]">
+            <strong className={detailTitle}>Finish local access</strong>
+            <small className={`${detailText} text-[#6d5a32]`}>
               Open {label} once and finish its local setup, then return here.
             </small>
           </div>
         ) : state === "not-installed" ? (
           <div className="mt-3 rounded-[9px] border border-sheet-line bg-[#20263d06] px-3 py-2.5">
-            <strong className="block text-[10px]">Connect {label}</strong>
-            <small className="mt-1 block text-[9px] leading-4 text-sheet-muted">
+            <strong className={detailTitle}>Connect {label}</strong>
+            <small className={`${detailText} text-sheet-muted`}>
               Install {label}, open it once, then return here so TouchGrassBar can detect it.
             </small>
-            <Button asChild className="mt-1" size="link" variant="link">
+            <Button
+              asChild
+              className={settings ? "mt-1 text-[11px]" : "mt-1"}
+              size="link"
+              variant="link"
+            >
               <a
                 aria-label={`Open the official ${label} installation guide`}
                 href={providerInstallationGuides[provider]}
@@ -143,7 +140,7 @@ function CodingProviderAccessCard({
               </a>
             </Button>
             {installationGuideFailed && (
-              <small className="mt-1 block text-[9px] leading-4 text-sheet-muted" role="alert">
+              <small className={`${detailText} text-sheet-muted`} role="alert">
                 Could not open your browser. Try again.
               </small>
             )}
@@ -158,7 +155,9 @@ function CodingProviderAccessCard({
           : (codingProviderAccessStates.find(({ key }) => key === state)?.label ?? state)
       }
       statusTone={statusTone}
-    />
+    >
+      {children}
+    </ProviderConnectionCard>
   );
 }
 

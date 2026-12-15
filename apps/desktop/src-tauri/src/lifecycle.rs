@@ -19,7 +19,7 @@ pub const LIFECYCLE_CONTRACT_VERSION: u8 = 4;
 pub const SETTINGS_CONTRACT_VERSION: u8 = 5;
 pub const SETTINGS_NAVIGATION_EVENT: &str = "settings-navigation-requested";
 pub const SETTINGS_RECOVERY_CLEAR_EVENT: &str = "settings-recovery-clear-requested";
-pub(crate) const DATABASE_SCHEMA_VERSION: i64 = 6;
+pub(crate) const DATABASE_SCHEMA_VERSION: i64 = 7;
 pub(crate) const DATABASE_SCHEMA_MODULE: &str = "desktop-lifecycle";
 const PUBLIC_BACKFILL_WINDOW_DAYS: u8 = 30;
 
@@ -420,6 +420,21 @@ impl SqliteLifecycleStore {
                      INSERT INTO provider_accounts (provider, slot, root, connected, generation, reading)
                      VALUES ('codex', 1, '', 1, 1, 'complete'), ('claude', 1, '', 1, 1, 'complete');
                      UPDATE touchgrassbar_schema_versions SET version = 6 WHERE module = 'desktop-lifecycle';
+                     COMMIT;",
+                )
+                .map_err(|_| "lifecycle persistence unavailable")?;
+        }
+        if version <= 6 {
+            connection
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                     ALTER TABLE provider_accounts ADD COLUMN name TEXT
+                       CHECK (name IS NULL OR length(trim(name)) BETWEEN 1 AND 32);
+                     ALTER TABLE provider_accounts ADD COLUMN managed INTEGER NOT NULL DEFAULT 0
+                       CHECK (managed = 0 OR (managed = 1 AND slot > 1));
+                     ALTER TABLE provider_accounts ADD COLUMN selected INTEGER NOT NULL DEFAULT 0
+                       CHECK (selected = 0 OR (selected = 1 AND connected = 1));
+                     UPDATE touchgrassbar_schema_versions SET version = 7 WHERE module = 'desktop-lifecycle';
                      COMMIT;",
                 )
                 .map_err(|_| "lifecycle persistence unavailable")?;

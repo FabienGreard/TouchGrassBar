@@ -119,16 +119,18 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [friendRows, setFriendRows] = useState<readonly DoomerboardRow[]>(myTokenmaxxerRows);
   const [displayName, setDisplayName] = useState("Fabien");
-  const [stateDelivery] = useState(() =>
-    createSanitizedDesktopStateDelivery(
+  function panelDelivery() {
+    return createSanitizedDesktopStateDelivery(
       createBrowserSanitizedDesktopStateAdapter(
         scenario.fixture,
         () => new Date(),
         providerEnabled,
         scenario.syncStatus,
+        accountAdapter,
       ),
-    ),
-  );
+    );
+  }
+  const [stateDelivery, setStateDelivery] = useState(() => panelDelivery());
 
   useEffect(() => {
     persistProviderEnablement(providerEnabled);
@@ -145,6 +147,8 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
     scenario.fixture === "update";
   const updateState = previewUpdateState(updateStatus, autoUpdates);
   const panelPresentation = {
+    accountActions: accountAdapter,
+    onSettings: preview.showSettings,
     nativeGlass: nativeSurface === "panel",
     doomerboardLoading: scenario.doomerboardStatus === "loading",
     onUpdate: () => setUpdateStatus("downloading"),
@@ -330,7 +334,21 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
           activeSyncStatus={scenario.syncStatus}
           activeUpdateStatus={updateStatus}
           devInstance={devInstance}
-          onShowSettings={preview.secondMac ? preview.showProfile : undefined}
+          onShowPanel={
+            preview.surface === "settings"
+              ? () => {
+                  setStateDelivery(panelDelivery());
+                  preview.showPanel();
+                }
+              : undefined
+          }
+          onShowSettings={
+            preview.secondMac
+              ? preview.showProfile
+              : preview.surface === "panel"
+                ? preview.showSettings
+                : undefined
+          }
           onShowOnboarding={
             preview.surface === "settings" && preview.settings.section === "profile"
               ? preview.openSecondMac

@@ -3,6 +3,7 @@
 - **Status:** rehearsed
 - **Owner issue:** [#117](https://github.com/FabienGreard/TouchGrassBar/issues/117)
 - **Implementation:** [commit b343fcf9](https://github.com/FabienGreard/TouchGrassBar/commit/b343fcf99ab14c3f16e6201703df736b9605fa50) and [review fixes 96308b0b](https://github.com/FabienGreard/TouchGrassBar/commit/96308b0b05a268bc81436884c2bb44a5a530c5e0) (local candidates)
+- **Lifecycle version 7** uses [commit 0f7a0e6a](https://github.com/FabienGreard/TouchGrassBar/commit/0f7a0e6aa8e706dbf5d580b395c203e79b42ed28) (local candidate).
 
 ## Scope
 
@@ -16,6 +17,11 @@ parser versions are 27 and 17 respectively. Convex adds device links, `recoveryK
 and a daily bucket index that separates paired Macs from recovery segments. Existing Profiles
 and snapshots need no server backfill.
 
+Lifecycle version 7 adds local account names, the managed profile flag and
+the menu bar selection. The upgrade keeps each folder, quota and connection
+state. The first connected account supplies the quota until the user selects
+another account. These fields stay on the Mac.
+
 ## Execution plan
 
 1. For an authorized release, install the matching backend first. Verify
@@ -26,6 +32,9 @@ and snapshots need no server backfill.
    the same installation credentials. Compare daily and rolling scores.
 4. Remove one Mac. Verify that only the remaining Mac can sync and that
    the Profile retains all accepted usage. Record counts and outcomes only.
+5. Upgrade a Mac from 0.3.1 with several connected accounts. Check that the
+   same account supplies the menu bar quota. Rename an account and select
+   it. Restart the app and check that both choices persist.
 
 ## Verification
 
@@ -48,6 +57,12 @@ The 0.3.0 candidate replaced the unpublished 0.2.1 fixture. All 62 published
 fixtures and the new candidate passed the upgrade and reopen test. The bytes
 of the published fixtures did not change.
 
+On 2026-12-15, the lifecycle version 7 upgrade and reopen test passed for
+all 63 published fixtures through 0.3.1 and the 0.3.2 candidate. Local tests
+verified account names, menu bar selection, reconnection and rejection of
+redirected managed folders. Step 5 still needs verification on a Mac with
+existing accounts after an authorized release.
+
 ## Recovery
 
 Stop the rollout if a check fails. Preserve the SQLite database, its backup,
@@ -61,5 +76,5 @@ remain in use. Remove only `docs/cleanup/multi-mac-usage.md` after verification.
 
 ## Exit condition
 
-The owner issue links to release evidence that all four steps passed for the
+The owner issue links to release evidence that all five steps passed for the
 approved backend and desktop version with no lost or duplicate tokens.

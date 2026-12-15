@@ -947,6 +947,11 @@ impl UpdateRuntime {
         };
         let result = finish_verified_install(
             || {
+                let setup_pause = self
+                    .app
+                    .state::<crate::provider_setup::ProviderSetup>()
+                    .pause_for_update()
+                    .map_err(|()| UpdateFailure::Replacement)?;
                 let profile_pause = profile_runtime
                     .pause_for_update()
                     .map_err(|()| UpdateFailure::Replacement)?;
@@ -956,7 +961,12 @@ impl UpdateRuntime {
                 let core_pause = core.pause_for_update();
                 lifecycle.flush().map_err(|_| UpdateFailure::Replacement)?;
                 core.flush().map_err(|_| UpdateFailure::Replacement)?;
-                Ok((profile_pause, synchronization_pause, core_pause))
+                Ok((
+                    setup_pause,
+                    profile_pause,
+                    synchronization_pause,
+                    core_pause,
+                ))
             },
             || {
                 pending
@@ -964,7 +974,8 @@ impl UpdateRuntime {
                     .install(bytes)
                     .map_err(|error| classify_error(&error, true))
             },
-            |(profile_pause, synchronization_pause, core_pause)| {
+            |(setup_pause, profile_pause, synchronization_pause, core_pause)| {
+                setup_pause.keep_paused();
                 profile_pause.keep_paused();
                 synchronization_pause.keep_paused();
                 core_pause.keep_paused();

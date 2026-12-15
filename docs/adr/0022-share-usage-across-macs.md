@@ -50,12 +50,23 @@ Mac enables it.
 
 ## Keep accounts separate on each Mac
 
-The original provider folder stays connected by default. Each additional
-account uses a separate, signed-in provider folder. Rust sets the folder for
-the child process only. It never requests a login or logout. A disconnected
-account keeps its local history. A late probe cannot replace a result from a
-later connection. Settings shows the quota for each account. The panel uses
-the first connected account for each provider.
+The original provider folder stays connected by default. Settings can connect
+an existing folder or start an explicit sign-in. For a new sign-in, Rust creates
+a private directory and sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME` for the child
+process only. The installed coding tool owns browser sign-in and credential
+storage. TouchGrassBar checks the tool's exit status for login and verification.
+It discards the output. Cancellation, timeout or failure discards the new
+directory. A background refresh cannot start sign-in. Disconnecting keeps the
+folder, sign-in and recorded history. A late probe cannot replace a result from
+a later connection.
+
+Only Settings can rename an account. Only an explicit copy action puts the
+launch command and local folder path on the clipboard. The panel uses the
+selected connected account for each provider. If there is no selection,
+it uses the first connected account. The cached snapshot includes the local
+names and slots for up to seven dots and the slots for the previous and next
+accounts. Switching accounts updates the selected quota and menu bar meter
+together. It leaves the provider sign-in and usage totals unchanged.
 
 ## Count shared work once
 

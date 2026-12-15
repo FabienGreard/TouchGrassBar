@@ -21,7 +21,7 @@ type FixtureDefinition = {
   sourceCommit: string;
   releaseStatus: ReleaseStatus;
   revision: string;
-  lifecycleVersion: 4 | 5 | 6;
+  lifecycleVersion: 4 | 5 | 6 | 7;
   updateStateVersion: 1 | 2 | 3;
   codexUsageIndexVersion: 2 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
   hasClaudeUsageIndex: boolean;
@@ -841,10 +841,22 @@ const definitions: FixtureDefinition[] = [
   },
   {
     tag: "v0.3.1",
-    sourceCommit: "candidate",
-    releaseStatus: "candidate",
+    sourceCommit: "b46a8126006a58352796432311222f6324c686cd",
+    releaseStatus: "official",
     revision: "373",
     lifecycleVersion: 6,
+    updateStateVersion: 3,
+    codexUsageIndexVersion: 12,
+    hasClaudeUsageIndex: true,
+    hasTopModelUsage: true,
+    hasExplicitVersions: true,
+  },
+  {
+    tag: "v0.3.2",
+    sourceCommit: "candidate",
+    releaseStatus: "candidate",
+    revision: "374",
+    lifecycleVersion: 7,
     updateStateVersion: 3,
     codexUsageIndexVersion: 12,
     hasClaudeUsageIndex: true,
@@ -1114,6 +1126,16 @@ function createLifecycleSchema(database: Database, definition: FixtureDefinition
       ) STRICT;
       INSERT INTO provider_accounts (provider, slot, root, connected, generation, reading)
       VALUES ('codex', 1, '', 1, 1, 'complete'), ('claude', 1, '', 1, 1, 'complete');
+    `);
+  }
+  if (definition.lifecycleVersion >= 7) {
+    database.exec(`
+      ALTER TABLE provider_accounts ADD COLUMN name TEXT
+        CHECK (name IS NULL OR length(trim(name)) BETWEEN 1 AND 32);
+      ALTER TABLE provider_accounts ADD COLUMN managed INTEGER NOT NULL DEFAULT 0
+        CHECK (managed = 0 OR (managed = 1 AND slot > 1));
+      ALTER TABLE provider_accounts ADD COLUMN selected INTEGER NOT NULL DEFAULT 0
+        CHECK (selected = 0 OR (selected = 1 AND connected = 1));
     `);
   }
   database.exec(`PRAGMA user_version = ${definition.lifecycleVersion}`);

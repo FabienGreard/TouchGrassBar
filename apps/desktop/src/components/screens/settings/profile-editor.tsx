@@ -17,7 +17,8 @@ function ProfileEditor(props: ProfileEditorProps) {
   const [saveFailed, setSaveFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const { copyStatus, copyText } = useCopyText(props.touchGrassId);
-  const initialLetter = props.displayName.trim().slice(0, 1).toUpperCase() || "?";
+  const visibleName = saving ? draftDisplayName.trim() : props.displayName;
+  const initialLetter = visibleName.trim().slice(0, 1).toUpperCase() || "?";
 
   function beginEditing() {
     setDraftDisplayName(props.displayName);
@@ -69,9 +70,7 @@ function ProfileEditor(props: ProfileEditorProps) {
           }}
         >
           <label>
-            <small className="mb-1.5 block text-[9px] font-semibold text-sheet-muted">
-              Display name
-            </small>
+            <small className="mb-1.5 block text-[13px] font-semibold">Display name</small>
             <DisplayNameInput
               aria-label="Display name"
               autoFocus
@@ -83,7 +82,7 @@ function ProfileEditor(props: ProfileEditorProps) {
           </label>
           <small
             aria-live="polite"
-            className="text-[9px] text-sheet-muted"
+            className="text-[12px] text-sheet-muted empty:sr-only"
             data-display-name-save-state={saveFailed ? "failed" : "idle"}
           >
             {saveFailed ? "Display Name could not be saved. Try again." : ""}
@@ -92,7 +91,7 @@ function ProfileEditor(props: ProfileEditorProps) {
             <Button
               disabled={saving}
               onClick={cancelEditing}
-              size="quiet"
+              size="settings"
               type="button"
               variant="ghost"
             >
@@ -104,7 +103,7 @@ function ProfileEditor(props: ProfileEditorProps) {
                 draftDisplayName.trim().length === 0 ||
                 draftDisplayName.trim().length > 40
               }
-              size="quiet"
+              size="settings"
               type="submit"
             >
               {saving ? "Saving…" : "Save"}
@@ -116,57 +115,63 @@ function ProfileEditor(props: ProfileEditorProps) {
   }
 
   return (
-    <ProfileCard
-      avatarLabel={initialLetter}
-      className={props.className}
-      data-profile-state={saving ? "saving" : "saved"}
-      displayName={
-        <strong className="mt-0.5 block truncate text-[13px]">{props.displayName}</strong>
-      }
-      displayNameAction={
-        props.onDisplayNameChange === undefined ? undefined : (
+    <ProfileCard className={props.className} data-profile-state={saving ? "saving" : "saved"}>
+      <div className="flex items-center gap-3">
+        <span className="grid size-10 shrink-0 place-items-center rounded-full bg-action text-[15px] font-bold text-accent-foreground">
+          {initialLetter}
+        </span>
+        <div className="min-w-0 flex-1">
+          <strong className="block truncate text-[15px] font-semibold">
+            <span className="sr-only">Display name </span>
+            {visibleName}
+          </strong>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-1 text-[12px] text-sheet-muted">
+            <span>TouchGrass ID</span>
+            <Button
+              aria-label={`Copy TouchGrass ID ${props.touchGrassId}`}
+              className="max-w-full px-1 font-mono text-[12px] text-sheet-ink"
+              data-copy-status={copyStatus}
+              onClick={() => void copyText()}
+              size="quiet"
+              title={
+                copyStatus === "copied"
+                  ? "Copied"
+                  : copyStatus === "unavailable"
+                    ? "Copy unavailable"
+                    : "Copy TouchGrass ID"
+              }
+              type="button"
+              variant="ghost"
+            >
+              <span className="truncate">{props.touchGrassId}</span>
+            </Button>
+            <span
+              aria-live="polite"
+              className="text-[11px] text-sheet-ink"
+              data-copy-feedback={copyStatus}
+            >
+              {copyStatus === "copied"
+                ? "Copied"
+                : copyStatus === "unavailable"
+                  ? "Unavailable"
+                  : ""}
+            </span>
+          </div>
+        </div>
+        {props.onDisplayNameChange ? (
           <Button
+            className="-mr-3"
             disabled={saving}
             onClick={beginEditing}
-            size="quiet"
+            size="settings"
             type="button"
             variant="ghost"
           >
             {saving ? "Saving…" : "Edit"}
           </Button>
-        )
-      }
-      touchGrassId={
-        <span className="mt-0.5 inline-flex min-w-0 items-center gap-1.5">
-          <Button
-            aria-label={`Copy TouchGrass ID ${props.touchGrassId}`}
-            className="-ml-1.5 max-w-full font-mono text-[10px] font-bold text-sheet-ink"
-            data-copy-status={copyStatus}
-            onClick={() => void copyText()}
-            size="quiet"
-            title={
-              copyStatus === "copied"
-                ? "Copied"
-                : copyStatus === "unavailable"
-                  ? "Copy unavailable"
-                  : "Copy TouchGrass ID"
-            }
-            type="button"
-            variant="ghost"
-          >
-            <span className="truncate">{props.touchGrassId}</span>
-          </Button>
-          <span
-            aria-live="polite"
-            className="font-mono text-[8px] text-sheet-ink"
-            data-copy-feedback={copyStatus}
-          >
-            {copyStatus === "copied" ? "Copied" : copyStatus === "unavailable" ? "Unavailable" : ""}
-          </span>
-        </span>
-      }
-      touchGrassIdDescription="Your permanent public ID."
-    />
+        ) : null}
+      </div>
+    </ProfileCard>
   );
 }
 

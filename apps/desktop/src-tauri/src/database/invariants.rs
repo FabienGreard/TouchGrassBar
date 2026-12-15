@@ -516,6 +516,10 @@ fn verify_lifecycle(
                AND SUM(provider = 'claude') = 1
                AND SUM(enabled NOT IN (0, 1)) = 0
                AND (SELECT COUNT(*) FROM provider_accounts WHERE slot = 1) = 2
+               AND NOT EXISTS (
+                 SELECT provider FROM provider_accounts WHERE selected = 1
+                 GROUP BY provider HAVING COUNT(*) > 1
+               )
              FROM provider_settings",
             [],
             |row| row.get::<_, bool>(0),
@@ -523,7 +527,20 @@ fn verify_lifecycle(
         .map_err(|_| DatabaseOpenError::InvariantFailed {
             invariant: "provider-settings",
         })?;
-    if !valid_settings {
+    let names_valid = connection
+        .prepare("SELECT name FROM provider_accounts WHERE name IS NOT NULL")
+        .and_then(|mut statement| {
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let name = row.get::<_, String>(0)?;
+                if name != name.trim() || !providers::accounts::valid_name(&name) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .unwrap_or(false);
+    if !valid_settings || !names_valid {
         return Err(DatabaseOpenError::InvariantFailed {
             invariant: "provider-settings",
         });

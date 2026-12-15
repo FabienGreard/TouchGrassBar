@@ -900,10 +900,7 @@ impl CodexAppServerSession {
         let mut command = ProviderCommand::new(executable);
         command.arg("app-server");
         if account.slot != 1 {
-            command
-                .env("CODEX_HOME", &account.root)
-                .env_remove("CODEX_API_KEY")
-                .env_remove("OPENAI_API_KEY");
+            super::login::configure_profile(&mut command, CodingProvider::Codex, &account.root);
         }
         if let Some(parent) = executable.parent() {
             let mut paths = vec![parent.to_path_buf()];

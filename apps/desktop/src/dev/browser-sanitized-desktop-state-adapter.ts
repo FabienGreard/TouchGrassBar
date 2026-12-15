@@ -14,6 +14,7 @@ import {
 
 import type { SanitizedDesktopStatePort } from "@/native-state/sanitized-desktop-state-delivery";
 import type { BrowserFixtureName } from "@/dev/preview-scenario";
+import type { PreviewPanelAccounts } from "@/dev/preview-accounts";
 
 type ProviderEnablement = Readonly<Record<CodingProvider, boolean>>;
 type ObservedUsageTotal = Exclude<UsageTotal, { availability: "unavailable" }>;
@@ -365,11 +366,9 @@ function fixture(
   if (name === "single-bar") {
     const state = populatedFixture("current", now, syncStatus);
     const codex = state.providers.find((provider) => provider.provider === "codex");
-    if (codex) {
-      codex.quota.quotaLanes = codex.quota.quotaLanes.slice(0, 1).map((lane) => ({
-        ...lane,
-        remaining: 69,
-      }));
+    const first = codex?.quota.quotaLanes[0];
+    if (codex && first) {
+      codex.quota.quotaLanes = [{ ...first, remaining: 69 }];
     }
     return state;
   }
@@ -383,15 +382,33 @@ export function createBrowserSanitizedDesktopStateAdapter(
   now = () => new Date(),
   providerEnablement: ProviderEnablement = allProvidersEnabled,
   syncStatus: SyncStatus = "unavailable",
+  accounts?: PreviewPanelAccounts,
 ): SanitizedDesktopStatePort {
-  const snapshot = projectProviderEnablement(fixture(name, now(), syncStatus), providerEnablement);
+  const state = fixture(name, now(), syncStatus);
+  const panel = name === "current" || name === "update" ? accounts : undefined;
+  const snapshot = projectProviderEnablement(state, providerEnablement);
+  function readPanel() {
+    if (panel) {
+      for (const presentation of snapshot.providers) {
+        if (providerEnablement[presentation.provider])
+          Object.assign(presentation, panel.panelAccount(presentation.provider));
+      }
+    }
+    return snapshot;
+  }
 
   return {
     readSnapshot: () =>
       name === "loading"
         ? new Promise<never>(() => undefined)
-        : Promise.resolve({ ok: true, value: snapshot } as const),
+        : Promise.resolve({ ok: true, value: readPanel() } as const),
     requestRefresh: () => Promise.resolve({ ok: true, value: { accepted: true } } as const),
-    subscribeToInvalidations: () => Promise.resolve({ ok: true, value: () => undefined } as const),
+    subscribeToInvalidations: async (receive) => {
+      const stop = panel?.subscribe(() => {
+        snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+        receive({ kind: "revision", notice: { revision: snapshot.revision } });
+      });
+      return { ok: true, value: stop ?? (() => undefined) };
+    },
   };
 }

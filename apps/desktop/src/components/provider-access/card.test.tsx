@@ -71,7 +71,7 @@ describe("coding provider access", () => {
     }
   });
 
-  test("keeps the Settings control alone at the top-right", () => {
+  test("groups the Settings switch with the provider heading and omits the setup message", () => {
     const markup = renderToStaticMarkup(
       <CodingProviderAccessCard
         displayName="Claude"
@@ -83,11 +83,10 @@ describe("coding provider access", () => {
       />,
     );
 
-    expect(markup).toContain("absolute top-5 right-5");
+    expect(markup).toMatch(/<h2[^>]*>Claude<\/h2>/);
     expect(markup).toContain('aria-label="Show Claude and include its quota and usage in totals"');
     expect(markup).not.toContain("Show and include");
-    expect(markup).toContain('class="-mr-9 flex h-5 items-center"');
-    expect(markup).toContain('data-slot="provider-action-spacer"');
+    expect(markup).not.toContain("No credentials");
     expect(markup).not.toContain('aria-label="Check Claude again"');
   });
 
@@ -133,13 +132,13 @@ describe("coding provider access", () => {
       />,
     );
 
-    expect(enabled).toContain("min-h-[188px]");
-    expect(excluded).toContain("h-[108px]");
-    expect(unavailable).toContain("h-[108px]");
+    expect(enabled).toContain("Connect Claude");
+    expect(excluded).toContain("Excluded");
+    expect(unavailable).toContain("It will try again.");
     expect(unavailable).toContain('aria-label="Check Claude again"');
-    expect(ready).toContain("h-[108px]");
+    expect(ready).toContain("Ready");
     expect(ready).not.toContain('aria-label="Check Claude again"');
-    expect(excluded).toContain('data-slot="provider-action-spacer"');
+    expect(excluded).not.toContain("Official installation guide");
     expect(excluded).not.toContain("Connect Claude");
     expect(excluded).not.toContain('aria-label="Check Claude again"');
   });
@@ -157,11 +156,11 @@ describe("coding provider access", () => {
         />,
       );
 
-      expect(markup).toContain("min-h-[188px]");
-      expect(markup).toContain('class="mt-1.5 -mr-9 flex h-5 items-center"');
-      expect(markup).toContain('data-slot="provider-expanded-action"');
-      expect(markup).not.toContain(
-        'aria-label="Check Claude again" class="absolute bottom-4 right-5"',
+      const detail =
+        state === "needs-access" ? "Finish local access" : "Official installation guide";
+      expect(markup).toContain(detail);
+      expect(markup.indexOf('aria-label="Check Claude again"')).toBeGreaterThan(
+        markup.indexOf(detail),
       );
     }
   });
