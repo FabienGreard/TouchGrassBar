@@ -1,7 +1,6 @@
 import { createUsageDemoHistory } from "@touchgrass/ui/lib/usage-demo";
 import {
   Brand,
-  BrandMark,
   Button,
   DesktopAppIcon,
   DoomerboardRankings,
@@ -10,11 +9,12 @@ import {
   PanelShell,
   ProviderCard,
   ProviderMark,
+  QuotaProgress,
   UsageOverview,
   type DoomerboardRow,
 } from "@touchgrass/ui";
 import type { ProviderPresentation, UsagePeriods } from "@touchgrass/contracts";
-import { type CSSProperties, type ReactNode } from "react";
+import { Fragment, type CSSProperties, type ReactNode } from "react";
 
 import appleLogo from "../assets/providers/apple.svg?url";
 import githubLogo from "../assets/providers/github.svg?url";
@@ -341,6 +341,7 @@ function ProductPanel({ className = "product-panel-preview" }: { className?: str
         {PANEL_PROVIDERS.map((provider) => (
           <ProviderCard
             key={provider.provider}
+            accountLabel={provider.provider === "codex" ? "Work" : "Personal"}
             presentation={provider}
             referenceTime={panelReferenceTime}
             timeZone={panelTimeZone}
@@ -357,43 +358,83 @@ function ProductPanel({ className = "product-panel-preview" }: { className?: str
   );
 }
 
-function SetupCopy() {
+const sampleAccounts = {
+  codex: [
+    { name: "Work", weekly: 74, session: 62 },
+    { name: "Personal", weekly: 39, session: 81 },
+  ],
+  claude: [
+    { name: "Personal", weekly: 18, session: 43 },
+    { name: "Work", weekly: 65, session: 27 },
+  ],
+};
+
+function SampleAccounts({ provider, displayName }: ProviderPresentation) {
   return (
-    <header>
-      <h2>
-        <span>Two providers.</span>
-        <br />
-        <em>All your Macs.</em>
-      </h2>
-      <p>Track Codex and Claude usage across your Macs with one Profile.</p>
-    </header>
+    <fieldset className="d-account-switcher">
+      <legend className="sr-only">{displayName} sample accounts</legend>
+      {sampleAccounts[provider].map(({ name, weekly, session }, index) => (
+        <Fragment key={name}>
+          <input
+            type="radio"
+            name={`${displayName}-demo`}
+            value={name}
+            aria-label={name}
+            title={name}
+            defaultChecked={index === 0}
+          />
+          <div className="d-account-view">
+            <div className="d-account-title">
+              <ProviderMark provider={provider} size="large" loading="lazy" />
+              <strong>{displayName}</strong>
+              <span>· {name}</span>
+            </div>
+            {(
+              [
+                ["Weekly limit", weekly],
+                ["5-hour limit", session],
+              ] as const
+            ).map(([label, remaining]) => (
+              <div className="d-account-limit" key={label}>
+                <span>{label}</span>
+                <QuotaProgress
+                  provider={provider}
+                  value={remaining}
+                  aria-label={`${displayName} ${name} ${label} remaining`}
+                />
+                <strong>{remaining}% left</strong>
+              </div>
+            ))}
+          </div>
+        </Fragment>
+      ))}
+    </fieldset>
   );
 }
 
 function SetupSection() {
   return (
     <section className="d-bootstrap-stage d-setup-section specimen" id="setup">
-      <SetupCopy />
-      <div
-        className="d-setup-ledger"
-        aria-label="Two Coding Providers listed above the TouchGrassBar result"
-      >
-        <article>
-          <ProviderMark provider="codex" size="large" />
-          <b>Codex</b>
-          <span>Detected locally</span>
-        </article>
-        <article>
-          <ProviderMark provider="claude" size="large" />
-          <b>Claude</b>
-          <span>Detected locally</span>
-        </article>
-        <article className="result">
-          <BrandMark aria-hidden="true" decoding="async" loading="lazy" tone="ink" />
-          <b>TouchGrassBar</b>
-          <span>One quiet place</span>
-        </article>
-      </div>
+      <header>
+        <h2>
+          <span>Every account.</span>
+          <br />
+          <em>All your Macs.</em>
+        </h2>
+        <p>
+          Keep your work and personal accounts signed in. Swipe in the menu bar to see how much you
+          have left on each.
+        </p>
+        <p>Pair another Mac with a five-minute code. See your combined usage under one Profile.</p>
+      </header>
+      <figure className="d-account-demo">
+        <div className="d-account-panel">
+          {PANEL_PROVIDERS.map((provider) => (
+            <SampleAccounts key={provider.provider} {...provider} />
+          ))}
+        </div>
+        <figcaption>Try the dots to switch between sample accounts.</figcaption>
+      </figure>
     </section>
   );
 }
@@ -565,9 +606,7 @@ export default function LandingExperience({ initialGardenTime }: LandingExperien
                 {heroCopy[2]}
               </em>
             </h1>
-            <p>
-              Lives in your menu bar. See your limits and compare your usage on the leaderboard.
-            </p>
+            <p>Check each account’s limits in your menu bar. Compare token usage with friends.</p>
             <a
               className="d-macos-download"
               data-analytics-event="download clicked"
@@ -583,6 +622,8 @@ export default function LandingExperience({ initialGardenTime }: LandingExperien
         </div>
       </section>
 
+      <SetupSection />
+
       <section className="d-board-stage d-bar-only-stage" id="doomerboard">
         <header className="d-board-stage-copy">
           <h2>
@@ -596,8 +637,6 @@ export default function LandingExperience({ initialGardenTime }: LandingExperien
       </section>
 
       <InviteSection />
-
-      <SetupSection />
 
       <DownloadSection />
 

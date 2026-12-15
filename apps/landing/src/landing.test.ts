@@ -83,14 +83,16 @@ describe("production landing contract", () => {
       "PROMPT ENJOYER",
       "nora",
       "Friends",
-      "Track Codex and Claude usage across your Macs with one Profile.",
+      "Every account.",
+      "All your Macs.",
+      "Pair another Mac with a five-minute code.",
       "Vibe code alone.",
       "Tokenmaxx together.",
       "Add your friends.",
       "Compare token usage.",
       "Public Token Usage",
       "≈ $214.96",
-      "Lives in your menu bar. See your limits and compare your usage on the leaderboard.",
+      "Check each account’s limits in your menu bar. Compare token usage with friends.",
       "Download for macOS",
       "Drag to install",
       "Applications",
@@ -101,6 +103,24 @@ describe("production landing contract", () => {
     expect(markup).not.toContain("Privacy boundary");
     expect(markup).not.toContain("No browser account.");
     expect(markup).not.toContain("Token Score");
+  });
+
+  test("offers independent sample accounts for both providers without requiring sign-in", () => {
+    const markup = renderToStaticMarkup(createElement(LandingExperience));
+    const setup = markup.slice(markup.indexOf('id="setup"'), markup.indexOf('id="doomerboard"'));
+    for (const provider of ["Codex", "Claude"]) {
+      expect(setup).toContain(`${provider} sample accounts`);
+      const inputs = [
+        ...setup.matchAll(new RegExp(`<input[^>]*name="${provider}-demo"[^>]*>`, "g")),
+      ].map(([input]) => input);
+      expect(inputs).toHaveLength(2);
+      expect(inputs.filter((input) => input.includes('checked=""'))).toHaveLength(1);
+      expect(inputs.join("")).toContain('aria-label="Personal"');
+      expect(inputs.join("")).toContain('aria-label="Work"');
+    }
+    expect(setup).toContain("Weekly limit");
+    expect(setup).toContain("5-hour limit");
+    expect(setup).not.toContain("<form");
   });
 
   test("marks conversion and outbound links for analytics", () => {
@@ -134,7 +154,7 @@ describe("production landing contract", () => {
       'const title = "TouchGrassBar — Codex & Claude Usage in Your Menu Bar"',
     );
     expect(landingSource).toContain(
-      "See your Codex and Claude usage limits in your Mac menu bar. Compare your usage on the leaderboard",
+      "Check limits for multiple Codex and Claude accounts in your Mac menu bar.",
     );
     expect(landingSource).toContain('property="og:image"');
     expect(landingSource).toContain('new URL("/og.jpg", siteUrl)');
@@ -145,6 +165,8 @@ describe("production landing contract", () => {
     expect(llmsText).toContain("\n> TouchGrassBar is an open-source macOS menu bar app");
     expect(llmsText.match(/^## /gm)).toEqual(["## "]);
     expect(llmsText).toContain("## Primary links");
+    expect(llmsText).toContain("multiple Codex and Claude accounts");
+    expect(llmsText).toContain("multiple Macs");
     expect(llmsText).not.toContain("Token Score");
     expect(robotsText).toContain("Sitemap: https://touchgrassbar.com/sitemap.xml");
     expect(sitemapText).toContain("<loc>https://touchgrassbar.com/</loc>");

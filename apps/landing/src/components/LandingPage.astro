@@ -10,7 +10,7 @@ import nightGarden from "../styles/assets/night-garden.avif?url";
 const timeParam = Astro.url.searchParams.get("time");
 const initialGardenTime = isGardenTime(timeParam) ? timeParam : undefined;
 const title = "TouchGrassBar — Codex & Claude Usage in Your Menu Bar";
-const description = "See your Codex and Claude usage limits in your Mac menu bar. Compare your usage on the leaderboard while prompts and provider data stay on your Mac.";
+const description = "Check limits for multiple Codex and Claude accounts in your Mac menu bar. Track usage across Macs and compare token counts with friends. Prompts stay private.";
 const siteUrl = Astro.site ?? new URL("https://touchgrassbar.com");
 const canonicalUrl = new URL(Astro.url.pathname, siteUrl);
 const socialImageUrl = new URL("/og.jpg", siteUrl);
@@ -124,7 +124,7 @@ const gardenAssets = {
       import { installInviteParallax } from "../lib/invite-parallax";
       import { installWebMcp } from "../lib/webmcp";
 
-      installAnalytics();
+      if (import.meta.env.PROD) installAnalytics();
       installInviteParallax(document, window);
       void installWebMcp(document);
 
