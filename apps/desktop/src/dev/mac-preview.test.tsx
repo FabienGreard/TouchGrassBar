@@ -16,6 +16,19 @@ function openPreview(url = "/?window=settings&fixture=current&syncStatus=synced#
   );
 }
 
+function openAccounts() {
+  fireEvent.click(screen.getByRole("button", { name: "Providers" }));
+  fireEvent.click(screen.getByRole("button", { name: "Manage Codex accounts" }));
+}
+
+async function pairMac(code: string) {
+  fireEvent.click(screen.getByRole("button", { name: "I have a Profile" }));
+  fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: code } });
+  fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "TG-7K4P9D" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
+  await screen.findByText("Mac 3 (This Mac)");
+}
+
 test("the desktop viewer pairs a Mac and can forget it without using native credentials", async () => {
   openPreview();
   expect(screen.getByRole("complementary", { name: "Development preview" })).toBeDefined();
@@ -32,11 +45,7 @@ test("the desktop viewer pairs a Mac and can forget it without using native cred
   expect(screen.queryByLabelText("Pairing code")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Open second Mac" }));
   expect(screen.queryByText(code)).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "I have a Profile" }));
-  fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: code } });
-  fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "TG-7K4P9D" } });
-  fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
-  await screen.findByText("Mac 3 (This Mac)");
+  await pairMac(code);
   fireEvent.click(screen.getByRole("button", { name: "Forget Mac 1" }));
   fireEvent.click(screen.getByRole("button", { name: "Forget Mac" }));
   await waitFor(() => expect(screen.queryByRole("button", { name: "Forget Mac 1" })).toBeNull());
@@ -69,19 +78,11 @@ test("the viewer can open the second Mac from either screen without losing the c
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   fireEvent.click(screen.getByRole("button", { name: "Expand development preview" }));
   fireEvent.click(screen.getByRole("link", { name: "Onboarding" }));
-  fireEvent.click(screen.getByRole("button", { name: "I have a Profile" }));
-  fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: code } });
-  fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "TG-7K4P9D" } });
-  fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
-  await screen.findByText("Mac 3 (This Mac)");
+  await pairMac(code);
 });
 
 test("the viewer keeps local provider changes on the original Mac", async () => {
   openPreview();
-  function openAccounts() {
-    fireEvent.click(screen.getByRole("button", { name: "Providers" }));
-    fireEvent.click(screen.getByRole("button", { name: "Manage Codex accounts" }));
-  }
   openAccounts();
   fireEvent.click(await screen.findByRole("button", { name: "Disconnect Codex account 1" }));
   await screen.findByRole("button", { name: "Reconnect Codex account 1" });
