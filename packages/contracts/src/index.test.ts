@@ -193,7 +193,8 @@ describe("public contracts", () => {
     ] as const;
     const bootstrap = {
       bootstrap: "completed",
-      contractVersion: 3,
+      contractVersion: 4,
+      currentVersion: "1.2.3",
       displayName: "Fabien",
       persistence: "available",
       profileProvisioning: "profile-pending",

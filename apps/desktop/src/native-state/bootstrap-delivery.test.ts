@@ -4,7 +4,8 @@ import { createBootstrapDelivery, type BootstrapPort } from "@/native-state/boot
 
 const bootstrapState = {
   bootstrap: "required",
-  contractVersion: 3,
+  contractVersion: 4,
+  currentVersion: "1.2.3",
   displayName: null,
   persistence: "available",
   profileProvisioning: "not-authorized",

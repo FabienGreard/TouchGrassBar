@@ -1,6 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, test } from "vitest";
 
+import { createBootstrapDelivery } from "@/native-state/bootstrap-delivery";
+import { createTauriBootstrapAdapter } from "@/native-state/tauri-bootstrap-adapter";
+
+import { OnboardingCoordinator } from "./onboarding-coordinator";
 import { OnboardingScreen } from "./onboarding-screen";
 
 const providers = [
@@ -9,6 +13,25 @@ const providers = [
 ] as const;
 
 describe("onboarding screen", () => {
+  test("shows the installed version from the onboarding snapshot", async () => {
+    const delivery = createBootstrapDelivery(
+      createTauriBootstrapAdapter({
+        invoke: async () => ({
+          bootstrap: "required",
+          contractVersion: 4,
+          currentVersion: "1.5.2",
+          displayName: null,
+          persistence: "available",
+          profileProvisioning: "not-authorized",
+          providers: [],
+        }),
+      }),
+    );
+    await delivery.read();
+    const markup = renderToStaticMarkup(<OnboardingCoordinator delivery={delivery} />);
+    expect(markup).toContain("Version 1.5.2");
+  });
+
   test("uses the approved native-sheet composition", () => {
     const markup = renderToStaticMarkup(<OnboardingScreen providers={providers} />);
     const profileMarkup = renderToStaticMarkup(

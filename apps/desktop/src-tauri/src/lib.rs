@@ -28,7 +28,7 @@ use std::{
 };
 
 use lifecycle::{
-    BootstrapStateV3, DesktopLifecycle, LaunchAtLoginState, SETTINGS_NAVIGATION_EVENT,
+    BootstrapStateV4, DesktopLifecycle, LaunchAtLoginState, SETTINGS_NAVIGATION_EVENT,
     SETTINGS_RECOVERY_CLEAR_EVENT, SettingsNavigationRequest, SettingsProfileAuthorization,
     SettingsSection, SettingsStateV5,
 };
@@ -1179,9 +1179,9 @@ fn require_profile_settings(
 fn get_bootstrap_state(
     window: WebviewWindow,
     lifecycle: State<'_, DesktopLifecycle>,
-) -> Result<BootstrapStateV3, String> {
+) -> Result<BootstrapStateV4, String> {
     require_onboarding(&window)?;
-    Ok(lifecycle.bootstrap_state())
+    Ok(lifecycle.bootstrap_state(&window.package_info().version.to_string()))
 }
 
 #[tauri::command]
@@ -1189,10 +1189,11 @@ async fn complete_bootstrap(
     window: WebviewWindow,
     app: AppHandle,
     display_name: String,
-) -> Result<BootstrapStateV3, String> {
+) -> Result<BootstrapStateV4, String> {
     require_onboarding(&window)?;
     let lifecycle = app.state::<DesktopLifecycle>().inner().clone();
-    let current = lifecycle.bootstrap_state();
+    let version = app.package_info().version.to_string();
+    let current = lifecycle.bootstrap_state(&version);
     if lifecycle.bootstrap_completion_ready() {
         return Ok(current);
     }
@@ -1206,7 +1207,7 @@ async fn complete_bootstrap(
     }
     let runtime = app.state::<ProfileRuntime>().inner().clone();
     let _ = tauri::async_runtime::spawn_blocking(move || runtime.attempt_now()).await;
-    let state = lifecycle.bootstrap_state();
+    let state = lifecycle.bootstrap_state(&version);
     if state.profile_provisioning == lifecycle::ProfileProvisioningStatus::Ready
         && !lifecycle.bootstrap_completion_ready()
     {
