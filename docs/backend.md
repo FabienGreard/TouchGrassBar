@@ -135,9 +135,11 @@ within a day and changes its argument at rollover.
 
 `publicUsages` and `doomerboard` have one write path: every insert,
 replacement, or deletion changes both within the same mutation. Global reads
-use only the canonical composite key and apply a fixed 640-row scan limit when
-they select the current Ranking Day. Production dashboard edits to either side
-are prohibited.
+use the canonical composite key to select positive scores. The current Global
+query scans at most 640 keys. It reads score documents in rank order, in
+batches, until it has enough rows for the requested Ranking Day or runs out of
+keys. Each stale row counts toward the scan limit. Production dashboard edits
+to either side are prohibited.
 
 My Tokenmaxxers contains at most 100 saved Tokenmaxxers. The add mutation
 rejects a new unique entry at that limit but keeps an existing entry
@@ -152,14 +154,21 @@ empty saved list stays distinct from a partial or unavailable score set.
 ## Maintenance
 
 A built-in daily cron starts at 00:05 UTC. It stores one generation, cursor, and
-completion record in `scoreRecomputeDrains`. Each bounded page recomputes five
-Tokenmaxxers and commits its cursor with the score writes. A ten-minute
+completion record in `scoreRecomputeDrains`. Each page recomputes up to five
+Tokenmaxxers in creation order and commits its cursor with the score writes.
+Synchronization cannot move a Profile across the cursor. A ten-minute
 watchdog logs a count-only error and reschedules the persisted cursor after 15
 minutes without progress. Stale or duplicate page jobs fail closed against the
 stored generation and cursor. The drain continues until every Tokenmaxxer has
 been processed, so expired Ranking Days leave all windows. It has no
 correctness cutoff or fixed-record ceiling. Its launch-load fixture must remain
 within the approved backend performance budget.
+
+When a deployment changes the pagination index, deploy between daily runs.
+Check that `scoreRecomputeDrains` is empty or has status `complete` and a null
+cursor. Leave enough time before the next 00:05 UTC run. The old index cursor
+cannot resume a run on the new index. After the next run, verify that the
+generation advanced, the status is `complete`, and the cursor is null.
 
 The migrations component owns the bounded Device completion repair.
 `backfillDeviceUsageCompletion` adds an explicit `null` pending state to older

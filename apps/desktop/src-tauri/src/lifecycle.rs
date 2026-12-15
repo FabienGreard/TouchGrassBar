@@ -15,7 +15,7 @@ use crate::sanitized::SanitizedProfileOutcome;
 
 pub use crate::providers::ProviderPresenceStatus;
 
-pub const LIFECYCLE_CONTRACT_VERSION: u8 = 3;
+pub const LIFECYCLE_CONTRACT_VERSION: u8 = 4;
 pub const SETTINGS_CONTRACT_VERSION: u8 = 5;
 pub const SETTINGS_NAVIGATION_EVENT: &str = "settings-navigation-requested";
 pub const SETTINGS_RECOVERY_CLEAR_EVENT: &str = "settings-recovery-clear-requested";
@@ -105,8 +105,10 @@ pub struct SettingsProvider {
 
 #[derive(Clone, Debug, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BootstrapStateV3 {
+pub struct BootstrapStateV4 {
     pub contract_version: u8,
+    #[schemars(length(min = 1, max = 64))]
+    pub current_version: String,
     pub bootstrap: BootstrapStatus,
     pub profile_provisioning: ProfileProvisioningStatus,
     pub persistence: PersistenceStatus,
@@ -799,13 +801,14 @@ impl DesktopLifecycle {
             .unwrap_or(true)
     }
 
-    pub fn bootstrap_state(&self) -> BootstrapStateV3 {
+    pub fn bootstrap_state(&self, current_version: &str) -> BootstrapStateV4 {
         let (record, persistence) = self
             .record()
             .map(|record| (record, PersistenceStatus::Available))
             .unwrap_or_else(|_| (LifecycleRecord::required(), PersistenceStatus::Unavailable));
-        BootstrapStateV3 {
+        BootstrapStateV4 {
             contract_version: LIFECYCLE_CONTRACT_VERSION,
+            current_version: current_version.to_owned(),
             bootstrap: record.bootstrap,
             profile_provisioning: record.profile_provisioning,
             persistence,
@@ -815,12 +818,9 @@ impl DesktopLifecycle {
         }
     }
 
-    pub fn complete_bootstrap(&self, display_name: &str) -> Result<BootstrapStateV3, &'static str> {
+    pub fn complete_bootstrap(&self, display_name: &str) -> Result<(), &'static str> {
         match &self.inner.store {
-            LifecycleStore::Persistent(store) => {
-                store.complete_bootstrap(display_name)?;
-                Ok(self.bootstrap_state())
-            }
+            LifecycleStore::Persistent(store) => store.complete_bootstrap(display_name).map(|_| ()),
             LifecycleStore::Unavailable => Err("lifecycle persistence unavailable"),
         }
     }
@@ -972,7 +972,7 @@ impl ProviderEnablementPolicy for DesktopLifecycle {
 }
 
 pub fn bootstrap_state_schema() -> Schema {
-    schema_for!(BootstrapStateV3)
+    schema_for!(BootstrapStateV4)
 }
 
 pub fn settings_state_schema() -> Schema {
@@ -1062,7 +1062,9 @@ mod tests {
         let lifecycle = DesktopLifecycle::open_with_detector(&database.0, detector()).unwrap();
 
         assert!(lifecycle.should_show_bootstrap());
-        let completed = lifecycle.complete_bootstrap("  Fabien  ").unwrap();
+        lifecycle.complete_bootstrap("  Fabien  ").unwrap();
+        let completed = lifecycle.bootstrap_state("1.2.3");
+        assert_eq!(completed.current_version, "1.2.3");
         assert_eq!(completed.bootstrap, BootstrapStatus::Completed);
         assert_eq!(
             completed.profile_provisioning,
@@ -1087,7 +1089,7 @@ mod tests {
         let relaunched = DesktopLifecycle::open_with_detector(&database.0, detector()).unwrap();
         assert!(!relaunched.should_show_bootstrap());
         assert_eq!(
-            relaunched.bootstrap_state().profile_provisioning,
+            relaunched.bootstrap_state("1.2.3").profile_provisioning,
             ProfileProvisioningStatus::ProfilePending
         );
     }
@@ -1244,7 +1246,7 @@ mod tests {
 
         assert_eq!(
             lifecycle
-                .bootstrap_state()
+                .bootstrap_state("1.2.3")
                 .providers
                 .into_iter()
                 .map(|item| item.status)
@@ -1266,7 +1268,7 @@ mod tests {
             assert_eq!(settings.contract_version, SETTINGS_CONTRACT_VERSION);
             assert!(settings.providers.iter().all(|provider| provider.enabled));
             assert_eq!(
-                lifecycle.bootstrap_state().contract_version,
+                lifecycle.bootstrap_state("1.2.3").contract_version,
                 LIFECYCLE_CONTRACT_VERSION
             );
             lifecycle
@@ -1361,7 +1363,7 @@ mod tests {
     #[test]
     fn invalid_or_unavailable_persistence_never_invents_completion() {
         let lifecycle = DesktopLifecycle::unavailable();
-        let state = lifecycle.bootstrap_state();
+        let state = lifecycle.bootstrap_state("1.2.3");
 
         assert_eq!(state.bootstrap, BootstrapStatus::Required);
         assert_eq!(state.persistence, PersistenceStatus::Unavailable);
@@ -1374,7 +1376,7 @@ mod tests {
         let database = TestDatabase::new();
         let lifecycle = DesktopLifecycle::open_with_detector(&database.0, detector()).unwrap();
         lifecycle.complete_bootstrap("Fabien").unwrap();
-        let value = serde_json::to_value(lifecycle.bootstrap_state()).unwrap();
+        let value = serde_json::to_value(lifecycle.bootstrap_state("1.2.3")).unwrap();
         let serialized = value.to_string().to_lowercase();
 
         for prohibited in [

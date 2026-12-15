@@ -1420,10 +1420,10 @@ fn valid_order(rows: &[DoomerboardRowV1]) -> bool {
         if !identities.insert(row.touch_grass_id.as_str()) {
             return false;
         }
+        if row.rank != index as u64 + 1 {
+            return false;
+        }
         if index == 0 {
-            if row.rank != 1 {
-                return false;
-            }
             continue;
         }
         let previous = &rows[index - 1];
@@ -1431,14 +1431,6 @@ fn valid_order(rows: &[DoomerboardRowV1]) -> bool {
             || (row.token_score == previous.token_score
                 && row.touch_grass_id <= previous.touch_grass_id)
         {
-            return false;
-        }
-        let expected_rank = if row.token_score == previous.token_score {
-            previous.rank
-        } else {
-            index as u64 + 1
-        };
-        if row.rank != expected_rank {
             return false;
         }
     }
@@ -2110,17 +2102,39 @@ mod tests {
     fn accepts_only_ordered_bounded_public_rows() {
         let parsed = parse_rows(Value::Array(vec![
             row("TG-234567", 1, 500),
-            row("TG-234568", 1, 500),
+            row("TG-234568", 2, 500),
             row("TG-234569", 3, 400),
         ]))
         .expect("parse public board");
         assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].api_equivalent_cost_usd, Some(12.5));
-        assert_eq!(parsed[1].rank, 1);
+        assert_eq!(parsed[1].rank, 2);
         assert_eq!(parsed[2].rank, 3);
         assert_eq!(
             parse_rows(Value::Array(vec![row("TG-234567", 1, 0)])),
             Err(TransportError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn both_boards_accept_distinct_ranks_for_equal_token_scores() {
+        let rows = vec![
+            row("TG-222222", 1, 100),
+            row("TG-222223", 2, 100),
+            row("TG-222224", 3, 80),
+        ];
+        let global = query(
+            DoomerboardAudienceV1::Global,
+            DoomerboardScopeV1::Combined,
+            1,
+        );
+        let mine = query(DoomerboardAudienceV1::Mine, DoomerboardScopeV1::Combined, 1);
+        let public = parse_selected_rows(global, Value::Array(rows.clone())).unwrap();
+        let saved = parse_selected_rows(mine, saved_rows(2, rows)).unwrap();
+        assert_eq!(public, saved);
+        assert_eq!(
+            saved.iter().map(|row| row.rank).collect::<Vec<_>>(),
+            [1, 2, 3]
         );
     }
 
@@ -2835,7 +2849,14 @@ mod tests {
         assert_eq!(
             parse_rows(Value::Array(vec![
                 row("TG-234568", 1, 500),
+                row("TG-234567", 2, 500),
+            ])),
+            Err(TransportError::Unavailable)
+        );
+        assert_eq!(
+            parse_rows(Value::Array(vec![
                 row("TG-234567", 1, 500),
+                row("TG-234568", 1, 500),
             ])),
             Err(TransportError::Unavailable)
         );

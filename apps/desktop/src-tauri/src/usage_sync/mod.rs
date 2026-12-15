@@ -665,6 +665,11 @@ struct StoredAggregate {
     aggregate: DailyUsageAggregate,
 }
 
+struct DailyUsageLineage {
+    aggregate: Option<StoredAggregate>,
+    outbox: Option<UsageSyncSnapshot>,
+}
+
 /// Create the private tables for the Daily Usage Aggregate and latest outbox.
 pub(crate) fn install_usage_sync_schema(connection: &Connection) -> Result<(), UsageSyncError> {
     connection.execute_batch(
@@ -1203,7 +1208,8 @@ fn queue_transfer_day_carryover_markers(
             correction_reason: None,
         };
         validate_transfer_day_carryover_marker(&marker, ranking_day, activated_at)?;
-        let update = queue_validated_daily_aggregate(transaction, active_mac_generation, marker)?;
+        let update =
+            queue_validated_daily_aggregate(transaction, active_mac_generation, marker, None)?;
         if !matches!(
             update,
             QueueUpdate::Stored {
@@ -1853,7 +1859,7 @@ fn queue_profile_backfill(
             .then_some(CorrectionReason::ParserCorrection);
         validate_profile_backfill_aggregate(&aggregate, anchor_day, now)?;
         let update =
-            queue_validated_daily_aggregate(transaction, active_mac_generation, aggregate)?;
+            queue_validated_daily_aggregate(transaction, active_mac_generation, aggregate, None)?;
         record_parser_correction_if_queued(
             transaction,
             active_mac_generation,
@@ -1911,21 +1917,18 @@ fn queue_retained_history_corrections(
         if daily.day < first_day || daily.day > today || !keys.insert((daily.provider, daily.day)) {
             return Err(UsageSyncError::INVALID_VALUE);
         }
+        let ranking_day = daily.day.to_string();
         let existing = load_aggregate(
             transaction,
             active_mac_generation,
             daily.provider,
-            &daily.day.to_string(),
+            &ranking_day,
         )?;
         if existing.is_none() && (daily.day < first_profile_day || daily.day > anchor) {
             continue;
         }
-        let Some(mut aggregate) = aggregate_from_total_with_day_policy(
-            daily.provider,
-            daily.day.to_string(),
-            &daily.total,
-            false,
-        )?
+        let Some(mut aggregate) =
+            aggregate_from_total_with_day_policy(daily.provider, ranking_day, &daily.total, false)?
         else {
             continue;
         };
@@ -1933,20 +1936,36 @@ fn queue_retained_history_corrections(
         aggregate.correction_reason = correction_source_revision
             .is_some()
             .then_some(CorrectionReason::ParserCorrection);
-        if pending_in_day_snapshot_precedes_late_history(
+        let outbox = load_outbox_snapshot(
             transaction,
             active_mac_generation,
-            daily,
-            aggregate.observed_at,
-        )? {
+            daily.provider,
+            &aggregate.ranking_day,
+        )?;
+        if let Some(pending) = &outbox
+            && pending_in_day_snapshot_precedes_late_history(
+                transaction,
+                active_mac_generation,
+                daily.day,
+                pending,
+                aggregate.observed_at,
+            )?
+        {
             continue;
         }
         if let Some(existing) = &existing {
             preserve_retained_cost(&existing.aggregate, &mut aggregate)?;
         }
         validate_retained_history_aggregate(&aggregate, now)?;
-        let update =
-            queue_validated_daily_aggregate(transaction, active_mac_generation, aggregate)?;
+        let update = queue_validated_daily_aggregate(
+            transaction,
+            active_mac_generation,
+            aggregate,
+            Some(DailyUsageLineage {
+                aggregate: existing,
+                outbox,
+            }),
+        )?;
         record_parser_correction_if_queued(
             transaction,
             active_mac_generation,
@@ -1962,18 +1981,10 @@ fn queue_retained_history_corrections(
 fn pending_in_day_snapshot_precedes_late_history(
     connection: &Connection,
     active_mac_generation: u64,
-    daily: &ProviderDailyUsage,
+    day: time::Date,
+    pending: &UsageSyncSnapshot,
     candidate_observed_at: u64,
 ) -> Result<bool, UsageSyncError> {
-    let Some(pending) = load_outbox_snapshot(
-        connection,
-        active_mac_generation,
-        daily.provider,
-        &daily.day.to_string(),
-    )?
-    else {
-        return Ok(false);
-    };
     let terminal_conflict = connection.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM usage_sync_terminal_conflicts
@@ -1984,8 +1995,8 @@ fn pending_in_day_snapshot_precedes_late_history(
          )",
         params![
             to_database_integer(active_mac_generation)?,
-            provider_database_value(daily.provider),
-            daily.day.to_string(),
+            provider_database_value(pending.provider),
+            pending.ranking_day,
             to_database_integer(pending.revision)?
         ],
         |row| row.get::<_, bool>(0),
@@ -1993,13 +2004,11 @@ fn pending_in_day_snapshot_precedes_late_history(
     if terminal_conflict {
         return Ok(false);
     }
-    let day_start = daily
-        .day
+    let day_start = day
         .with_hms(0, 0, 0)
         .map_err(|_| UsageSyncError::INVALID_VALUE)?
         .assume_utc();
-    let next_day = daily
-        .day
+    let next_day = day
         .checked_add(Duration::days(1))
         .ok_or(UsageSyncError::INVALID_VALUE)?;
     let next_day_start = next_day
@@ -2068,13 +2077,14 @@ pub(crate) fn queue_daily_aggregate(
     now: OffsetDateTime,
 ) -> Result<QueueUpdate, UsageSyncError> {
     validate_current_day_aggregate(&aggregate, now)?;
-    queue_validated_daily_aggregate(transaction, active_mac_generation, aggregate)
+    queue_validated_daily_aggregate(transaction, active_mac_generation, aggregate, None)
 }
 
 fn queue_validated_daily_aggregate(
     transaction: &Transaction<'_>,
     active_mac_generation: u64,
     mut aggregate: DailyUsageAggregate,
+    loaded: Option<DailyUsageLineage>,
 ) -> Result<QueueUpdate, UsageSyncError> {
     validate_generation(active_mac_generation)?;
     aggregate.validate()?;
@@ -2083,20 +2093,25 @@ fn queue_validated_daily_aggregate(
         return Err(UsageSyncError::ABANDONED_GENERATION);
     }
 
-    let existing = load_aggregate(
-        transaction,
-        active_mac_generation,
-        aggregate.provider,
-        &aggregate.ranking_day,
-    )?;
-    let outbox_lineage = load_outbox_snapshot(
-        transaction,
-        active_mac_generation,
-        aggregate.provider,
-        &aggregate.ranking_day,
-    )?;
+    let lineage = match loaded {
+        Some(lineage) => lineage,
+        None => DailyUsageLineage {
+            aggregate: load_aggregate(
+                transaction,
+                active_mac_generation,
+                aggregate.provider,
+                &aggregate.ranking_day,
+            )?,
+            outbox: load_outbox_snapshot(
+                transaction,
+                active_mac_generation,
+                aggregate.provider,
+                &aggregate.ranking_day,
+            )?,
+        },
+    };
     let mut correction_revision = None;
-    if let Some(existing) = &existing {
+    if let Some(existing) = &lineage.aggregate {
         if existing.aggregate.same_measurement(&aggregate)
             && (aggregate.correction_reason.is_none()
                 || aggregate.correction_reason == existing.aggregate.correction_reason)
@@ -2145,7 +2160,7 @@ fn queue_validated_daily_aggregate(
         }
         if aggregate.correction_reason.is_none() {
             match carry_outbox_correction(
-                outbox_lineage.as_ref(),
+                lineage.outbox.as_ref(),
                 &existing.aggregate,
                 aggregate.evidence_basis,
             ) {
@@ -2162,7 +2177,7 @@ fn queue_validated_daily_aggregate(
         }
     }
 
-    let revision = existing.map_or(Ok(1), |stored| {
+    let revision = lineage.aggregate.map_or(Ok(1), |stored| {
         stored
             .revision
             .checked_add(1)
@@ -4907,7 +4922,7 @@ mod tests {
         let mut outside = aggregate(CodingProvider::Codex, 99, 1_000);
         outside.ranking_day = (anchor - Duration::days(30)).to_string();
         outside.observed_at = offset_date_time_millis(now() - Duration::days(30)).unwrap();
-        queue_validated_daily_aggregate(&transaction, 1, outside).unwrap();
+        queue_validated_daily_aggregate(&transaction, 1, outside, None).unwrap();
         transaction.commit().unwrap();
 
         let next_day = now() + Duration::days(1);
@@ -5242,6 +5257,73 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn retained_history_reads_each_aggregate_and_outbox_snapshot_once() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{Arc, Mutex};
+
+        let mut connection = connection();
+        let transaction = connection.transaction().unwrap();
+        let state = state_with_totals(UsageTotal::Unavailable, UsageTotal::Unavailable);
+        activate_generation(&transaction, 1).unwrap();
+        capture_generation_baselines(&transaction, 1, &state, now(), now()).unwrap();
+        queue_profile_backfill(&transaction, 1, &[], now().date(), now()).unwrap();
+        let batch = load_next_pending_usage_batch(&transaction, 1, now(), &enabled_providers())
+            .unwrap()
+            .unwrap();
+        apply_usage_acknowledgements(&transaction, &batch, &[]).unwrap();
+        let history = (1..30)
+            .flat_map(|offset| {
+                [CodingProvider::Codex, CodingProvider::Claude].map(|provider| ProviderDailyUsage {
+                    provider,
+                    day: now().date() - Duration::days(offset),
+                    total: total(UsageEvidenceBasis::LocallyDerived, 100, NOW, None),
+                    correction: None,
+                })
+            })
+            .collect::<Vec<_>>();
+        let refresh = || {
+            queue_retained_history_corrections(
+                &transaction,
+                1,
+                &history,
+                now(),
+                &enabled_providers(),
+            )
+        };
+        assert_eq!(refresh().unwrap().len(), history.len());
+
+        let reads = Arc::new(Mutex::new([0usize; 2]));
+        let counts = Arc::clone(&reads);
+        transaction.authorizer(Some(move |context: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name,
+                column_name,
+            } = context.action
+            {
+                match (table_name, column_name) {
+                    ("usage_sync_daily_aggregates", "aggregate_json") => {
+                        counts.lock().unwrap()[0] += 1
+                    }
+                    ("usage_sync_latest_outbox", "snapshot_json") => counts.lock().unwrap()[1] += 1,
+                    _ => {}
+                }
+            }
+            Authorization::Allow
+        }));
+        let updates = refresh().unwrap();
+        assert_eq!(updates.len(), history.len());
+        assert!(
+            updates
+                .iter()
+                .all(|update| matches!(update, QueueUpdate::Unchanged { revision: 1, .. }))
+        );
+        assert_eq!(*reads.lock().unwrap(), [history.len(); 2]);
+
+        activate_generation(&transaction, 2).unwrap();
+        assert_eq!(refresh(), Err(UsageSyncError::ABANDONED_GENERATION));
     }
 
     #[test]
@@ -6933,7 +7015,7 @@ mod tests {
         let transaction = connection.transaction().unwrap();
         let mut marker = aggregate(CodingProvider::Codex, 0, 2_000);
         marker.coverage = SyncCoverage::Partial;
-        queue_validated_daily_aggregate(&transaction, 2, marker).unwrap();
+        queue_validated_daily_aggregate(&transaction, 2, marker, None).unwrap();
         transaction
             .execute(
                 "INSERT INTO usage_sync_generation_activations(
@@ -7001,7 +7083,7 @@ mod tests {
         for provider in [CodingProvider::Codex, CodingProvider::Claude] {
             let mut segment = aggregate(provider, 50, 2_000);
             segment.coverage = SyncCoverage::Partial;
-            queue_validated_daily_aggregate(&transaction, 2, segment).unwrap();
+            queue_validated_daily_aggregate(&transaction, 2, segment, None).unwrap();
         }
         transaction
             .execute(

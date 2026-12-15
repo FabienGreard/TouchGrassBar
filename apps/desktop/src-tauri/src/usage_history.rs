@@ -6,7 +6,7 @@ use crate::sanitized::{ProviderPresentation, TopModelUsage, UsageTotal};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use time::{Date, Duration, OffsetDateTime, UtcOffset};
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -93,8 +93,7 @@ pub(crate) fn load(
     enabled: &BTreeSet<CodingProvider>,
 ) -> Result<UsageHistory, ()> {
     let today = now.to_offset(UtcOffset::UTC).date();
-    let daily = providers::load_daily_usage_history(connection, now, today, 30)?;
-    let detail = providers::load_usage_history_detail(connection, today)?;
+    let (daily, detail) = providers::load_chart_history(connection, now, today)?;
     let mut history = project(today, providers, enabled, &daily, &detail.models);
     project_hours(&mut history, now, providers, &detail.hours);
     Ok(history)
@@ -111,6 +110,23 @@ fn project(
         .iter()
         .filter(|p| enabled.contains(&p.provider) && p.is_visible())
         .collect();
+    // A cached total for today takes priority over persisted daily evidence.
+    let mut by_day = BTreeMap::<_, Vec<&ModelDay>>::new();
+    for row in daily {
+        if row.day != today && observed_tokens(&row.total).is_some() {
+            by_day.entry((row.provider, row.day)).or_default();
+        }
+    }
+    for p in &visible {
+        if observed_tokens(&p.usage.today).is_some() {
+            by_day.entry((p.provider, today)).or_default();
+        }
+    }
+    for model in models {
+        if let Some(bucket) = by_day.get_mut(&(model.provider, model.day)) {
+            bucket.push(model);
+        }
+    }
     let mut scopes = Vec::new();
     for provider in std::iter::once(None).chain(visible.iter().map(|p| Some(p.provider))) {
         let included: Vec<_> = visible
@@ -119,38 +135,16 @@ fn project(
             .filter(|p| provider.is_none_or(|id| id == p.provider))
             .collect();
         let top = |start: Date, end: Date| {
+            let rows = included.iter().flat_map(|p| {
+                by_day
+                    .range((p.provider, start)..=(p.provider, end))
+                    .flat_map(|(_, rows)| rows)
+            });
             providers::select_top_model_usage(
-                models
-                    .iter()
-                    .filter(|m| {
-                        m.day >= start
-                            && m.day <= end
-                            && included.iter().any(|p| p.provider == m.provider)
-                    })
-                    .filter(|m| {
-                        if m.day == today {
-                            included.iter().any(|p| {
-                                p.provider == m.provider
-                                    && !matches!(p.usage.today, UsageTotal::Unavailable)
-                            })
-                        } else {
-                            daily.iter().any(|d| {
-                                d.provider == m.provider
-                                    && d.day == m.day
-                                    && !matches!(d.total, UsageTotal::Unavailable)
-                            })
-                        }
-                    })
-                    .map(|m| {
-                        (
-                            format!("{:?}:{}", m.provider, m.key),
-                            m.display.clone(),
-                            m.tokens,
-                        )
-                    }),
+                rows.map(|m| ((m.provider, m.key.as_str()), m.display.as_deref(), m.tokens)),
             )
         };
-        let days = (0..30)
+        let days: Vec<_> = (0..30)
             .rev()
             .map(|ago| {
                 let day = today - Duration::days(ago);
@@ -177,14 +171,14 @@ fn project(
             .collect();
         scopes.push(UsageHistoryScope {
             provider,
-            days,
             hours: Vec::new(),
             hourly_matches_total: false,
             top_models: UsageHistoryModels {
-                today: top(today, today),
+                today: days.last().and_then(|day| day.top_model_usage.clone()),
                 seven_days: top(today - Duration::days(6), today),
                 thirty_days: top(today - Duration::days(29), today),
             },
+            days,
         });
     }
     UsageHistory {
@@ -268,18 +262,20 @@ fn project_hours(
                 visible.contains(&p.provider) && scope.provider.is_none_or(|id| id == p.provider)
             })
             .collect();
-        let selected: Vec<_> = rows
+        let mut by_hour = vec![Vec::new(); usize::from(now.hour()) + 1];
+        for row in rows {
+            if row.hour <= now.hour()
+                && row.observed_at <= now
+                && included.iter().any(|p| {
+                    p.provider == row.provider && observed_tokens(&p.usage.today).is_some()
+                })
+            {
+                by_hour[usize::from(row.hour)].push(row);
+            }
+        }
+        let all_tokens = by_hour
             .iter()
-            .filter(|r| {
-                r.hour <= now.hour()
-                    && r.observed_at <= now
-                    && included.iter().any(|p| {
-                        p.provider == r.provider && observed_tokens(&p.usage.today).is_some()
-                    })
-            })
-            .collect();
-        let all_tokens = selected
-            .iter()
+            .flatten()
             .try_fold(0u64, |sum, r| sum.checked_add(r.tokens));
         let daily_tokens = scope.days.last().and_then(|d| observed_tokens(&d.total));
         scope.hourly_matches_total = daily_tokens.is_some() && all_tokens == daily_tokens;
@@ -290,18 +286,12 @@ fn project_hours(
                 .all(|p| p.usage.today_scan_status == UsageScanStatus::Complete);
         scope.hours = (0..=now.hour())
             .map(|hour| {
-                let parts: Vec<_> = selected
-                    .iter()
-                    .copied()
-                    .filter(|r| r.hour == hour)
-                    .collect();
-                let top_model_usage = providers::select_top_model_usage(parts.iter().map(|r| {
-                    (
-                        format!("{:?}:{}", r.provider, r.key),
-                        r.display.clone(),
-                        r.tokens,
-                    )
-                }));
+                let parts = &by_hour[usize::from(hour)];
+                let top_model_usage = providers::select_top_model_usage(
+                    parts
+                        .iter()
+                        .map(|r| ((r.provider, r.key.as_str()), r.display.as_deref(), r.tokens)),
+                );
                 let tokens = parts
                     .iter()
                     .try_fold(0u64, |sum, r| sum.checked_add(r.tokens));
@@ -528,6 +518,92 @@ mod tests {
         assert_eq!(observed_tokens(&combined.days[29].total), Some(200));
         assert!(!serde_json::to_string(&history).unwrap().contains("private"));
     }
+    #[test]
+    fn model_totals_keep_period_boundaries_provider_keys_and_unknown_ties() {
+        use CodingProvider::{Claude, Codex};
+        let today = datetime!(2026-09-11 12:00 UTC).date();
+        let providers = [provider(Codex, 100), provider(Claude, 60)];
+        let enabled = BTreeSet::from([Codex, Claude]);
+        let daily = [6, 7, 29, 30].map(|ago| ProviderDailyUsage {
+            provider: Codex,
+            day: today - Duration::days(ago),
+            total: total(100),
+            correction: None,
+        });
+        let model = |provider, ago, key: &str, display: Option<&str>, tokens| ModelDay {
+            provider,
+            day: today - Duration::days(ago),
+            key: key.to_owned(),
+            display: display.map(str::to_owned),
+            tokens,
+        };
+        let models = [
+            model(Codex, 0, "a", Some("Alpha"), 60),
+            model(Codex, 0, "b", Some("Beta"), 40),
+            model(Claude, 0, "a", None, 60),
+            model(Codex, 6, "b", Some("Beta"), 30),
+            model(Codex, 7, "a", Some("Alpha"), 40),
+            model(Codex, 29, "b", Some("Beta"), 30),
+            model(Codex, 30, "b", Some("Beta"), 500),
+            model(Codex, 1, "b", Some("Beta"), 500),
+        ];
+        let history = project(today, &providers, &enabled, &daily, &models);
+        let combined = &history.scopes[0];
+        let winner = |name: Option<&str>, observed_tokens| {
+            Some(TopModelUsage {
+                model: name.map(str::to_owned),
+                observed_tokens,
+            })
+        };
+        assert_eq!(combined.top_models.today, winner(None, 60));
+        assert_eq!(combined.days[29].top_model_usage, combined.top_models.today);
+        assert_eq!(combined.days[28].top_model_usage, None);
+        assert_eq!(combined.top_models.seven_days, winner(Some("Beta"), 70));
+        assert_eq!(combined.top_models.thirty_days, winner(Some("Alpha"), 100));
+        assert_eq!(
+            history.scopes[1].top_models.today,
+            winner(Some("Alpha"), 60)
+        );
+        assert_eq!(history.scopes[2].top_models.today, winner(None, 60));
+    }
+
+    #[test]
+    fn model_overflow_or_conflicting_names_only_invalidate_the_affected_period() {
+        let today = datetime!(2026-09-11 12:00 UTC).date();
+        let id = CodingProvider::Codex;
+        let providers = [provider(id, 1)];
+        let enabled = BTreeSet::from([id]);
+        let daily = [ProviderDailyUsage {
+            provider: id,
+            day: today - Duration::days(7),
+            total: total(100),
+            correction: None,
+        }];
+        for (name, tokens) in [("Alpha", u64::MAX), ("Beta", 20)] {
+            let models = [
+                ModelDay {
+                    provider: id,
+                    day: today,
+                    key: "same".into(),
+                    display: Some("Alpha".into()),
+                    tokens: 1,
+                },
+                ModelDay {
+                    provider: id,
+                    day: daily[0].day,
+                    key: "same".into(),
+                    display: Some(name.into()),
+                    tokens,
+                },
+            ];
+            let history = project(today, &providers, &enabled, &daily, &models);
+            let top = &history.scopes[0].top_models;
+            assert_eq!(top.today.as_ref().unwrap().observed_tokens, 1);
+            assert_eq!(top.seven_days, top.today);
+            assert_eq!(top.thirty_days, None);
+        }
+    }
+
     #[test]
     fn hourly_projection_excludes_future_records_and_unknown_models_stay_unknown() {
         let now = datetime!(2026-09-11 12:00 UTC);
