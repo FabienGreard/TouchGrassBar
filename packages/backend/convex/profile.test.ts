@@ -7,13 +7,19 @@ import { convexTest } from "convex-test";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { api, components, internal } from "./_generated/api";
-import { createAuthWithRequestIp } from "./auth";
+import {
+  authFetch,
+  bearer,
+  DEFAULT_PLATFORM_IP,
+  json,
+  jwtPayload,
+  macPairing,
+} from "../tests/mac-pairing";
 import { installationCredentialDigest } from "./model/profile";
 import { touchGrassAuthPolicy } from "./model/rateLimits";
 import schema from "./schema";
 
 const modules = import.meta.glob("./**/*.ts");
-const DEFAULT_PLATFORM_IP = "203.0.113.10";
 const INSTALLATION_CREDENTIAL = "A".repeat(52);
 
 function testBackend() {
@@ -22,43 +28,6 @@ function testBackend() {
   doomerboardIndexTest.register(t, "doomerboard");
   rateLimiterTest.register(t);
   return t;
-}
-
-async function authFetch(
-  t: ReturnType<typeof testBackend>,
-  path: string,
-  init: RequestInit,
-  platformIp = DEFAULT_PLATFORM_IP,
-) {
-  const result = await t.action(async (ctx) => {
-    const auth = createAuthWithRequestIp(ctx, async () => platformIp);
-    const response = await auth.handler(new Request(`https://example.convex.site${path}`, init));
-    return {
-      body: await response.text(),
-      headers: Array.from(response.headers.entries()),
-      status: response.status,
-    };
-  });
-  return new Response(result.body, {
-    headers: result.headers,
-    status: result.status,
-  });
-}
-
-function bearer(token: string) {
-  return { authorization: `Bearer ${token}` };
-}
-
-function jwtPayload(token: string) {
-  const encoded = token.split(".")[1];
-  if (!encoded) throw new Error("JWT payload is missing");
-  const normalized = encoded.replaceAll("-", "+").replaceAll("_", "/");
-  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
-  return JSON.parse(atob(padded)) as { sessionId?: unknown; sub?: unknown };
-}
-
-async function json(response: Response) {
-  return (await response.json()) as Record<string, unknown>;
 }
 
 async function createRecoverableProfile(
@@ -1679,31 +1648,7 @@ async function pairingFixture() {
   const t = testBackend();
   const profile = await createRecoverableProfile(t);
   const first = { activeMacGeneration: 1, installationCredential: INSTALLATION_CREDENTIAL };
-  const second = { activeMacGeneration: 2, installationCredential: "B".repeat(52) };
-  const pairingCode = "Q".repeat(24);
-  const connect = (installationCredential: string, code?: string) =>
-    authFetch(t, code ? "/api/auth/touchgrass/mac" : "/api/auth/touchgrass/mac/session", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        pairingCode: code,
-        touchGrassId: profile.touchGrassId,
-        installationCredential,
-      }),
-    });
-  const session = async (token: unknown) => {
-    const linkedToken = await authFetch(t, "/api/auth/convex/token", {
-      headers: bearer(String(token)),
-    });
-    expect(linkedToken.status).toBe(200);
-    const payload = jwtPayload(String((await json(linkedToken)).token));
-    return t.withIdentity({
-      sessionId: String(payload.sessionId),
-      subject: profile.user.id,
-      tokenIdentifier: `touchgrass|${profile.user.id}`,
-    });
-  };
-  return { connect, session, first, second, pairingCode, profile, t };
+  return { ...macPairing(t, profile.touchGrassId), first, profile, t };
 }
 
 test("pairing keeps the original session, binds each credential, and revokes one Mac", async () => {

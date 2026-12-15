@@ -36,6 +36,18 @@ register its key after verification in Profile Settings. Recovery rotates
 the key and revokes all previous Macs. Pairing codes stop working after
 recovery or a key change. Public Profile details cannot prove ownership.
 
+A paired Mac sends private Usage Contributions from its activation day.
+On a recovered Mac, only the change from the baseline can contribute on
+the day of recovery. The recovered Mac starts sending individual Usage
+Contributions on the next UTC day. The initial Mac uses generation one.
+Later generations use the saved history permission to distinguish pairing
+from recovery after a restart. The server checks its own pairing record
+before it accepts contributions for that first day.
+
+A new Mac cannot make a disabled provider visible until it sends its own
+settings. Thereafter a provider contributes to public scores if any Active
+Mac enables it.
+
 ## Keep accounts separate on each Mac
 
 The original provider folder stays connected by default. Each additional
@@ -53,6 +65,11 @@ identifier and scopes the digest to the Profile, provider and UTC day. The
 request includes the digest, token count and source type. It can mark a
 superseded Claude message. Paths, credentials, provider identifiers, raw events
 and message content stay on the Mac. Public scores contain no contribution keys.
+
+Some older Codex records have no session or turn identifier. Use the UTC
+timestamp and cumulative token categories to identify matching records.
+Count matching copies once and show partial coverage. Two distinct records
+with identical times and counters can remain unresolved.
 
 For each key, keep the highest proved count. Ignore repeats and smaller copies.
 An explicit Claude replacement retires the old key, including on a later

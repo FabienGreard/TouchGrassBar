@@ -9,7 +9,7 @@ import { convexTest } from "convex-test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { api, internal } from "./_generated/api";
-import { createAuthWithRequestIp } from "./auth";
+import { authFetch, bearer, json, jwtPayload, macPairing } from "../tests/mac-pairing";
 import { doomerboard, doomerboardKey } from "./model/doomerboard";
 import { installationCredentialDigest } from "./model/profile";
 import type { UsageSnapshot } from "./model/values";
@@ -37,38 +37,6 @@ function testBackend() {
   migrationsTest.register(t);
   rateLimiterTest.register(t);
   return t;
-}
-
-async function authFetch(t: ReturnType<typeof testBackend>, path: string, init: RequestInit) {
-  const result = await t.action(async (ctx) => {
-    const auth = createAuthWithRequestIp(ctx, async () => "203.0.113.10");
-    const response = await auth.handler(new Request(`https://example.convex.site${path}`, init));
-    return {
-      body: await response.text(),
-      headers: Array.from(response.headers.entries()),
-      status: response.status,
-    };
-  });
-  return new Response(result.body, {
-    headers: result.headers,
-    status: result.status,
-  });
-}
-
-function bearer(token: string) {
-  return { authorization: `Bearer ${token}` };
-}
-
-async function json(response: Response) {
-  return (await response.json()) as Record<string, unknown>;
-}
-
-function jwtPayload(token: string) {
-  const encoded = token.split(".")[1];
-  if (!encoded) throw new Error("JWT payload is missing");
-  const normalized = encoded.replaceAll("-", "+").replaceAll("_", "/");
-  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
-  return JSON.parse(atob(padded)) as { sessionId?: unknown; sub?: unknown };
 }
 
 function installationCredential(character: string) {
@@ -3612,7 +3580,7 @@ test("late imported history brings the seven and thirty day boards up to the loc
     if (!profile) throw new Error("Profile missing");
     return ctx.db
       .query("usageBuckets")
-      .withIndex("by_tokenmaxxerId_provider_rankingDay_linked_observedTokens", (q) =>
+      .withIndex("by_tokenmaxxerId_provider_rankingDay_linked_keyed_observedTokens", (q) =>
         q.eq("tokenmaxxerId", profile._id),
       )
       .take(3);
@@ -3681,7 +3649,6 @@ test.each([true, false])(
   async (originalFirst) => {
     const t = testBackend();
     const first = { activeMacGeneration: 1, installationCredential: installationCredential("A") };
-    const second = { activeMacGeneration: 2, installationCredential: installationCredential("B") };
     const { authenticated, touchGrassId } = await createProfile(
       t,
       first.installationCredential,
@@ -3694,27 +3661,11 @@ test.each([true, false])(
       profileBackfillAnchor: TODAY,
       snapshots: providers.map((provider) => usageSnapshot({ provider, observedTokens: 75 })),
     });
-    const pairingCode = "X".repeat(24);
+    const { connect, session, second, pairingCode } = macPairing(t, touchGrassId);
     await authenticated.mutation(api.tokenmaxxers.createMacPairing, { ...first, pairingCode });
-    const connection = await authFetch(t, "/api/auth/touchgrass/mac", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        pairingCode,
-        touchGrassId,
-        installationCredential: second.installationCredential,
-      }),
-    });
+    const connection = await connect(second.installationCredential, pairingCode);
     expect(connection.status).toBe(200);
-    const jwt = await authFetch(t, "/api/auth/convex/token", {
-      headers: bearer(String((await json(connection)).token)),
-    });
-    const payload = jwtPayload(String((await json(jwt)).token));
-    const other = t.withIdentity({
-      sessionId: String(payload.sessionId),
-      subject: String(payload.sub),
-      tokenIdentifier: `touchgrass|${String(payload.sub)}`,
-    });
+    const other = await session((await json(connection)).token);
     const uploadPending = () =>
       authenticated.mutation(api.sync.dailyUsage, {
         ...first,
@@ -3821,6 +3772,109 @@ test.each([true, false])(
   },
 );
 
+test("pairing cannot publish a disabled provider before the new Mac sends settings", async () => {
+  const t = testBackend();
+  const first = { activeMacGeneration: 1, installationCredential: installationCredential("A") };
+  const { authenticated, touchGrassId } = await createProfile(
+    t,
+    first.installationCredential,
+    "Fabien",
+  );
+  const score = () => authenticated.query(api.doomerboards.currentGlobal, { rankingDay: TODAY });
+  await authenticated.mutation(api.sync.dailyUsage, {
+    ...first,
+    profileBackfillAnchor: TODAY,
+    snapshots: [usageSnapshot(), usageSnapshot({ provider: "claude" })],
+  });
+  await authenticated.mutation(api.sync.providerSettings, {
+    ...first,
+    enabledProviders: ["codex"],
+    revision: 1,
+  });
+  expect(await score()).toMatchObject([{ tokenScore: 100 }]);
+  const { connect, session, second, pairingCode } = macPairing(t, touchGrassId);
+  await authenticated.mutation(api.tokenmaxxers.createMacPairing, { ...first, pairingCode });
+  const linked = await session(
+    (await json(await connect(second.installationCredential, pairingCode))).token,
+  );
+  expect(await score()).toMatchObject([{ tokenScore: 100 }]);
+  await linked.mutation(api.sync.dailyUsage, {
+    ...second,
+    profileBackfillAnchor: null,
+    snapshots: [usageSnapshot({ provider: "claude", observedTokens: 140 })],
+  });
+  expect(await score()).toMatchObject([{ tokenScore: 100 }]);
+  await linked.mutation(api.sync.providerSettings, {
+    ...second,
+    enabledProviders: ["claude"],
+    revision: 1,
+  });
+  expect(await score()).toMatchObject([{ tokenScore: 240 }]);
+});
+
+test("Last upload follows Mac usage changes across ranking days and provider settings", async () => {
+  const t = testBackend();
+  const first = { activeMacGeneration: 1, installationCredential: installationCredential("A") };
+  const { authenticated, touchGrassId } = await createProfile(
+    t,
+    first.installationCredential,
+    "Fabien",
+  );
+  const macs = async () =>
+    (
+      await json(
+        await authFetch(t, "/api/auth/touchgrass/mac/list", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            touchGrassId,
+            installationCredential: first.installationCredential,
+          }),
+        }),
+      )
+    ).macs;
+  await authenticated.mutation(api.sync.dailyUsage, {
+    ...first,
+    profileBackfillAnchor: TODAY,
+    snapshots: [usageSnapshot()],
+  });
+  vi.setSystemTime(NOW.getTime() + 1_000);
+  const delayed = {
+    ...first,
+    profileBackfillAnchor: null,
+    snapshots: [usageSnapshot({ rankingDay: "2026-08-07" })],
+  };
+  await authenticated.mutation(api.sync.dailyUsage, delayed);
+  expect(await macs()).toMatchObject([{ lastSyncedAt: Date.now() }]);
+  // Existing Macs have usage buckets but no per-Mac timestamp until their next upload.
+  await t.run(async (ctx) => {
+    const upload = await ctx.db.query("deviceUsageSync").unique();
+    await ctx.db.delete(upload!._id);
+  });
+  expect(await macs()).toMatchObject([{ lastSyncedAt: Date.now() }]);
+  vi.setSystemTime(NOW.getTime() + 2_000);
+  const uploadedAt = Date.now();
+  await authenticated.mutation(api.sync.dailyUsage, {
+    ...first,
+    profileBackfillAnchor: null,
+    snapshots: [],
+    contributions: {
+      provider: "codex",
+      rankingDay: TODAY,
+      entries: [{ account: false, key: "a".repeat(64), tokens: 200 }],
+    },
+  });
+  expect(await macs()).toMatchObject([{ lastSyncedAt: uploadedAt }]);
+  vi.setSystemTime(NOW.getTime() + 3_000);
+  await authenticated.mutation(api.sync.dailyUsage, delayed);
+  await authenticated.mutation(api.sync.providerSettings, {
+    ...first,
+    enabledProviders: [],
+    revision: 1,
+  });
+  expect(await macs()).toMatchObject([{ lastSyncedAt: uploadedAt, incomplete: false }]);
+});
+
 test("late uploads stay valid after the local history window or an earlier recovery", async () => {
   const t = testBackend();
   const credential = installationCredential("A");
@@ -3846,6 +3900,19 @@ test("late uploads stay valid after the local history window or an earlier recov
   ]);
   const replacement = installationCredential("B");
   await transferActiveDevice(t, touchGrassId, replacement, 2);
+  await expect(
+    authenticated.mutation(api.sync.dailyUsage, {
+      activeMacGeneration: 2,
+      installationCredential: replacement,
+      profileBackfillAnchor: null,
+      snapshots: [],
+      contributions: {
+        provider: "claude",
+        rankingDay: TODAY,
+        entries: [{ key: "a".repeat(64), account: false, tokens: 100 }],
+      },
+    }),
+  ).rejects.toThrow("Usage is outside this Mac's UTC window");
   vi.setSystemTime(new Date("2026-08-10T00:01:00Z"));
   const delayed = {
     activeMacGeneration: 2,
@@ -3866,7 +3933,7 @@ test("late uploads stay valid after the local history window or an earlier recov
 test("a completed Claude correction excludes a superseded message even after a late replay", async () => {
   const t = testBackend();
   const credential = installationCredential("A");
-  const { authenticated } = await createProfile(t, credential, "Fabien");
+  const { authenticated, touchGrassId } = await createProfile(t, credential, "Fabien");
   const provider = "claude" as const;
   const old = { key: "a".repeat(64), account: false, tokens: 100 };
   const replacement = { key: "b".repeat(64), account: false, tokens: 40 };
@@ -3879,6 +3946,20 @@ test("a completed Claude correction excludes a superseded message even after a l
       contributions: { provider, rankingDay: TODAY, entries },
     });
   await send([old], [usageSnapshot({ provider })]);
+  const first = { activeMacGeneration: 1, installationCredential: credential };
+  const { connect, session, second, pairingCode } = macPairing(t, touchGrassId);
+  await authenticated.mutation(api.tokenmaxxers.createMacPairing, { ...first, pairingCode });
+  const linked = await session(
+    (await json(await connect(second.installationCredential, pairingCode))).token,
+  );
+  const stale = () =>
+    linked.mutation(api.sync.dailyUsage, {
+      ...second,
+      profileBackfillAnchor: null,
+      snapshots: [usageSnapshot({ provider })],
+      contributions: { provider, rankingDay: TODAY, entries: [old], completedTotal: 100 },
+    });
+  await stale();
   await send(
     [{ ...old, tokens: 0, superseded: true }, replacement],
     [
@@ -3891,6 +3972,18 @@ test("a completed Claude correction excludes a superseded message even after a l
       }),
     ],
   );
+  await stale();
+  const forget = await authFetch(t, "/api/auth/touchgrass/mac/replace-key", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      touchGrassId,
+      installationCredential: first.installationCredential,
+      revokeGeneration: second.activeMacGeneration,
+      newRecoveryKey: "F".repeat(48),
+    }),
+  });
+  expect(forget.status).toBe(200);
   await send([old]);
   expect(
     await authenticated.query(api.doomerboards.currentGlobal, {
@@ -3937,5 +4030,26 @@ test("removed Macs cannot exhaust the daily snapshot limit of a remaining Mac", 
   expect(await send(2)).toMatchObject([{ outcome: "committed" }]);
   expect(await t.run((ctx) => ctx.db.query("userDailyUsage").unique())).toMatchObject({
     observedTokens: 309,
+  });
+});
+
+test("an incomplete set of message keys cannot lower a snapshot without an explicit replacement", async () => {
+  const t = testBackend();
+  const credential = installationCredential("A");
+  const { authenticated } = await createProfile(t, credential, "Fabien");
+  await authenticated.mutation(api.sync.dailyUsage, {
+    activeMacGeneration: 1,
+    installationCredential: credential,
+    profileBackfillAnchor: null,
+    snapshots: [usageSnapshot({ provider: "claude" })],
+    contributions: {
+      provider: "claude",
+      rankingDay: TODAY,
+      completedTotal: 100,
+      entries: [{ key: "a".repeat(64), account: false, tokens: 10 }],
+    },
+  });
+  expect(await t.run((ctx) => ctx.db.query("userDailyUsage").unique())).toMatchObject({
+    observedTokens: 100,
   });
 });

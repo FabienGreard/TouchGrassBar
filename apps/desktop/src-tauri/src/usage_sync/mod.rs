@@ -5295,6 +5295,118 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_batch_confirms_the_claude_message_total() {
+        let mut connection = connection();
+        crate::providers::contributions::install_schema(&connection).unwrap();
+        let tx = connection.transaction().unwrap();
+        activate_generation(&tx, 2).unwrap();
+        let yesterday = now() - Duration::days(1);
+        capture_generation_baselines(
+            &tx,
+            2,
+            &crate::sanitized::unavailable_state(1),
+            yesterday,
+            yesterday,
+        )
+        .unwrap();
+        for id in 0..257 {
+            tx.execute(
+                "INSERT INTO usage_contributions(provider, day, key, tokens, account)
+                 VALUES ('claude', '2026-08-08', ?1, 1, 0)",
+                [format!("{id:064x}")],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        for expected in [None, Some(257)] {
+            let mut batch =
+                load_next_pending_usage_batch(&connection, 2, now(), &enabled_providers())
+                    .unwrap()
+                    .unwrap();
+            batch.scope_to_profile("TG-ABC234");
+            let payload =
+                serde_json::to_value(batch.mutation_args(INSTALLATION_CREDENTIAL, now()).unwrap())
+                    .unwrap();
+            assert_eq!(
+                payload["contributions"]["completedTotal"].as_u64(),
+                expected
+            );
+            let tx = connection.transaction().unwrap();
+            let count = apply_usage_acknowledgements(&tx, &batch, &[]).unwrap();
+            assert_eq!(count, if expected.is_none() { 256 } else { 1 });
+            tx.commit().unwrap();
+        }
+        assert!(
+            load_next_pending_usage_batch(&connection, 2, now(), &enabled_providers())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn recovery_never_reassigns_unscoped_work_from_the_activation_day() {
+        use crate::lifecycle::{DesktopLifecycle, ProfileActivation};
+        let database = PersistentTestDatabase::new("recover-paired-mac");
+        let state = crate::sanitized::unavailable_state(1);
+        let lifecycle = DesktopLifecycle::open(&database.0).unwrap();
+        lifecycle
+            .activate_existing_profile("Test", "TG-ABC234", ProfileActivation::Pair)
+            .unwrap();
+        let mut connection = database.connect();
+        crate::providers::contributions::install_schema(&connection).unwrap();
+        let tx = connection.transaction().unwrap();
+        activate_generation(&tx, 2).unwrap();
+        capture_generation_baselines(&tx, 2, &state, now(), now()).unwrap();
+        tx.execute(
+            "INSERT INTO usage_contributions(provider, day, key, tokens, account)
+                 VALUES ('claude', '2026-08-08', ?1, 100, 0)",
+            ["a".repeat(64)],
+        )
+        .unwrap();
+        assert!(
+            load_next_pending_usage_batch(&tx, 2, now(), &enabled_providers())
+                .unwrap()
+                .unwrap()
+                .has_contributions()
+        );
+        mark_generation_authority_rejected(&tx, 2).unwrap();
+        tx.commit().unwrap();
+        drop(connection);
+        drop(lifecycle);
+        let mut connection = database.connect();
+        assert!(
+            load_next_pending_usage_batch(&connection, 2, now(), &enabled_providers())
+                .unwrap()
+                .is_none()
+        );
+        DesktopLifecycle::open(&database.0)
+            .unwrap()
+            .activate_existing_profile("Test", "TG-ABC234", ProfileActivation::Recover)
+            .unwrap();
+        let tx = connection.transaction().unwrap();
+        replace_profile_generation(&tx, 3).unwrap();
+        capture_generation_baselines(&tx, 3, &state, now(), now()).unwrap();
+        tx.commit().unwrap();
+        assert!(
+            load_next_pending_usage_batch(&connection, 3, now(), &enabled_providers())
+                .unwrap()
+                .is_none()
+        );
+        let next = now() + Duration::days(1);
+        connection
+            .execute(
+                "INSERT INTO usage_contributions(provider, day, key, tokens, account)
+                 VALUES ('claude', '2026-08-09', ?1, 30, 0)",
+                ["b".repeat(64)],
+            )
+            .unwrap();
+        let batch = load_next_pending_usage_batch(&connection, 3, next, &enabled_providers())
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.contributions.unwrap().ranking_day, "2026-08-09");
+    }
+
+    #[test]
     fn offline_work_survives_restart_and_a_late_acknowledgement() {
         let database = PersistentTestDatabase::new("offline-work");
         let mut connection = database.connect();
@@ -6984,11 +7096,28 @@ mod tests {
     }
 
     #[test]
-    fn added_and_recovered_macs_send_contributions_starting_on_their_activation_day() {
+    fn sync_uses_the_authorized_history_window_after_restart_and_recovery() {
+        use crate::lifecycle::{DesktopLifecycle, ProfileActivation};
         let enabled = enabled_providers();
         let state = state_with_totals(UsageTotal::Unavailable, UsageTotal::Unavailable);
         for generation in [1, 2, 3] {
-            let mut connection = connection();
+            let database = PersistentTestDatabase::new("history-authorization");
+            let lifecycle = DesktopLifecycle::open(&database.0).unwrap();
+            if generation == 1 {
+                lifecycle.complete_bootstrap("Test").unwrap();
+                lifecycle.mark_profile_ready("TG-ABC234").unwrap();
+            } else {
+                lifecycle
+                    .activate_existing_profile("Test", "TG-ABC234", ProfileActivation::Pair)
+                    .unwrap();
+                if generation == 3 {
+                    lifecycle
+                        .activate_existing_profile("Test", "TG-ABC234", ProfileActivation::Recover)
+                        .unwrap();
+                }
+            }
+            drop(lifecycle);
+            let mut connection = database.connect();
             crate::providers::contributions::install_schema(&connection).unwrap();
             let transaction = connection.transaction().unwrap();
             activate_generation(&transaction, generation).unwrap();
@@ -7004,9 +7133,11 @@ mod tests {
                     .unwrap();
             }
             transaction.commit().unwrap();
+            drop(connection);
             let retry = now() + Duration::days(65);
             let mut days = Vec::new();
             for _ in 0..6 {
+                let mut connection = database.connect();
                 let Some(mut pending) =
                     load_next_pending_usage_batch(&connection, generation, retry, &enabled)
                         .unwrap()
@@ -7032,10 +7163,11 @@ mod tests {
                 apply_usage_acknowledgements(&tx, &pending, &[]).unwrap();
                 tx.commit().unwrap();
             }
-            let mut expected = vec!["2026-08-09", "2026-08-08"];
-            if generation == 1 {
-                expected.extend(["2026-08-07", "2026-07-10"]);
-            }
+            let expected = match generation {
+                1 => vec!["2026-08-09", "2026-08-08", "2026-08-07", "2026-07-10"],
+                2 => vec!["2026-08-09", "2026-08-08"],
+                _ => vec!["2026-08-09"],
+            };
             assert_eq!(days, expected);
         }
     }

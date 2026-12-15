@@ -93,7 +93,7 @@ function ProfileSettings({
         />
       )}
       {profile?.access ? (
-        <ConnectedMacs access={profile.access} key={profile.touchGrassId} />
+        <ConnectedMacs access={profile.access} key={`macs-${profile.touchGrassId}`} />
       ) : null}
       <section
         className="mt-1 border-t border-sheet-line pt-5"

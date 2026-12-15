@@ -142,9 +142,14 @@ test("onboarding adds a Mac with a pairing code and keeps recovery separate", as
   );
   fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "tg-abc234" } });
   fireEvent.change(screen.getByLabelText(/Pairing code/), { target: { value: "X".repeat(24) } });
+  screen.getByLabelText("TouchGrass ID").focus();
   fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
   await waitFor(() =>
     expect(screen.getByRole("status").textContent).toContain("Could not add this Mac"),
+  );
+  expect(document.activeElement).toBe(screen.getByLabelText("Pairing code"));
+  expect(document.activeElement?.getAttribute("aria-describedby")).toBe(
+    screen.getByRole("status").id,
   );
   expect(onConnect).toHaveBeenCalledWith({
     pairingCode: "X".repeat(24),

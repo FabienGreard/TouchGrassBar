@@ -4870,15 +4870,15 @@
     {
       "tag": "v0.2.0",
       "database": "v0.2.0/touchgrassbar.sqlite3",
-      "sha256": "94786ffb7ecc900ce4935f3b0bf24bdb92d3487934a69aa8001e49267266ab0b",
-      "sourceCommit": "candidate",
-      "releaseStatus": "candidate",
+      "sha256": "bb295e8a493d7f15354c720d6689d8ee4863cba0e4857fb9439eec18a621b586",
+      "sourceCommit": "bc3d44e9848ff5aecc9d54bf86c861665ab3fda2",
+      "releaseStatus": "official",
       "sourceSchema": {
-        "databaseFormat": 10,
-        "lifecycle": 6,
+        "databaseFormat": 9,
+        "lifecycle": 5,
         "sanitizedDesktopState": 7,
-        "codexUsageIndex": 12,
-        "claudeUsageIndex": 8,
+        "codexUsageIndex": 11,
+        "claudeUsageIndex": 7,
         "updateState": 3,
         "databaseCoordinator": 1
       },
@@ -4944,6 +4944,87 @@
         },
         "automaticChecksEnabledAfterUpgrade": false,
         "lastAutomaticCheckAt": 1700000371,
+        "offeredVersion": "0.0.9",
+        "minimumRequiredVersion": "0.0.3"
+      }
+    },
+    {
+      "tag": "v0.2.1",
+      "database": "v0.2.1/touchgrassbar.sqlite3",
+      "sha256": "cf5f5d37bf4769a73a69a78d01240420dd3cd8e5b04a5433439f235ed5d491bf",
+      "sourceCommit": "candidate",
+      "releaseStatus": "candidate",
+      "sourceSchema": {
+        "databaseFormat": 10,
+        "lifecycle": 6,
+        "sanitizedDesktopState": 7,
+        "codexUsageIndex": 12,
+        "claudeUsageIndex": 8,
+        "updateState": 3,
+        "databaseCoordinator": 1
+      },
+      "sourceFeatures": {
+        "providerSettings": true,
+        "automaticUpdateChecks": true,
+        "claudeUsageIndex": true,
+        "retainedUsage": true,
+        "topModelUsage": true
+      },
+      "expectedState": {
+        "revision": "372",
+        "profile": {
+          "status": "ready",
+          "displayName": "Fixture Tokenmaxxer",
+          "touchGrassId": "fixture-public-0-2-1"
+        },
+        "providerSettingsAfterUpgrade": {
+          "codex": false,
+          "claude": true
+        },
+        "usage": {
+          "codex": [
+            {
+              "day": "2026-01-01",
+              "observedTokens": 1072,
+              "pricedTokens": 872,
+              "costUsd": 1.25,
+              "complete": true,
+              "pricingBasis": "synthetic-codex-catalog-v1",
+              "pricingFingerprint": "synthetic-codex-price-v1"
+            },
+            {
+              "day": "2026-01-02",
+              "observedTokens": 1272,
+              "pricedTokens": 972,
+              "costUsd": 1.5,
+              "complete": false,
+              "pricingBasis": "synthetic-codex-catalog-v1",
+              "pricingFingerprint": "synthetic-codex-price-v1"
+            }
+          ],
+          "claude": [
+            {
+              "day": "2026-01-01",
+              "observedTokens": 772,
+              "pricedTokens": 672,
+              "costUsd": 0.75,
+              "complete": true,
+              "pricingBasis": "synthetic-claude-catalog-v1",
+              "pricingFingerprint": "synthetic-claude-price-v1"
+            },
+            {
+              "day": "2026-01-02",
+              "observedTokens": 972,
+              "pricedTokens": 772,
+              "costUsd": 1,
+              "complete": false,
+              "pricingBasis": "synthetic-claude-catalog-v1",
+              "pricingFingerprint": "synthetic-claude-price-v1"
+            }
+          ]
+        },
+        "automaticChecksEnabledAfterUpgrade": false,
+        "lastAutomaticCheckAt": 1700000372,
         "offeredVersion": "0.0.9",
         "minimumRequiredVersion": "0.0.3"
       }

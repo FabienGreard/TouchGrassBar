@@ -287,7 +287,7 @@ impl ProviderObservationAdapter for ClaudeProviderObservationAdapter {
         } else {
             None
         };
-        let (mut usage, top_model_usage, correction) = projected_usage
+        let (usage, top_model_usage, correction) = projected_usage
             .map(|(usage, top_model_usage, correction)| {
                 (
                     preserve_best_known_costs(usage, &cached.usage),
@@ -311,11 +311,6 @@ impl ProviderObservationAdapter for ClaudeProviderObservationAdapter {
                 Err(failure) => return Err(failure),
             }
         };
-        super::mark_incomplete_accounts(
-            self.database_path.as_deref(),
-            CodingProvider::Claude,
-            &mut usage,
-        );
         if cached.quota == quota
             && cached.usage == usage
             && cached.top_model_usage == top_model_usage

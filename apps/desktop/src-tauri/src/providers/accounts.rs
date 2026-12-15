@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, TransactionBehavior, params,
+    types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -19,12 +22,66 @@ use crate::{
     sanitized::{ProviderSnapshot, RefreshAttempt, RefreshFailure},
 };
 
+const PAGE_SIZE: usize = 8;
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "status"
+)]
+pub(crate) enum AccountPage {
+    Available {
+        #[schemars(length(max = PAGE_SIZE))]
+        accounts: Vec<AccountSummary>,
+        has_more: bool,
+    },
+    Unavailable,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AccountChange {
+    Saved,
+    Cancelled,
+    Unavailable,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+enum AccountReading {
+    Complete,
+    Partial,
+    Failed,
+}
+
+impl AccountReading {
+    fn storage_key(&self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl FromSql for AccountReading {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_str()? {
+            "complete" => Ok(Self::Complete),
+            "partial" => Ok(Self::Partial),
+            "failed" => Ok(Self::Failed),
+            _ => Err(FromSqlError::InvalidType),
+        }
+    }
+}
+
 #[derive(Serialize, schemars::JsonSchema)]
 pub(crate) struct AccountSummary {
     #[schemars(range(min = 1))]
     slot: u32,
     connected: bool,
-    failed: bool,
+    reading: AccountReading,
     quota: Option<ProviderSnapshot>,
 }
 
@@ -92,13 +149,28 @@ pub(super) fn active_roots(path: &Path, provider: CodingProvider) -> Vec<PathBuf
         .collect()
 }
 
+pub(super) fn has_additional_folders(
+    connection: &Connection,
+    provider: CodingProvider,
+) -> rusqlite::Result<bool> {
+    // A provider index can be prepared before the account registry.
+    if !connection.table_exists(None, "provider_accounts")? {
+        return Ok(false);
+    }
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provider_accounts WHERE provider=?1 AND slot>1)",
+        [provider_storage_key(provider)],
+        |row| row.get(0),
+    )
+}
+
 pub(super) fn incomplete(path: &Path, provider: CodingProvider) -> bool {
     open(path)
         .and_then(|connection| {
             connection
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM provider_accounts
-             WHERE provider = ?1 AND connected = 1 AND failed = 1)",
+             WHERE provider = ?1 AND connected = 1 AND reading != 'complete')",
                     [provider_storage_key(provider)],
                     |row| row.get::<_, bool>(0),
                 )
@@ -107,34 +179,60 @@ pub(super) fn incomplete(path: &Path, provider: CodingProvider) -> bool {
         .unwrap_or(true)
 }
 
-pub(crate) fn list(path: &Path, provider: CodingProvider) -> Result<Vec<AccountSummary>, ()> {
+pub(crate) fn list(path: &Path, provider: CodingProvider, page: u32) -> AccountPage {
+    let offset = i64::from(page) * PAGE_SIZE as i64;
+    let Ok(mut accounts) = read_summaries(path, provider, false, PAGE_SIZE + 1, offset) else {
+        return AccountPage::Unavailable;
+    };
+    let has_more = accounts.len() > PAGE_SIZE;
+    accounts.truncate(PAGE_SIZE);
+    AccountPage::Available { accounts, has_more }
+}
+
+fn read_summaries(
+    path: &Path,
+    provider: CodingProvider,
+    connected_only: bool,
+    limit: usize,
+    offset: i64,
+) -> Result<Vec<AccountSummary>, ()> {
     let connection = open(path)?;
     let now = OffsetDateTime::now_utc();
     connection
         .prepare(
-            "SELECT slot, connected, failed, quota_json FROM provider_accounts
-         WHERE provider = ?1 ORDER BY slot",
+            "SELECT slot, connected, reading, quota_json FROM provider_accounts
+             WHERE provider = ?1 AND (?2 = 0 OR connected = 1)
+             ORDER BY slot LIMIT ?3 OFFSET ?4",
         )
         .map_err(|_| ())?
-        .query_map([provider_storage_key(provider)], |row| {
-            let quota = row
-                .get::<_, Option<String>>(3)?
-                .and_then(|value| serde_json::from_str::<ProviderSnapshot>(&value).ok())
-                .filter(|quota| quota.provider() == provider)
-                .map(|quota| {
-                    if quota.needs_refresh(now) {
-                        quota.transition_on_restore().0
-                    } else {
-                        quota
-                    }
-                });
-            Ok(AccountSummary {
-                slot: row.get(0)?,
-                connected: row.get(1)?,
-                failed: row.get(2)?,
-                quota,
-            })
-        })
+        .query_map(
+            params![
+                provider_storage_key(provider),
+                connected_only,
+                limit,
+                offset
+            ],
+            |row| {
+                let reading = row.get::<_, AccountReading>(2)?;
+                let quota = row
+                    .get::<_, Option<String>>(3)?
+                    .and_then(|value| serde_json::from_str::<ProviderSnapshot>(&value).ok())
+                    .filter(|quota| quota.provider() == provider)
+                    .map(|quota| {
+                        if reading == AccountReading::Failed || quota.needs_refresh(now) {
+                            quota.transition_on_restore().0
+                        } else {
+                            quota
+                        }
+                    });
+                Ok(AccountSummary {
+                    slot: row.get(0)?,
+                    connected: row.get(1)?,
+                    reading,
+                    quota,
+                })
+            },
+        )
         .map_err(|_| ())?
         .collect::<Result<_, _>>()
         .map_err(|_| ())
@@ -215,8 +313,8 @@ pub(crate) fn add(path: &Path, provider: CodingProvider, folder: Option<&Path>) 
         .map_err(|_| ())?;
     if updated == 0 {
         transaction.execute(
-            "INSERT INTO provider_accounts (provider, slot, root, connected, generation, failed)
-             SELECT ?1, MAX(slot) + 1, ?2, 1, 1, 0 FROM provider_accounts WHERE provider = ?1",
+            "INSERT INTO provider_accounts (provider, slot, root, connected, generation, reading)
+             SELECT ?1, MAX(slot) + 1, ?2, 1, 1, 'complete' FROM provider_accounts WHERE provider = ?1",
             params![provider, root],
         ).map_err(|_| ())?;
     }
@@ -257,21 +355,25 @@ fn record(
     account: &Account,
     reading: Option<Reading>,
 ) -> Result<(), ()> {
-    let failed = reading.as_ref().is_none_or(|value| value.partial);
+    let state = match &reading {
+        None => AccountReading::Failed,
+        Some(value) if value.partial => AccountReading::Partial,
+        Some(_) => AccountReading::Complete,
+    };
     let quota = reading
         .map(|value| serde_json::to_string(&value.quota))
         .transpose()
         .map_err(|_| ())?;
     open(path)?
         .execute(
-            "UPDATE provider_accounts SET quota_json = COALESCE(?4, quota_json), failed = ?5
+            "UPDATE provider_accounts SET quota_json = COALESCE(?4, quota_json), reading = ?5
          WHERE provider = ?1 AND slot = ?2 AND generation = ?3 AND connected = 1",
             params![
                 provider_storage_key(provider),
                 account.slot,
                 account.generation,
                 quota,
-                failed
+                state.storage_key()
             ],
         )
         .map_err(|_| ())?;
@@ -312,12 +414,13 @@ pub(super) fn refresh(
         })?;
     }
     attempt.remaining()?;
-    let summaries = list(path, provider).map_err(|_| RefreshFailure::SourceUnavailable)?;
+    let summaries = read_summaries(path, provider, true, 1, 0)
+        .map_err(|_| RefreshFailure::SourceUnavailable)?;
     let unavailable = Some(ProviderSnapshot::Unavailable {
         provider,
         quota_lanes: [],
     });
-    let Some(primary) = summaries.into_iter().find(|summary| summary.connected) else {
+    let Some(primary) = summaries.into_iter().next() else {
         return Ok(unavailable);
     };
     if primary.quota.is_none() {
@@ -330,13 +433,7 @@ pub(super) fn refresh(
             },
         );
     }
-    Ok(primary.quota.map(|quota| {
-        if primary.failed {
-            quota.transition_on_restore().0
-        } else {
-            quota
-        }
-    }))
+    Ok(primary.quota)
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -362,7 +459,13 @@ mod tests {
             let both = active_roots(&db, provider);
             assert_eq!(both.len(), 2);
             assert!(both.contains(&folder.canonicalize().unwrap()));
-            let summaries = list(&db, provider).unwrap();
+            let AccountPage::Available {
+                accounts: summaries,
+                ..
+            } = list(&db, provider, 0)
+            else {
+                panic!("accounts unavailable")
+            };
             assert_eq!(summaries.len(), 2);
             assert!(
                 !serde_json::to_string(&summaries)
@@ -411,14 +514,21 @@ mod tests {
             }],
         };
         let attempt = RefreshAttempt::test();
-        refresh(&db, provider, &attempt, |account, _| {
+        let panel = refresh(&db, provider, &attempt, |account, _| {
             Ok(Reading {
                 quota: quota(if account.slot == 1 { 80.0 } else { 40.0 }),
-                partial: false,
+                partial: account.slot == 1,
             })
         })
         .unwrap();
-        refresh(&db, provider, &attempt, |account, _| {
+        assert_eq!(panel, Some(quota(80.0)));
+        assert!(incomplete(&db, provider));
+        let AccountPage::Available { accounts, .. } = list(&db, provider, 0) else {
+            panic!("accounts unavailable")
+        };
+        assert_eq!(accounts[0].reading, AccountReading::Partial);
+        assert_eq!(accounts[0].quota, Some(quota(80.0)));
+        let panel = refresh(&db, provider, &attempt, |account, _| {
             if account.slot == 1 {
                 return Err(RefreshFailure::SourceUnavailable);
             }
@@ -428,10 +538,17 @@ mod tests {
             })
         })
         .unwrap();
-        let summaries = list(&db, provider).unwrap();
-        assert!(summaries[0].failed);
-        assert_eq!(summaries[0].quota, Some(quota(80.0)));
-        assert!(!summaries[1].failed);
+        let AccountPage::Available {
+            accounts: summaries,
+            ..
+        } = list(&db, provider, 0)
+        else {
+            panic!("accounts unavailable")
+        };
+        assert_eq!(summaries[0].reading, AccountReading::Failed);
+        assert_eq!(panel, Some(quota(80.0).transition_on_restore().0));
+        assert_eq!(summaries[0].quota, panel);
+        assert_eq!(summaries[1].reading, AccountReading::Complete);
         assert_eq!(summaries[1].quota, Some(quota(30.0)));
     }
 
@@ -456,5 +573,39 @@ mod tests {
                 quota_lanes: []
             })
         );
+    }
+
+    #[test]
+    fn settings_pages_keep_disconnected_accounts_and_read_failures_private() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("accounts.sqlite3");
+        let provider = CodingProvider::Codex;
+        assert!(matches!(list(&db, provider, 0), AccountPage::Unavailable));
+        crate::database::prepare(&db).unwrap();
+        for index in 0..8 {
+            let folder = temp.path().join(format!("config-{index}"));
+            fs::create_dir_all(folder.join("sessions")).unwrap();
+            add(&db, provider, Some(&folder)).unwrap();
+        }
+        set_connected(&db, provider, 9, false).unwrap();
+        let AccountPage::Available {
+            accounts,
+            has_more: true,
+        } = list(&db, provider, 0)
+        else {
+            panic!("first page")
+        };
+        assert_eq!(accounts.len(), 8);
+        assert_eq!(accounts[7].slot, 8);
+        let AccountPage::Available {
+            accounts,
+            has_more: false,
+        } = list(&db, provider, 1)
+        else {
+            panic!("second page")
+        };
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].slot, 9);
+        assert!(!accounts[0].connected);
     }
 }

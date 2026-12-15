@@ -135,11 +135,17 @@ export const macAccess = internalQuery({
     const now = Date.now();
     const macs = args.list
       ? await Promise.all(
-          devices.map(async ({ createdAt, _id, generation }) => {
-            const settings = await ctx.db
-              .query("deviceProviderSettings")
-              .withIndex("by_device_id", (q) => q.eq("deviceId", _id))
-              .unique();
+          devices.map(async ({ createdAt, _id, linked, generation }) => {
+            const [settings, upload] = await Promise.all([
+              ctx.db
+                .query("deviceProviderSettings")
+                .withIndex("by_device_id", (q) => q.eq("deviceId", _id))
+                .unique(),
+              ctx.db
+                .query("deviceUsageSync")
+                .withIndex("by_deviceId", (q) => q.eq("deviceId", _id))
+                .unique(),
+            ]);
             const reports = await Promise.all(
               (["codex", "claude"] as const)
                 .filter((provider) => settings?.[`${provider}Enabled`] !== false)
@@ -147,25 +153,36 @@ export const macAccess = internalQuery({
                   ctx.db
                     .query("usageBuckets")
                     .withIndex("by_device_id_and_provider_and_ranking_day", (q) =>
-                      q.eq("deviceId", _id).eq("provider", provider),
+                      q
+                        .eq("deviceId", _id)
+                        .eq("provider", provider)
+                        .eq("rankingDay", rankingDayAt(now)),
                     )
-                    .order("desc")
-                    .first(),
+                    .unique(),
                 ),
             );
-            const latest = Math.max(0, ...reports.map((report) => report?.syncedAt ?? 0));
+            const lastSyncedAt =
+              upload?.lastSyncedAt ??
+              (
+                await ctx.db
+                  .query("usageBuckets")
+                  .withIndex("by_deviceId_syncedAt", (q) => q.eq("deviceId", _id))
+                  .order("desc")
+                  .first()
+              )?.syncedAt;
             return {
               activatedAt: createdAt,
               current: _id === current._id,
               generation,
-              incomplete: reports.some(
-                (report) =>
-                  !report ||
-                  report.coverage === "partial" ||
-                  report.rankingDay !== rankingDayAt(now) ||
-                  report.observedAt < now - 5 * 60_000,
-              ),
-              lastSyncedAt: latest || null,
+              incomplete:
+                (linked === true && !settings) ||
+                reports.some(
+                  (report) =>
+                    !report ||
+                    report.coverage === "partial" ||
+                    report.observedAt < now - 5 * 60_000,
+                ),
+              lastSyncedAt: lastSyncedAt ?? null,
             };
           }),
         )

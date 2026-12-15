@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { macResultSchema } from "@touchgrass/contracts";
 
 import type {
   BootstrapPort,
@@ -40,7 +41,11 @@ function createTauriBootstrapAdapter(
         pairingCode,
         touchGrassId,
       });
-      return outcome.ok ? { ok: true, value: undefined } : outcome;
+      if (!outcome.ok) return outcome;
+      const result = macResultSchema.safeParse(outcome.value);
+      return result.success && result.data.kind === "connected"
+        ? { ok: true, value: undefined }
+        : { ok: false, fault: { code: "mac-connection-unavailable" } };
     },
     hide: async () => {
       const outcome = await closedInvoke(bindings, "hide_surface", "surface-unavailable");

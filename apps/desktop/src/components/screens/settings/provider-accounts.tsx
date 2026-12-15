@@ -15,29 +15,30 @@ function AccountQuota({ account }: { account: AccountSummary }) {
   const quota = account.quota;
   return (
     <div className="grid gap-0.5">
-      {account.failed ? <span>Data incomplete. Check the login and folder.</span> : null}
+      {account.reading === "failed" ? (
+        <span>Could not read the account. Check the login and folder.</span>
+      ) : null}
+      {account.reading === "partial" ? <span>Some account data is unavailable.</span> : null}
       {!quota || quota.availability === "unavailable" ? (
         <span>Quota unavailable</span>
       ) : (
-        <>
-          {account.failed || quota.availability === "stale" ? <span>Last known quota</span> : null}
-          {quota.quotaLanes.map((lane) => (
-            <span key={lane.label}>
-              {lane.label} ·{" "}
-              {lane.remaining == null ? "Unavailable" : `${Math.round(lane.remaining)}% left`}
-              {lane.resetAt ? ` · Reset ${new Date(lane.resetAt).toLocaleString()}` : null}
-            </span>
-          ))}
-        </>
+        quota.quotaLanes.map((lane) => (
+          <span key={lane.label}>
+            {lane.label} ·{" "}
+            {lane.remaining == null ? "Unavailable" : `${Math.round(lane.remaining)}% left`}
+            {lane.resetAt ? ` · Reset ${new Date(lane.resetAt).toLocaleString()}` : null}
+          </span>
+        ))
       )}
     </div>
   );
 }
 
 function AccountList({ displayName, provider }: ProviderProps) {
+  const [page, setPage] = useState(0);
   const accounts = useQuery({
-    queryKey: ["provider-accounts", provider],
-    queryFn: () => providerAccounts.read(provider),
+    queryKey: ["provider-accounts", provider, page],
+    queryFn: () => providerAccounts.read(provider, page),
     retry: false,
     refetchInterval: 5_000,
   });
@@ -46,8 +47,13 @@ function AccountList({ displayName, provider }: ProviderProps) {
       account
         ? providerAccounts.setConnected(provider, account.slot, !account.connected)
         : providerAccounts.add(provider),
-    onSuccess: () => accounts.refetch(),
+    onSuccess: (status) => (status === "saved" ? accounts.refetch() : undefined),
   });
+  const current = accounts.data?.status === "available" ? accounts.data : null;
+  function showPage(next: number) {
+    change.reset();
+    setPage(next);
+  }
 
   return (
     <div className="grid gap-3 px-4 pb-4 text-[11px] leading-4 text-sheet-muted">
@@ -56,8 +62,10 @@ function AccountList({ displayName, provider }: ProviderProps) {
         signed-in account. The panel shows the first connected account’s quota. Disconnecting keeps
         recorded usage and leaves the coding tool signed in.
       </p>
-      {accounts.isError ? <span role="alert">Could not read the accounts.</span> : null}
-      {accounts.data?.map((account) => {
+      {accounts.data?.status === "unavailable" || accounts.isError ? (
+        <span role="alert">Could not read the accounts.</span>
+      ) : null}
+      {current?.accounts.map((account) => {
         const action = account.connected ? "Disconnect" : "Reconnect";
         return (
           <div
@@ -84,6 +92,31 @@ function AccountList({ displayName, provider }: ProviderProps) {
           </div>
         );
       })}
+      {page > 0 || current?.hasMore ? (
+        <div className="flex items-center justify-between">
+          <Button
+            aria-label={`Previous ${displayName} accounts`}
+            type="button"
+            variant="ghost"
+            className="h-7 py-0 text-[11px]"
+            disabled={page === 0 || change.isPending}
+            onClick={() => showPage(page - 1)}
+          >
+            Previous
+          </Button>
+          <span aria-live="polite">Page {page + 1}</span>
+          <Button
+            aria-label={`Next ${displayName} accounts`}
+            type="button"
+            variant="ghost"
+            className="h-7 py-0 text-[11px]"
+            disabled={!current?.hasMore || change.isPending}
+            onClick={() => showPage(page + 1)}
+          >
+            Next
+          </Button>
+        </div>
+      ) : null}
       <Button
         className="h-7 justify-self-start py-0 text-[11px]"
         disabled={change.isPending}
@@ -93,7 +126,7 @@ function AccountList({ displayName, provider }: ProviderProps) {
       >
         Add {displayName} account…
       </Button>
-      {change.isError ? (
+      {change.data === "unavailable" || change.isError ? (
         <span role="alert">Could not change the account. Check the folder and try again.</span>
       ) : null}
     </div>

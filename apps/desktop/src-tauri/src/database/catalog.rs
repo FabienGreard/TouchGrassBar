@@ -240,6 +240,21 @@ pub(super) const KNOWN_OBJECT_DEFINITIONS: &[&str] = &[
         "parser_versionintegernotnull)"
     ),
     concat!(
+        "createtableclaude_usage_messages(",
+        "frame_keytextprimarykeynotnull,supersedes_frame_keytext,",
+        "message_keytextnotnull,daytextnotnull,observed_attextnotnull,",
+        "modeltextnotnull,input_tokensintegernotnull,",
+        "cache_creation_input_tokensintegernotnull,",
+        "cache_read_input_tokensintegernotnull,output_tokensintegernotnull,",
+        "cache_creation_5m_input_tokensinteger,",
+        "cache_creation_1h_input_tokensinteger,service_tiertext,",
+        "inference_geotext,speedtext,web_search_requestsinteger,",
+        "web_fetch_requestsinteger,code_execution_requestsinteger,",
+        "has_unknown_paid_server_toolintegernotnull,",
+        "observed_tokensintegernotnull,completeintegernotnull,",
+        "parser_versionintegernotnull,work_keytext)"
+    ),
+    concat!(
         "createtablecodex_account_usage_days(",
         "daytextprimarykeynotnull,tokensintegernotnull)"
     ),
@@ -438,7 +453,7 @@ pub(super) const KNOWN_OBJECT_DEFINITIONS: &[&str] = &[
         "roottextnotnullcheck((slot=1androot='')or(slot>1androotlike'/%')),",
         "connectedintegernotnullcheck(connectedin(0,1)),",
         "generationintegernotnullcheck(generation>=1),",
-        "quota_jsontext,failedintegernotnullcheck(failedin(0,1)),",
+        "quota_jsontext,readingtextnotnullcheck(readingin('complete','partial','failed')),",
         "primarykey(provider,slot))strict"
     ),
     concat!(
@@ -780,6 +795,7 @@ pub(super) const NULLABLE_COLUMNS: &[(&str, &[&str])] = &[
             "web_search_requests",
             "web_fetch_requests",
             "code_execution_requests",
+            "work_key",
         ],
     ),
     (
@@ -1129,7 +1145,7 @@ pub(super) const TABLE_CHECKS: &[(&str, &[&str])] = &[
             "check((slot=1androot='')or(slot>1androotlike'/%'))",
             "check(connectedin(0,1))",
             "check(generation>=1)",
-            "check(failedin(0,1))",
+            "check(readingin('complete','partial','failed'))",
         ],
     ),
     (
@@ -1353,6 +1369,7 @@ pub(super) const TABLE_COLUMNS: &[(&str, &[&str])] = &[
             "observed_tokens",
             "complete",
             "parser_version",
+            "work_key",
         ],
     ),
     (
@@ -1488,7 +1505,7 @@ pub(super) const TABLE_COLUMNS: &[(&str, &[&str])] = &[
             "connected",
             "generation",
             "quota_json",
-            "failed",
+            "reading",
         ],
     ),
     ("provider_settings", &["provider", "enabled"]),

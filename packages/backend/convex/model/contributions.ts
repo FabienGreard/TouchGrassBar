@@ -5,6 +5,7 @@ import type { MutationCtx } from "../_generated/server";
 import { assertRankingDay, providerValidator, rankingDayAt, subtractRankingDays } from "./values";
 
 export const contributionBatch = v.object({
+  completedTotal: v.optional(v.number()),
   provider: providerValidator,
   rankingDay: v.string(),
   entries: v.array(
@@ -24,13 +25,17 @@ export type ContributionBatch = Infer<typeof contributionBatch>;
 export async function mergeContributions(
   ctx: MutationCtx,
   device: Doc<"devices">,
-  { provider, rankingDay, entries }: ContributionBatch,
+  { provider, rankingDay, entries, completedTotal }: ContributionBatch,
   today: string,
 ) {
   assertRankingDay(rankingDay);
   const activation = rankingDayAt(device.createdAt);
-  const firstDay = device.generation === 1 ? subtractRankingDays(activation, 29) : activation;
-  if (rankingDay > today || rankingDay < firstDay) {
+  // On recovery day only the baseline-adjusted snapshot can separate old work.
+  const beforeWindow =
+    device.generation === 1
+      ? rankingDay < subtractRankingDays(activation, 29)
+      : rankingDay < activation || (rankingDay === activation && !device.linked);
+  if (rankingDay > today || beforeWindow) {
     throw new Error("Usage is outside this Mac's UTC window");
   }
   if (entries.length < 1 || entries.length > 256) {
@@ -40,6 +45,7 @@ export async function mergeContributions(
   const seen = new Set<string>();
   let accountDelta = 0;
   let localDelta = 0;
+  let retiredDelta = 0;
   for (const { account, key, tokens, superseded } of entries) {
     if (superseded && (provider !== "claude" || account || tokens !== 0)) {
       throw new Error("Invalid message replacement");
@@ -66,11 +72,22 @@ export async function mergeContributions(
     if (previous && previous.account !== account) throw new Error("Conflicting usage contribution");
     // Only an explicit supersession stores a zero. A later replay must
     // not add the old message again, even if its original upload was late.
-    if (previous?.tokens === 0) continue;
+    if (previous?.tokens === 0) {
+      const known = previous.retiredTokens ?? 0;
+      if (tokens > known) {
+        retiredDelta += tokens - known;
+        await ctx.db.patch(previous._id, { retiredTokens: tokens });
+      }
+      continue;
+    }
     const delta = tokens - (previous?.tokens ?? 0);
     if (!superseded && delta <= 0) continue;
     if (previous) {
-      await ctx.db.patch(previous._id, { tokens });
+      if (superseded) retiredDelta += previous.tokens;
+      await ctx.db.patch(previous._id, {
+        tokens,
+        retiredTokens: superseded ? previous.tokens : undefined,
+      });
     } else {
       await ctx.db.insert("usageContributions", {
         tokenmaxxerId,
@@ -87,5 +104,27 @@ export async function mergeContributions(
       throw new Error("Daily usage exceeds the safe integer range");
     }
   }
-  return accountDelta === 0 && localDelta === 0 ? null : { accountDelta, localDelta };
+  if (completedTotal !== undefined) {
+    if (
+      provider !== "claude" ||
+      entries.some((entry) => entry.account) ||
+      !Number.isSafeInteger(completedTotal) ||
+      completedTotal < 0
+    ) {
+      throw new Error("Invalid completed Claude total");
+    }
+    const bucket = await ctx.db
+      .query("usageBuckets")
+      .withIndex("by_device_id_and_provider_and_ranking_day", (q) =>
+        q.eq("deviceId", device._id).eq("provider", provider).eq("rankingDay", rankingDay),
+      )
+      .unique();
+    if (bucket && !bucket.keyed && bucket.observedTokens === completedTotal) {
+      await ctx.db.patch(bucket._id, { keyed: true });
+      return { accountDelta, localDelta, retiredDelta };
+    }
+  }
+  return accountDelta === 0 && localDelta === 0 && retiredDelta === 0
+    ? null
+    : { accountDelta, localDelta, retiredDelta };
 }

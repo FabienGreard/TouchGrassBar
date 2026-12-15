@@ -698,6 +698,8 @@ pub(crate) enum MacOperation {
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum MacResult {
+    Connected,
+    Unavailable,
     Pair {
         #[schemars(regex(
             pattern = "^[23456789ABCDEFGHJKMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz]{24}$"
@@ -2670,7 +2672,10 @@ mod tests {
         let MacResult::Pair { pairing_code } = fixture
             .coordinator
             .manage_macs(auth, MacOperation::Pair)
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected a pairing code");
+        };
         assert_eq!(pairing_code.len(), 24);
         for boundary in fixture.public_boundaries() {
             assert!(!boundary.contains(&pairing_code));

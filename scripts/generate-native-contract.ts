@@ -32,6 +32,7 @@ type NativeContractExport = {
   panelAddTokenmaxxerEvent: string;
   macResultSchema: JsonSchema;
   providerAccountsSchema: JsonSchema;
+  providerAccountChangeSchema: JsonSchema;
   refreshReceiptSchema: JsonSchema;
   revisionNoticeEvent: string;
   revisionNoticeSchema: JsonSchema;
@@ -129,7 +130,6 @@ function render(node: JsonSchema, fieldName = ""): string {
     return `z.union([${node.anyOf.map((variant) => render(variant)).join(", ")}])`;
   }
   if (node.oneOf) {
-    if (node.oneOf.length === 1) return render(node.oneOf[0]!, fieldName);
     const nonNull = node.oneOf.filter((variant) => variant.type !== "null");
     if (nonNull.length === 1 && nonNull.length !== node.oneOf.length)
       return `${render(nonNull[0]!, fieldName)}.nullable()`;
@@ -258,6 +258,7 @@ export const doomerboardViewSchema = ${render(pinContractVersion(doomerboardView
 export const sanitizedDesktopStateSchema = ${render({ ...schema, properties: { ...schema.properties, contractVersion: { const: contract.contractVersion } } })};
 export const macResultSchema = ${render(contract.macResultSchema)};
 export const providerAccountsSchema = ${render(contract.providerAccountsSchema)};
+export const providerAccountChangeSchema = ${render(contract.providerAccountChangeSchema)};
 export const refreshReceiptSchema = ${render(refreshReceiptSchema)};
 export const revisionNoticeSchema = ${render(revisionNoticeSchema)};
 export const settingsNavigationRequestSchema = ${render(settingsNavigationSchema)};

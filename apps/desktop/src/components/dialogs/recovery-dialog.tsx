@@ -7,7 +7,7 @@ import {
   DialogTitle,
   Input,
 } from "@touchgrass/ui";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import {
   focusAndSelectRecoveryInput,
@@ -57,6 +57,10 @@ function RecoveryDialog({
   const reviewing = !connect && (step === "review" || submitting);
   const normalizedId = normalizeTouchGrassId(touchGrassId);
   const ready = Boolean(credential.trim()) && (!connect || Boolean(normalizedId));
+
+  useEffect(() => {
+    if (step === "failed") focusAndSelectRecoveryInput(credentialInput.current);
+  }, [step]);
 
   function close() {
     setTouchGrassId("");
@@ -176,7 +180,9 @@ function RecoveryDialog({
                   {connect ? "Pairing code" : "Recovery Key"}
                 </label>
                 <Input
-                  aria-describedby={`${credentialInputId}-help`}
+                  aria-describedby={
+                    step === "failed" ? `${credentialInputId}-error` : `${credentialInputId}-help`
+                  }
                   autoComplete="off"
                   autoFocus={credential.length > 0}
                   disabled={submitting}
@@ -251,7 +257,11 @@ function RecoveryDialog({
                 </Button>
               ) : null}
               {step === "failed" ? (
-                <p className="m-0 font-semibold" role={connect ? "status" : "alert"}>
+                <p
+                  className="m-0 font-semibold"
+                  id={`${credentialInputId}-error`}
+                  role={connect ? "status" : "alert"}
+                >
                   {connect
                     ? "Could not add this Mac. Check the ID and code. Pairing codes expire after five minutes."
                     : "Could not connect this Mac. Check the key and ID, then try again."}

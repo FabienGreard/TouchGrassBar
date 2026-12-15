@@ -829,9 +829,21 @@ const definitions: FixtureDefinition[] = [
   },
   {
     tag: "v0.2.0",
+    sourceCommit: "bc3d44e9848ff5aecc9d54bf86c861665ab3fda2",
+    releaseStatus: "official",
+    revision: "371",
+    lifecycleVersion: 5,
+    updateStateVersion: 3,
+    codexUsageIndexVersion: 11,
+    hasClaudeUsageIndex: true,
+    hasTopModelUsage: true,
+    hasExplicitVersions: true,
+  },
+  {
+    tag: "v0.2.1",
     sourceCommit: "candidate",
     releaseStatus: "candidate",
-    revision: "371",
+    revision: "372",
     lifecycleVersion: 6,
     updateStateVersion: 3,
     codexUsageIndexVersion: 12,
@@ -1097,11 +1109,11 @@ function createLifecycleSchema(database: Database, definition: FixtureDefinition
         connected INTEGER NOT NULL CHECK (connected IN (0, 1)),
         generation INTEGER NOT NULL CHECK (generation >= 1),
         quota_json TEXT,
-        failed INTEGER NOT NULL CHECK (failed IN (0, 1)),
+        reading TEXT NOT NULL CHECK (reading IN ('complete', 'partial', 'failed')),
         PRIMARY KEY (provider, slot)
       ) STRICT;
-      INSERT INTO provider_accounts (provider, slot, root, connected, generation, failed)
-      VALUES ('codex', 1, '', 1, 1, 0), ('claude', 1, '', 1, 1, 0);
+      INSERT INTO provider_accounts (provider, slot, root, connected, generation, reading)
+      VALUES ('codex', 1, '', 1, 1, 'complete'), ('claude', 1, '', 1, 1, 'complete');
     `);
   }
   database.exec(`PRAGMA user_version = ${definition.lifecycleVersion}`);
@@ -1504,6 +1516,9 @@ function createClaudeUsageSchema(database: Database, definition: FixtureDefiniti
   const schemaVersion = claudeUsageVersion(definition);
   if (schemaVersion === null) {
     throw new Error("Claude usage schema is not available for this fixture.");
+  }
+  if (schemaVersion === 8) {
+    database.exec("ALTER TABLE claude_usage_messages ADD COLUMN work_key TEXT");
   }
   setModuleVersion(database, "claude-usage-index", schemaVersion);
 

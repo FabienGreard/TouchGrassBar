@@ -3,13 +3,21 @@ import { useEffect, useId } from "react";
 
 import { useCopyText } from "@/components/use-copy-text";
 
-export function PairingCode({ code, hide }: { code: string; hide: () => void }) {
+export function PairingCode({
+  code,
+  onExpire,
+  onHide,
+}: {
+  code: string;
+  onExpire: () => void;
+  onHide: () => void;
+}) {
   const helpId = useId();
   const { copyStatus, copyText } = useCopyText(code);
   useEffect(() => {
-    const timer = window.setTimeout(hide, 5 * 60_000);
+    const timer = window.setTimeout(onExpire, 5 * 60_000);
     return () => window.clearTimeout(timer);
-  }, [code, hide]);
+  }, [code, onExpire]);
 
   return (
     <div className="grid gap-2 rounded-[12px] border border-sheet-line p-3 text-[10px] leading-4">
@@ -36,15 +44,17 @@ export function PairingCode({ code, hide }: { code: string; hide: () => void }) 
           type="button"
           variant="ghost"
         >
-          {copyStatus === "copied"
-            ? "Copied"
-            : copyStatus === "unavailable"
-              ? "Copy unavailable"
-              : "Copy"}
+          <span aria-live="polite">
+            {copyStatus === "copied"
+              ? "Copied"
+              : copyStatus === "unavailable"
+                ? "Copy unavailable"
+                : "Copy"}
+          </span>
         </Button>
         <Button
           aria-label="Hide pairing code"
-          onClick={hide}
+          onClick={onHide}
           size="quiet"
           type="button"
           variant="ghost"

@@ -750,7 +750,8 @@ fn verify_usage_indexes(connection: &Connection) -> Result<(), DatabaseOpenError
             "claude-usage-values",
             "SELECT EXISTS(
                SELECT 1 FROM claude_usage_messages
-               WHERE strftime('%Y-%m-%d', day, '+0 days') IS NULL
+               WHERE (work_key IS NOT NULL AND (length(work_key) != 64 OR work_key GLOB '*[^0-9a-f]*'))
+                  OR strftime('%Y-%m-%d', day, '+0 days') IS NULL
                   OR strftime('%Y-%m-%d', day, '+0 days') != day
                   OR length(day) != 10
                   OR input_tokens < 0 OR cache_creation_input_tokens < 0

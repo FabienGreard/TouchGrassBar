@@ -2,6 +2,7 @@ import type { GenericId } from "convex/values";
 
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { trustedDevices } from "./profile";
 import { doomerboard, doomerboardKey } from "./doomerboard";
 import {
   SCOPES,
@@ -189,26 +190,30 @@ export async function recomputeScores(
   if (!tokenmaxxer) {
     throw new Error("Tokenmaxxer no longer exists");
   }
-  const deviceIds = tokenmaxxer.activeDeviceId
-    ? [tokenmaxxer.activeDeviceId, ...(tokenmaxxer.linkedDeviceIds ?? [])]
-    : [];
+  const devices = await trustedDevices(ctx, tokenmaxxer);
   const settings = await Promise.all(
-    deviceIds.map((deviceId) =>
-      ctx.db
+    devices.map(async (device) => ({
+      linked: device.linked,
+      setting: await ctx.db
         .query("deviceProviderSettings")
-        .withIndex("by_device_id", (q) => q.eq("deviceId", deviceId))
+        .withIndex("by_device_id", (q) => q.eq("deviceId", device._id))
         .unique(),
-    ),
+    })),
   );
-  if (settings.some((row) => row && row.tokenmaxxerId !== tokenmaxxer._id)) {
-    throw new Error("provider settings owner is invalid");
+  const enabledProviders = new Set<string>();
+  for (const { linked, setting } of settings) {
+    // Only the original Mac can use the default settings from older versions.
+    if (linked && !setting) continue;
+    if (setting && setting.tokenmaxxerId !== tokenmaxxerId) {
+      throw new Error("provider settings owner is invalid");
+    }
+    if (setting?.codexEnabled !== false) enabledProviders.add("codex");
+    if (setting?.claudeEnabled !== false) enabledProviders.add("claude");
   }
-  const enabledProviders = new Set(
-    (["codex", "claude"] as const).filter(
-      (provider) =>
-        settings.length === 0 || settings.some((row) => !row || row[`${provider}Enabled`]),
-    ),
-  );
+  if (devices.length === 0) {
+    enabledProviders.add("codex");
+    enabledProviders.add("claude");
+  }
   const fromDay = subtractRankingDays(asOfDay, MAX_DAYS_PER_PROVIDER - 1);
   const dailyRows = (
     await Promise.all(

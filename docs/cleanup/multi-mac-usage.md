@@ -2,7 +2,7 @@
 
 - **Status:** rehearsed
 - **Owner issue:** [#117](https://github.com/FabienGreard/TouchGrassBar/issues/117)
-- **Implementation:** [commit b343fcf9](https://github.com/FabienGreard/TouchGrassBar/commit/b343fcf99ab14c3f16e6201703df736b9605fa50) (local candidate)
+- **Implementation:** [commit b343fcf9](https://github.com/FabienGreard/TouchGrassBar/commit/b343fcf99ab14c3f16e6201703df736b9605fa50) and [review fixes 96308b0b](https://github.com/FabienGreard/TouchGrassBar/commit/96308b0b05a268bc81436884c2bb44a5a530c5e0) (local candidates)
 
 ## Scope
 
@@ -12,8 +12,8 @@ rehearsal. No cloud deployment or app release has authorization here.
 SQLite format 10 adds the default provider accounts in lifecycle version 6.
 Codex index 12 and Claude index 8 store private Usage Contributions. The
 parser versions are 27 and 17 respectively. Convex adds device links, `recoveryKeys`,
-`usageContributions`, optional pairing and usage fields, and a daily bucket
-index that separates paired Macs from recovery segments. Existing Profiles
+`deviceUsageSync`, `usageContributions`, optional pairing and usage fields,
+and a daily bucket index that separates paired Macs from recovery segments. Existing Profiles
 and snapshots need no server backfill.
 
 ## Execution plan
@@ -29,16 +29,20 @@ and snapshots need no server backfill.
 
 ## Verification
 
-On 2026-12-15, all 62 release fixtures passed local validation. The native
-upgrade and reopen suite passed. A waiting upload from version 0.1.3 survived
+On 2026-12-15, all 63 database fixtures passed local validation. The native
+upgrade and reopen suite passed for the tagged 0.2.0 database and the
+0.2.1 candidate. A waiting upload from version 0.1.3 survived
 the upgrade and 65 offline days. Simulated paired Macs produced 140 tokens
 per provider for shared and distinct usage. In both reconnect orders the
-total increased to 190 once. The 1-, 7- and 30-day scores matched. All 63
+total increased to 190 once. The 1-, 7- and 30-day scores matched. All 66
 backend sync tests passed. Release verification on two Macs remains open.
 
-The #64 integration uses distinct generations, stores the connected device
-references on the Profile and changes the Recovery Key when the owner forgets
-a Mac. The earlier rehearsal applies to the #117 commit above.
+The [#64 integration](https://github.com/FabienGreard/TouchGrassBar/commit/4192f44a)
+uses distinct generations, stores the connected device references on the
+Profile and changes the Recovery Key when the owner forgets a Mac. The
+integrated checkout passed all 63 fixture checks and all 66 backend sync
+tests. Native tests verified the difference between pairing and recovery
+after restart and after upgrade from the 0.2.0 database.
 
 ## Recovery
 

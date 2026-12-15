@@ -70,12 +70,15 @@ test("Connected Macs shows upload coverage and creates a separate pairing code",
   expect(access.forgetMac).not.toHaveBeenCalled();
 });
 
-test("pairing instructions explain the one-use code and allow immediate hiding", () => {
+test("pairing instructions explain the one-use code and restore focus after hiding", () => {
   const access = settings("X".repeat(24));
   expect(screen.getByText(/within five minutes/)).toBeDefined();
   expect(screen.getByLabelText("Pairing code")).toBeDefined();
-  fireEvent.click(screen.getByRole("button", { name: "Hide pairing code" }));
+  const hide = screen.getByRole("button", { name: "Hide pairing code" });
+  hide.focus();
+  fireEvent.click(hide);
   expect(access.hideCode).toHaveBeenCalledOnce();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "New code" }));
 });
 
 test("a Mac can only forget another Mac after confirmation", async () => {

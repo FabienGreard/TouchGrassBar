@@ -27,11 +27,13 @@ function ConnectedMacs({ access }: { access: ProfileAccess }) {
   const [target, setTarget] = useState<TrustedMac | "replace" | null>(null);
   const [status, setStatus] = useState<"idle" | "saving" | "failed" | "saved">("idle");
   const opener = useRef<HTMLButtonElement>(null);
+  const pairingButton = useRef<HTMLButtonElement>(null);
   const statusText = useRef<HTMLParagraphElement>(null);
   const saving = status === "saving";
   const replacing = target === "replace";
 
   async function createPairingCode() {
+    if (pairing === "creating") return;
     setPairing("creating");
     const created = await access.createPairingCode();
     setPairing(created ? "idle" : "failed");
@@ -68,8 +70,10 @@ function ConnectedMacs({ access }: { access: ProfileAccess }) {
             Refresh list
           </Button>
           <Button
+            ref={pairingButton}
             onClick={() => void createPairingCode()}
-            disabled={pairing === "creating"}
+            aria-disabled={pairing === "creating"}
+            aria-expanded={Boolean(access.pairingCode)}
             type="button"
           >
             {pairing === "creating"
@@ -80,7 +84,16 @@ function ConnectedMacs({ access }: { access: ProfileAccess }) {
           </Button>
         </div>
       </div>
-      {access.pairingCode ? <PairingCode code={access.pairingCode} hide={access.hideCode} /> : null}
+      {access.pairingCode ? (
+        <PairingCode
+          code={access.pairingCode}
+          onExpire={access.hideCode}
+          onHide={() => {
+            access.hideCode();
+            pairingButton.current?.focus();
+          }}
+        />
+      ) : null}
       {pairing === "failed" ? (
         <p className="m-0 text-[10px]" role="alert">
           Could not create a pairing code. Check your connection and try again.

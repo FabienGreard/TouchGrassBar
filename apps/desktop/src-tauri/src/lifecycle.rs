@@ -414,11 +414,11 @@ impl SqliteLifecycleStore {
                        connected INTEGER NOT NULL CHECK (connected IN (0, 1)),
                        generation INTEGER NOT NULL CHECK (generation >= 1),
                        quota_json TEXT,
-                       failed INTEGER NOT NULL CHECK (failed IN (0, 1)),
+                       reading TEXT NOT NULL CHECK (reading IN ('complete', 'partial', 'failed')),
                        PRIMARY KEY (provider, slot)
                      ) STRICT;
-                     INSERT INTO provider_accounts (provider, slot, root, connected, generation, failed)
-                     VALUES ('codex', 1, '', 1, 1, 0), ('claude', 1, '', 1, 1, 0);
+                     INSERT INTO provider_accounts (provider, slot, root, connected, generation, reading)
+                     VALUES ('codex', 1, '', 1, 1, 'complete'), ('claude', 1, '', 1, 1, 'complete');
                      UPDATE touchgrassbar_schema_versions SET version = 6 WHERE module = 'desktop-lifecycle';
                      COMMIT;",
                 )
@@ -638,14 +638,15 @@ impl SqliteLifecycleStore {
                      profile_provisioning = 'ready',
                      public_participation_authorized = 1,
                      profile_retry_pending = 0,
-                     backfill_window_days = NULL,
+                     backfill_window_days = ?3,
                      display_name = ?1,
                      touch_grass_id = ?2,
                      recovery_disclosure_pending = 0
-                 WHERE singleton = 1 AND (bootstrap_completed = 0 OR ?3)",
+                 WHERE singleton = 1 AND (bootstrap_completed = 0 OR ?4)",
                 params![
                     display_name,
                     touch_grass_id,
+                    (activation == ProfileActivation::Pair).then_some(PUBLIC_BACKFILL_WINDOW_DAYS),
                     activation == ProfileActivation::Recover,
                 ],
             )
@@ -1120,7 +1121,7 @@ mod tests {
     }
 
     #[test]
-    fn pairing_keeps_the_profile_after_restart_without_history_backfill() {
+    fn pairing_keeps_history_authorization_after_restart_until_recovery() {
         let database = TestDatabase::new();
         let lifecycle = DesktopLifecycle::open_with_detector(&database.0, detector()).unwrap();
         lifecycle
@@ -1129,7 +1130,7 @@ mod tests {
         drop(lifecycle);
 
         let restart = DesktopLifecycle::open_with_detector(&database.0, detector()).unwrap();
-        assert_eq!(restart.record().unwrap().backfill_window_days, None);
+        assert_eq!(restart.record().unwrap().backfill_window_days, Some(30));
         assert!(
             restart
                 .activate_existing_profile("Other", "TG-BCD345", ProfileActivation::Pair)
@@ -1137,6 +1138,17 @@ mod tests {
         );
         assert!(restart.complete_bootstrap("Other").is_err());
         assert_eq!(restart.ready_touch_grass_id().as_deref(), Some("TG-ABC234"));
+
+        restart
+            .activate_existing_profile("Fabien", "TG-ABC234", ProfileActivation::Recover)
+            .unwrap();
+        drop(restart);
+        let recovered = DesktopLifecycle::open_with_detector(&database.0, detector()).unwrap();
+        assert_eq!(recovered.record().unwrap().backfill_window_days, None);
+        assert_eq!(
+            recovered.ready_touch_grass_id().as_deref(),
+            Some("TG-ABC234")
+        );
     }
 
     #[test]
@@ -1350,6 +1362,29 @@ mod tests {
             .find(|provider| provider.provider == CodingProvider::Claude)
             .unwrap();
         assert!(!claude.enabled);
+    }
+
+    #[test]
+    fn provider_account_upgrade_keeps_history_disabled_after_recovery() {
+        let database = TestDatabase::new();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/releases/v0.2.0/touchgrassbar.sqlite3");
+        fs::copy(fixture, &database.0).unwrap();
+        // Recovery in v0.2.0 cleared the history authorization.
+        let connection = Connection::open(&database.0).unwrap();
+        assert_eq!(lifecycle_schema_version(&connection).unwrap(), Some(5));
+        assert_eq!(
+            connection.execute(
+                "UPDATE lifecycle_state SET backfill_window_days = NULL WHERE profile_provisioning = 'ready'",
+                [],
+            ).unwrap(),
+            1,
+        );
+        drop(connection);
+
+        let lifecycle = DesktopLifecycle::open_with_detector(&database.0, detector()).unwrap();
+        assert!(lifecycle.bootstrap_completion_ready());
+        assert_eq!(lifecycle.record().unwrap().backfill_window_days, None);
     }
 
     #[test]

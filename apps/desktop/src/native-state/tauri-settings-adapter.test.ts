@@ -62,6 +62,24 @@ describe("Tauri Settings adapter", () => {
     expect(invoke).toHaveBeenCalledWith("replace_recovery_key", undefined);
   });
 
+  test("contains native faults when the Mac list or pairing is unavailable", async () => {
+    const invoke = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("private native detail"))
+      .mockResolvedValueOnce({ kind: "unavailable" });
+    const adapter = createTauriSettingsAdapter({ invoke, listen: vi.fn() });
+    expect(await adapter.listProfileMacs()).toEqual({
+      ok: false,
+      fault: { code: "profile-macs-unavailable" },
+    });
+    expect(await adapter.createPairingCode()).toEqual({
+      ok: false,
+      fault: { code: "mac-settings-unavailable" },
+    });
+    expect(invoke).toHaveBeenCalledWith("list_profile_macs", undefined);
+    expect(invoke).toHaveBeenCalledWith("manage_macs", { operation: { kind: "pair" } });
+  });
+
   test("opens only the fixed native Login Items action and contains its failures", async () => {
     const invoke = vi.fn(async () => undefined);
     const adapter = createTauriSettingsAdapter({ invoke, listen: vi.fn() });

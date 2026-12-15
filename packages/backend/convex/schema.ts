@@ -72,6 +72,11 @@ export default defineSchema({
     usageBackfillCompletedAt: v.optional(v.union(v.number(), v.null())),
   }).index("by_tokenmaxxer_id", ["tokenmaxxerId"]),
 
+  deviceUsageSync: defineTable({
+    deviceId: v.id("devices"),
+    lastSyncedAt: v.number(),
+  }).index("by_deviceId", ["deviceId"]),
+
   diagnosticReporters: defineTable({
     tokenmaxxerId: v.id("tokenmaxxers"),
     deviceId: v.id("devices"),
@@ -123,6 +128,7 @@ export default defineSchema({
     .index("by_tokenmaxxer_id", ["tokenmaxxerId"]),
 
   usageBuckets: defineTable({
+    keyed: v.optional(v.literal(true)),
     linked: v.optional(v.literal(true)),
     deviceId: v.id("devices"),
     tokenmaxxerId: v.id("tokenmaxxers"),
@@ -140,13 +146,14 @@ export default defineSchema({
     observedAt: v.number(),
     syncedAt: v.number(),
   })
-    .index("by_device_id", ["deviceId"])
+    .index("by_deviceId_syncedAt", ["deviceId", "syncedAt"])
     .index("by_device_id_and_provider_and_ranking_day", ["deviceId", "provider", "rankingDay"])
-    .index("by_tokenmaxxerId_provider_rankingDay_linked_observedTokens", [
+    .index("by_tokenmaxxerId_provider_rankingDay_linked_keyed_observedTokens", [
       "tokenmaxxerId",
       "provider",
       "rankingDay",
       "linked",
+      "keyed",
       "observedTokens",
     ]),
 
@@ -185,6 +192,7 @@ export default defineSchema({
   }).index("by_device_id", ["deviceId"]),
 
   usageContributions: defineTable({
+    retiredTokens: v.optional(v.number()),
     tokenmaxxerId: v.id("tokenmaxxers"),
     provider,
     rankingDay: v.string(),
@@ -199,6 +207,7 @@ export default defineSchema({
   ]),
 
   userDailyUsage: defineTable({
+    retiredTokens: v.optional(v.number()),
     accountTokens: v.optional(v.number()),
     localTokens: v.optional(v.number()),
     tokenmaxxerId: v.id("tokenmaxxers"),
