@@ -45,6 +45,7 @@ function port(): SettingsPort & {
   let clearRecovery = ignoreRecoveryClear;
   return {
     clearRecovery: () => clearRecovery(),
+    manageMacs: vi.fn(),
     hide: vi.fn(async () => ({ ok: true as const, value: undefined })),
     openLoginItemsSettings: vi.fn(async () => ({ ok: true as const, value: undefined })),
     navigate: (payload) => navigate(payload),
@@ -715,4 +716,23 @@ describe("Settings delivery", () => {
       },
     });
   });
+});
+
+test("Mac pairing requires Profile settings and clears the code when the window closes", async () => {
+  const native = port();
+  const code = "X".repeat(24);
+  native.manageMacs = vi.fn(async () => ({
+    ok: true as const,
+    value: { kind: "pair" as const, pairingCode: code },
+  }));
+  const delivery = createSettingsDelivery(native);
+  await delivery.activate();
+  expect(await delivery.manageMacs({ kind: "pair" })).toBeNull();
+  expect(native.manageMacs).not.toHaveBeenCalled();
+  delivery.selectSection("profile");
+  await delivery.manageMacs({ kind: "pair" });
+  expect(native.manageMacs).toHaveBeenCalledWith({ kind: "pair" });
+  expect(delivery.getSnapshot().pairingCode).toBe(code);
+  native.clearRecovery();
+  expect(delivery.getSnapshot().pairingCode).toBeNull();
 });

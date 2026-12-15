@@ -19,12 +19,12 @@ use crate::{
     updater,
 };
 
-const CURRENT_DATABASE_FORMAT: i64 = 9;
+const CURRENT_DATABASE_FORMAT: i64 = 10;
 const CURRENT_MODULE_VERSIONS: &[(&str, i64)] = &[
-    ("claude-usage-index", 7),
-    ("codex-usage-index", 11),
+    ("claude-usage-index", 8),
+    ("codex-usage-index", 12),
     ("database-coordinator", 1),
-    ("desktop-lifecycle", 5),
+    ("desktop-lifecycle", 6),
     ("sanitized-desktop-state", 7),
     ("update-state", 3),
 ];
@@ -42,14 +42,17 @@ const CURRENT_TABLES: &[&str] = &[
     "codex_usage_file_model_days",
     "codex_usage_file_model_hours",
     "codex_usage_file_turns",
+    "codex_usage_file_work",
     "codex_usage_files",
     "codex_usage_index_meta",
     "codex_usage_token_snapshots",
     "lifecycle_state",
+    "provider_accounts",
     "provider_settings",
     "sanitized_desktop_state",
     "touchgrassbar_schema_versions",
     "touchgrassbar_update_state_v3",
+    "usage_contributions",
     "usage_sync_correction_lineage",
     "usage_sync_daily_aggregates",
     "usage_sync_generation_activations",
@@ -334,10 +337,10 @@ fn every_release_fixture_upgrades_and_reopens_without_loss() {
 
 fn source_requires_upgrade(source: &SourceSchema) -> bool {
     source.database_format != CURRENT_DATABASE_FORMAT
-        || source.lifecycle != 5
+        || source.lifecycle != 6
         || source.sanitized_desktop_state != 7
-        || source.codex_usage_index != 11
-        || source.claude_usage_index != Some(7)
+        || source.codex_usage_index != 12
+        || source.claude_usage_index != Some(8)
         || source.update_state != 3
         || source.database_coordinator != Some(1)
 }

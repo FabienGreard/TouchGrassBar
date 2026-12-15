@@ -1,6 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { SETTINGS_NAVIGATION_EVENT, SETTINGS_RECOVERY_CLEAR_EVENT } from "@touchgrass/contracts";
+import {
+  macResultSchema,
+  SETTINGS_NAVIGATION_EVENT,
+  SETTINGS_RECOVERY_CLEAR_EVENT,
+} from "@touchgrass/contracts";
 
 import type {
   SettingsPort,
@@ -37,6 +41,17 @@ function createTauriSettingsAdapter(
   bindings: TauriSettingsBindings = defaultBindings,
 ): SettingsPort {
   return {
+    manageMacs: async (operation) => {
+      const outcome = await closedInvoke(bindings, "manage_macs", "mac-settings-unavailable", {
+        operation,
+      });
+      if (!outcome.ok) return outcome;
+      const result = macResultSchema.safeParse(outcome.value);
+      if (!result.success || result.data.kind !== operation.kind) {
+        return { fault: { code: "mac-settings-unavailable" }, ok: false };
+      }
+      return { ok: true, value: result.data };
+    },
     openLoginItemsSettings: async () => {
       const outcome = await closedInvoke(
         bindings,

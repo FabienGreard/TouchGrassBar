@@ -515,6 +515,7 @@ fn verify_lifecycle(
                AND SUM(provider = 'codex') = 1
                AND SUM(provider = 'claude') = 1
                AND SUM(enabled NOT IN (0, 1)) = 0
+               AND (SELECT COUNT(*) FROM provider_accounts WHERE slot = 1) = 2
              FROM provider_settings",
             [],
             |row| row.get::<_, bool>(0),
@@ -658,6 +659,18 @@ fn verify_usage_indexes(connection: &Connection) -> Result<(), DatabaseOpenError
         });
     }
     for (invariant, query) in [
+        (
+            "usage-contribution-values",
+            "SELECT EXISTS(
+               SELECT 1 FROM usage_contributions
+               WHERE strftime('%Y-%m-%d', day, '+0 days') IS NOT day OR length(day) != 10
+                  OR key GLOB '*[^0-9a-f]*' OR (provider = 'claude' AND account = 1)
+             ) OR EXISTS(
+               SELECT 1 FROM codex_usage_file_work
+               WHERE strftime('%Y-%m-%d', day, '+0 days') IS NOT day OR length(day) != 10
+                  OR length(key) != 64 OR key GLOB '*[^0-9a-f]*' OR tokens < 0
+             )",
+        ),
         (
             "codex-usage-values",
             "SELECT EXISTS(

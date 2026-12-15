@@ -17,19 +17,26 @@ pub(super) fn current_pricing_basis() -> Option<&'static str> {
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::Duration as StdDuration,
 };
 
 use serde::Deserialize;
+use zeroize::Zeroizing;
+
+#[cfg(test)]
+use self::usage::merge_cached_account_usage;
+use super::accounts::{self, Account, Reading};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 use self::usage::{
     AccountUsageObservation, CachedAccountUsageObservation, load_cached_account_usage,
-    merge_cached_account_usage, parse_account_usage, project_usage_periods_with_account_time,
-    scan_local_usage, store_cached_account_usage,
+    parse_account_usage, project_usage_periods_with_account_time, scan_local_usage,
+    store_account_usage,
 };
 use super::{BoundedUnknownFields, ProviderObservation, ProviderObservationAdapter};
 use crate::daily_usage_aggregate::preserve_best_known_costs;
@@ -564,19 +571,51 @@ fn debug_observation(observation: &CodexQuotaObservation) {
 #[cfg(not(debug_assertions))]
 fn debug_observation(_observation: &CodexQuotaObservation) {}
 
+// Decode only the account identifier. Credentials never enter the cache or IPC.
+fn account_id(home: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Identity {
+        tokens: AccountTokens,
+    }
+    #[derive(Deserialize)]
+    struct AccountTokens {
+        account_id: String,
+    }
+    const LIMIT: u64 = 256 * 1024;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(home.join("auth.json"))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buffer = Zeroizing::new(Vec::new());
+    file.take(LIMIT + 1).read_to_end(&mut buffer).ok()?;
+    if buffer.len() as u64 > LIMIT {
+        return None;
+    }
+    let id = serde_json::from_slice::<Identity>(&buffer)
+        .ok()?
+        .tokens
+        .account_id;
+    (!id.is_empty() && id.len() <= 256 && id.bytes().all(|byte| byte.is_ascii_graphic()))
+        .then_some(id)
+}
+
+struct AccountSession {
+    generation: i64,
+    identity: Option<String>,
+    last_usage: Option<OffsetDateTime>,
+    server: CodexAppServerSession,
+}
+
 pub(crate) struct CodexProviderObservationAdapter {
     clock: Arc<dyn Clock>,
     database_path: Option<PathBuf>,
     processes: ProviderProcessSupervisor,
-    session: Mutex<Option<CodexAppServerSession>>,
+    sessions: Mutex<BTreeMap<u32, AccountSession>>,
     refresh_trigger: Mutex<Option<RefreshTrigger>>,
-}
-
-trait AccountUsageReader {
-    fn read_account_usage(
-        &mut self,
-        attempt: &RefreshAttempt,
-    ) -> Result<AccountUsageObservation, RefreshFailure>;
 }
 
 impl CodexProviderObservationAdapter {
@@ -589,58 +628,114 @@ impl CodexProviderObservationAdapter {
             clock,
             database_path,
             processes,
-            session: Mutex::new(None),
+            sessions: Mutex::new(BTreeMap::new()),
             refresh_trigger: Mutex::new(None),
         }
     }
 
-    fn refresh_account_usage<R: AccountUsageReader>(
+    fn refresh_account_usage(
         &self,
-        session: &mut R,
+        session: &mut CodexAppServerSession,
+        account: &Account,
+        identity: Option<&str>,
         attempt: &RefreshAttempt,
-    ) -> Option<CachedAccountUsageObservation> {
-        let now = self.clock.now();
-        let cached = load_cached_account_usage(self.database_path.as_deref());
-        let refresh_reason =
-            account_usage_refresh_reason(cached.as_ref(), now, attempt.is_manual());
-        let Some(refresh_reason) = refresh_reason else {
-            let age_seconds = cached
-                .as_ref()
-                .map(|cached| (now - cached.observed_at).whole_seconds().max(0))
-                .unwrap_or(0);
-            debug_usage_event(&format!("account_cache_hit age_seconds={age_seconds}"));
-            return cached;
-        };
+    ) -> Result<OffsetDateTime, RefreshFailure> {
+        let observation = session.read_usage_observation(attempt)?;
+        attempt.remaining()?;
+        let observed_at = self.clock.now();
+        // A login changed during the read. The next session must attribute this bucket.
+        if identity != account_id(&account.root).as_deref() {
+            return Err(RefreshFailure::SourceUnavailable);
+        }
+        store_account_usage(
+            self.database_path.as_deref(),
+            identity,
+            &observation,
+            observed_at,
+        )
+        .map_err(|_| RefreshFailure::SourceUnavailable)?;
+        debug_usage_event(&format!(
+            "account_refresh_completed days={}",
+            observation.day_count()
+        ));
+        Ok(observed_at)
+    }
 
-        debug_usage_event(&format!("account_refresh_started reason={refresh_reason}"));
-        match session.read_account_usage(attempt) {
-            Ok(observation) => {
-                let observed_at = self.clock.now();
-                let stored = store_cached_account_usage(
-                    self.database_path.as_deref(),
-                    &observation,
-                    observed_at,
-                )
-                .is_ok();
-                debug_usage_event(&format!(
-                    "account_refresh_completed days={} cache_stored={stored}",
-                    observation.day_count()
-                ));
-                let merged = merge_cached_account_usage(cached, observation, observed_at);
-                if stored {
-                    load_cached_account_usage(self.database_path.as_deref()).or(Some(merged))
-                } else {
-                    Some(merged)
-                }
+    fn observe_account(
+        &self,
+        account: &Account,
+        attempt: &RefreshAttempt,
+        executable: Option<&Path>,
+    ) -> Result<Reading, RefreshFailure> {
+        let _failures = failure_capture::ScanFailures::begin();
+        if account.slot != 1 && !account.root.is_dir() {
+            return Err(RefreshFailure::SourceUnavailable);
+        }
+        let identity = account_id(&account.root);
+        let retained = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&account.slot)
+            .filter(|session| {
+                session.generation == account.generation
+                    && session.identity == identity
+                    && identity.is_some()
+            });
+        let mut session = if let Some(session) = retained {
+            session
+        } else {
+            let executable = executable.ok_or(RefreshFailure::SourceUnavailable)?;
+            let trigger = self
+                .refresh_trigger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let server = CodexAppServerSession::start(
+                &self.processes,
+                executable,
+                account,
+                attempt,
+                trigger,
+            )
+            .inspect_err(|failure| {
+                capture_access_request_failure(AccessOperation::ReadQuota, failure)
+            })?;
+            AccountSession {
+                generation: account.generation,
+                identity,
+                last_usage: None,
+                server,
             }
-            Err(_) => {
-                debug_usage_event(&format!(
-                    "account_refresh_failed fallback_cached={}",
-                    cached.is_some()
-                ));
-                cached
+        };
+        let quota = session.server.read_observation(attempt);
+        // A failed quota request can still leave the usage endpoint available.
+        let mut partial = session.identity.is_none();
+        if let Some(reason) =
+            account_usage_refresh_reason(session.last_usage, self.clock.now(), attempt.is_manual())
+        {
+            debug_usage_event(&format!("account_refresh_started reason={reason}"));
+            match self.refresh_account_usage(
+                &mut session.server,
+                account,
+                session.identity.as_deref(),
+                attempt,
+            ) {
+                Ok(observed_at) => session.last_usage = Some(observed_at),
+                Err(_) => partial = true,
             }
         }
+        let quota = quota?
+            .sanitized_snapshot(self.clock.now())
+            .map_err(|_| access_response_failure(AccessOperation::ReadQuota))?;
+        attempt.remaining()?;
+        if session.identity.is_some() {
+            self.sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(account.slot, session);
+        }
+        Ok(Reading { quota, partial })
     }
 
     fn update_usage_projection(
@@ -699,7 +794,7 @@ impl CodexProviderObservationAdapter {
 }
 
 fn account_usage_refresh_reason(
-    cached: Option<&CachedAccountUsageObservation>,
+    cached: Option<OffsetDateTime>,
     now: OffsetDateTime,
     manual: bool,
 ) -> Option<&'static str> {
@@ -709,9 +804,7 @@ fn account_usage_refresh_reason(
     let Some(cached) = cached else {
         return Some("missing");
     };
-    if cached.observed_at > now
-        || now - cached.observed_at >= Duration::minutes(ACCOUNT_USAGE_REFRESH_MINUTES)
-    {
+    if cached > now || now - cached >= Duration::minutes(ACCOUNT_USAGE_REFRESH_MINUTES) {
         return Some("expired");
     }
     None
@@ -723,10 +816,10 @@ impl ProviderObservationAdapter for CodexProviderObservationAdapter {
     }
 
     fn reset_after_cancellation(&self) {
-        self.session
+        self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+            .clear();
     }
 
     fn install_refresh_trigger(&self, trigger: RefreshTrigger) {
@@ -747,95 +840,25 @@ impl ProviderObservationAdapter for CodexProviderObservationAdapter {
             top_model_usage: cached.top_model_usage.clone(),
             correction: None,
         };
-        if attempt.is_local_usage_only() {
-            let observed_at = self.clock.now();
-            let account = load_cached_account_usage(self.database_path.as_deref());
-            attempt.remaining()?;
-            let updated = self.update_usage_projection(
-                &mut provider_observation.usage,
-                &mut provider_observation.top_model_usage,
-                account.as_ref(),
-                observed_at,
-            );
-            attempt.remaining()?;
-            if updated {
-                provider_observation.correction =
-                    parser_correction(&provider_observation.usage.today);
-            }
-            return Ok(Some(provider_observation));
-        }
-        let _failures = failure_capture::ScanFailures::begin();
-        debug_event("refresh_started");
-        let mut session_guard = self
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if session_guard.is_none() {
-            let Some(executable) = resolve_codex_executable() else {
-                debug_event("refresh_failed stage=executable_not_found");
-                return Err(RefreshFailure::SourceUnavailable);
-            };
-            let trigger = self
-                .refresh_trigger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let session =
-                CodexAppServerSession::start(&self.processes, &executable, attempt, trigger)
-                    .inspect_err(|failure| {
-                        capture_access_request_failure(AccessOperation::ReadQuota, failure);
-                        debug_event("refresh_failed stage=session_start");
-                    })?;
-            *session_guard = Some(session);
-        }
-        let result = session_guard
-            .as_mut()
-            .ok_or(RefreshFailure::SourceUnavailable)?
-            .read_observation(attempt);
-        let observation = match result {
-            Ok(observation) => observation,
-            Err(_error) => {
-                debug_event("refresh_failed stage=full_read");
-                // Quota and usage are independent app-server capabilities.
-                // A quota failure must not prevent a due or manual account
-                // usage refresh from using the still-live session.
-                let account = self.refresh_account_usage(
-                    session_guard
-                        .as_mut()
-                        .ok_or(RefreshFailure::SourceUnavailable)?,
-                    attempt,
-                );
-                session_guard.take();
-                let observed_at = self.clock.now();
-                attempt.remaining()?;
-                let updated = self.update_usage_projection(
-                    &mut provider_observation.usage,
-                    &mut provider_observation.top_model_usage,
-                    account.as_ref(),
-                    observed_at,
-                );
-                attempt.remaining()?;
-                debug_event("usage_projection_completed source=cached_account_or_local");
-                if updated {
-                    provider_observation.correction =
-                        parser_correction(&provider_observation.usage.today);
+        if !attempt.is_local_usage_only() {
+            if let Some(path) = self.database_path.as_deref() {
+                let active = accounts::active(path, CodingProvider::Codex).unwrap_or_default();
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|slot, _| active.iter().any(|account| account.slot == *slot));
+                let executable = resolve_codex_executable();
+                if let Ok(Some(quota)) =
+                    accounts::refresh(path, CodingProvider::Codex, attempt, |account, bounded| {
+                        self.observe_account(account, bounded, executable.as_deref())
+                    })
+                {
+                    provider_observation.quota = quota;
                 }
-                return Ok(Some(provider_observation));
             }
-        };
-        let quota = observation
-            .sanitized_snapshot(self.clock.now())
-            .map_err(|_| {
-                debug_event("refresh_failed stage=sanitized_projection");
-                access_response_failure(AccessOperation::ReadQuota)
-            })?;
-        provider_observation.quota = quota;
-        let account_usage = self.refresh_account_usage(
-            session_guard
-                .as_mut()
-                .ok_or(RefreshFailure::SourceUnavailable)?,
-            attempt,
-        );
+        }
+        // Local history remains readable offline and after a login expires.
+        let account_usage = load_cached_account_usage(self.database_path.as_deref());
         let observed_at = self.clock.now();
         attempt.remaining()?;
         if self.update_usage_projection(
@@ -844,6 +867,11 @@ impl ProviderObservationAdapter for CodexProviderObservationAdapter {
             account_usage.as_ref(),
             observed_at,
         ) {
+            super::mark_incomplete_accounts(
+                self.database_path.as_deref(),
+                CodingProvider::Codex,
+                &mut provider_observation.usage,
+            );
             provider_observation.correction = parser_correction(&provider_observation.usage.today);
             debug_event("usage_projection_completed");
         } else {
@@ -864,12 +892,19 @@ impl CodexAppServerSession {
     fn start(
         processes: &ProviderProcessSupervisor,
         executable: &Path,
+        account: &Account,
         attempt: &RefreshAttempt,
         trigger: Option<RefreshTrigger>,
     ) -> Result<Self, RefreshFailure> {
         attempt.remaining()?;
         let mut command = ProviderCommand::new(executable);
         command.arg("app-server");
+        if account.slot != 1 {
+            command
+                .env("CODEX_HOME", &account.root)
+                .env_remove("CODEX_API_KEY")
+                .env_remove("OPENAI_API_KEY");
+        }
         if let Some(parent) = executable.parent() {
             let mut paths = vec![parent.to_path_buf()];
             if let Some(current) = env::var_os("PATH") {
@@ -1107,15 +1142,6 @@ impl CodexAppServerSession {
     }
 }
 
-impl AccountUsageReader for CodexAppServerSession {
-    fn read_account_usage(
-        &mut self,
-        attempt: &RefreshAttempt,
-    ) -> Result<AccountUsageObservation, RefreshFailure> {
-        self.read_usage_observation(attempt)
-    }
-}
-
 fn capture_access_request_failure(operation: AccessOperation, failure: &RefreshFailure) {
     if !matches!(failure, RefreshFailure::Cancelled) {
         failure_capture::access(Provider::Codex, operation, AccessReason::RequestFailed);
@@ -1290,31 +1316,19 @@ mod tests {
     #[test]
     fn account_usage_cache_refreshes_at_thirty_minutes_and_on_manual_sync() {
         let now = observed_at();
-        let observation = parse_account_usage(
-            r#"{"dailyUsageBuckets":[{"startDate":"2026-08-06","tokens":340}],"summary":{}}"#,
-        )
-        .unwrap();
-        let fresh = CachedAccountUsageObservation {
-            observation,
-            observed_at_by_day: BTreeMap::new(),
-            observed_at: now - Duration::minutes(29),
-        };
-        let expired = CachedAccountUsageObservation {
-            observed_at: now - Duration::minutes(30),
-            ..fresh.clone()
-        };
-
+        let fresh = now - Duration::minutes(29);
+        let expired = now - Duration::minutes(30);
         assert_eq!(
             account_usage_refresh_reason(None, now, false),
             Some("missing")
         );
-        assert_eq!(account_usage_refresh_reason(Some(&fresh), now, false), None);
+        assert_eq!(account_usage_refresh_reason(Some(fresh), now, false), None);
         assert_eq!(
-            account_usage_refresh_reason(Some(&fresh), now, true),
+            account_usage_refresh_reason(Some(fresh), now, true),
             Some("manual")
         );
         assert_eq!(
-            account_usage_refresh_reason(Some(&expired), now, false),
+            account_usage_refresh_reason(Some(expired), now, false),
             Some("expired")
         );
     }
@@ -1407,21 +1421,6 @@ mod tests {
         assert_eq!(top_model, expected_top_model);
     }
 
-    struct RecordingUsageReader {
-        reads: usize,
-        observation: AccountUsageObservation,
-    }
-
-    impl AccountUsageReader for RecordingUsageReader {
-        fn read_account_usage(
-            &mut self,
-            _attempt: &RefreshAttempt,
-        ) -> Result<AccountUsageObservation, RefreshFailure> {
-            self.reads += 1;
-            Ok(self.observation.clone())
-        }
-    }
-
     #[test]
     fn provider_cancellation_drops_the_retained_session_before_the_next_attempt() {
         let processes = ProviderProcessSupervisor::default();
@@ -1442,14 +1441,19 @@ mod tests {
             None,
             processes.clone(),
         ));
-        *adapter
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CodexAppServerSession {
-            process,
-            next_request_id: INITIALIZE_REQUEST_ID + 1,
-            observation: None,
-        });
+        adapter.sessions.lock().unwrap().insert(
+            1,
+            AccountSession {
+                generation: 1,
+                identity: None,
+                last_usage: None,
+                server: CodexAppServerSession {
+                    process,
+                    next_request_id: INITIALIZE_REQUEST_ID + 1,
+                    observation: None,
+                },
+            },
+        );
         let coordinator = crate::providers::ProviderObservationCoordinator::with_processes(
             vec![adapter.clone()],
             processes,
@@ -1462,39 +1466,79 @@ mod tests {
 
         assert!(
             adapter
-                .session
+                .sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_none(),
+                .is_empty(),
             "the next refresh must create a new app-server session"
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn account_usage_read_remains_independent_after_a_quota_failure() {
-        let now = observed_at();
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("cache.sqlite3");
+        crate::database::prepare(&db).unwrap();
+        let provider = CodingProvider::Codex;
+        accounts::set_connected(&db, provider, 1, false).unwrap();
+        let executable = temp.path().join("codex");
+        fs::write(
+            &executable,
+            br##"#!/bin/sh
+[ "$1" = "app-server" ] || exit 1
+IFS= read -r initialize
+printf '%s\n' '{"id":1,"result":{}}'
+IFS= read -r initialized
+IFS= read -r quota
+printf '%s\n' '{"id":2,"error":{}}'
+IFS= read -r usage
+case "$usage" in *account/usage/read*) cat "$CODEX_HOME/response" ;; esac
+"##,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let adapter = CodexProviderObservationAdapter::production(
-            Arc::new(FixedClock(now)),
-            None,
+            Arc::new(FixedClock(observed_at())),
+            Some(db.clone()),
             ProviderProcessSupervisor::default(),
         );
-        let mut reader = RecordingUsageReader {
-            reads: 0,
-            observation: parse_account_usage(
-                r#"{"dailyUsageBuckets":[{"startDate":"2026-08-06","tokens":340}],"summary":{}}"#,
+        for (folder, account, tokens) in
+            [("first", "a", 100), ("copy", "a", 100), ("other", "b", 40)]
+        {
+            let home = temp.path().join(folder);
+            fs::create_dir(&home).unwrap();
+            fs::write(
+                home.join("auth.json"),
+                json!({ "tokens": { "account_id": account } }).to_string(),
             )
-            .unwrap(),
-        };
-
-        // The quota branch calls this same independent capability before it
-        // drops a failed quota session.
-        let usage = adapter
-            .refresh_account_usage(&mut reader, &RefreshAttempt::test())
-            .expect("manual usage refresh must still return account usage");
-
-        assert_eq!(reader.reads, 1);
-        assert_eq!(usage.observation.day_count(), 1);
-        assert_eq!(usage.observed_at, now);
+            .unwrap();
+            let response = json!({"id":3,"result":{"dailyUsageBuckets":[{"startDate":"2026-08-06","tokens":tokens}],"summary":{}}});
+            fs::write(home.join("response"), format!("{response}\n")).unwrap();
+            accounts::add(&db, provider, Some(&home)).unwrap();
+        }
+        let attempt = RefreshAttempt::test();
+        accounts::refresh(&db, provider, &attempt, |account, bounded| {
+            adapter.observe_account(account, bounded, Some(&executable))
+        })
+        .unwrap();
+        let account = load_cached_account_usage(Some(&db)).unwrap();
+        let projected = project_usage_periods_with_account_time(
+            Some(&account.observation),
+            None,
+            observed_at(),
+            account.observed_at,
+            Some(&account.observed_at_by_day),
+        );
+        assert!(matches!(
+            projected.today,
+            crate::sanitized::UsageTotal::Current {
+                observed_tokens: 140,
+                ..
+            }
+        ));
+        assert!(accounts::incomplete(&db, provider));
     }
 
     #[test]

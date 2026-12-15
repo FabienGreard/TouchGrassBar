@@ -2,6 +2,7 @@ import {
   settingsNavigationRequestSchema,
   settingsStateSchema,
   type CodingProvider,
+  type MacResult,
   type SettingsSection,
   type SettingsState,
 } from "@touchgrass/contracts";
@@ -12,6 +13,7 @@ type SettingsPortFaultCode =
   | "display-name-update-unavailable"
   | "launch-at-login-unavailable"
   | "login-items-settings-unavailable"
+  | "mac-settings-unavailable"
   | "navigation-stream-unavailable"
   | "profile-recovery-unavailable"
   | "provider-setting-unavailable"
@@ -25,7 +27,10 @@ type SettingsPortOutcome<Value> =
   | { ok: true; value: Value }
   | { fault: { code: SettingsPortFaultCode }; ok: false };
 
+type MacOperation = { kind: "list" } | { kind: "pair" } | { kind: "revoke"; deviceId: string };
+
 type SettingsPort = {
+  manageMacs: (operation: MacOperation) => Promise<SettingsPortOutcome<MacResult>>;
   hide: () => Promise<SettingsPortOutcome<void>>;
   openLoginItemsSettings: () => Promise<SettingsPortOutcome<void>>;
   read: () => Promise<SettingsPortOutcome<unknown>>;
@@ -45,6 +50,7 @@ type SettingsPort = {
 };
 
 type SettingsDeliverySnapshot = {
+  pairingCode: string | null;
   phase: "degraded" | "loading" | "ready";
   recoveryFailed: boolean;
   recoveryKey: string | null;
@@ -57,6 +63,7 @@ type SettingsDeliverySnapshot = {
 function createSettingsDelivery(port: SettingsPort) {
   let activationRevision = 0;
   let current: SettingsDeliverySnapshot = {
+    pairingCode: null,
     phase: "loading",
     recoveryFailed: false,
     recoveryKey: null,
@@ -88,9 +95,14 @@ function createSettingsDelivery(port: SettingsPort) {
 
   const clearRecoveryKey = () => {
     recoveryRevision += 1;
-    if (current.recoveryKey !== null || current.revealingRecoveryKey) {
+    if (
+      current.pairingCode !== null ||
+      current.recoveryKey !== null ||
+      current.revealingRecoveryKey
+    ) {
       publish({
         ...current,
+        pairingCode: null,
         recoveryKey: null,
         revealingRecoveryKey: false,
       });
@@ -139,6 +151,7 @@ function createSettingsDelivery(port: SettingsPort) {
     }
     publish({
       phase: "ready",
+      pairingCode: current.pairingCode,
       recoveryFailed: current.recoveryFailed,
       recoveryKey: current.recoveryKey,
       revealingRecoveryKey: current.revealingRecoveryKey,
@@ -237,6 +250,21 @@ function createSettingsDelivery(port: SettingsPort) {
       return true;
     },
     read,
+    async manageMacs(operation: MacOperation) {
+      if (selectedSection !== "profile" || (operation.kind === "pair" && !recoveryClearAvailable))
+        return null;
+      if (operation.kind !== "list") clearRecoveryKey();
+      const revision = recoveryRevision;
+      if (!(await sectionSelection)) return null;
+      const result = await port.manageMacs(operation);
+      if (!result.ok || result.value.kind !== operation.kind || selectedSection !== "profile")
+        return null;
+      if (result.value.kind === "pair") {
+        if (revision !== recoveryRevision) return null;
+        publish({ ...current, pairingCode: result.value.pairingCode });
+      }
+      return result.value;
+    },
     recoverProfile(credentials: ProfileRecoveryCredentials) {
       if (recoveryInFlight !== null) return recoveryInFlight;
       clearRecoveryKey();
@@ -260,7 +288,7 @@ function createSettingsDelivery(port: SettingsPort) {
       if (!recoveryClearAvailable) return Promise.resolve(false);
       if (revealInFlight !== null) return revealInFlight;
       const revision = ++recoveryRevision;
-      publish({ ...current, revealingRecoveryKey: true });
+      publish({ ...current, pairingCode: null, revealingRecoveryKey: true });
       revealInFlight = (async () => {
         if (!(await sectionSelection)) {
           publish({ ...current, revealingRecoveryKey: false });
@@ -413,4 +441,10 @@ function createSettingsDelivery(port: SettingsPort) {
 }
 
 export { createSettingsDelivery };
-export type { SettingsDeliverySnapshot, SettingsPort, SettingsPortFaultCode, SettingsPortOutcome };
+export type {
+  MacOperation,
+  SettingsDeliverySnapshot,
+  SettingsPort,
+  SettingsPortFaultCode,
+  SettingsPortOutcome,
+};

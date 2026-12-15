@@ -9,11 +9,11 @@ use std::{
 };
 
 use convex::{ConvexClient, FunctionResult, Value};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
-use crate::lifecycle::{DesktopLifecycle, SettingsProfileAuthorization};
+use crate::lifecycle::{DesktopLifecycle, ProfileActivation, SettingsProfileAuthorization};
 use crate::sanitized::SanitizedProfileOutcome;
 
 const KEYCHAIN_SERVICE: &str = "app.touchgrass.bar.profile";
@@ -22,6 +22,8 @@ const UPDATE_DISPLAY_NAME_MUTATION: &str = "tokenmaxxers:updateDisplayName";
 const PREPARE_PATH: &str = "/api/auth/touchgrass/prepare";
 const SIGN_UP_PATH: &str = "/api/auth/sign-up/email";
 const SIGN_IN_PATH: &str = "/api/auth/sign-in/username";
+const CONNECT_MAC_PATH: &str = "/api/auth/touchgrass/mac";
+const MAC_UNAVAILABLE: &str = "Mac connection unavailable";
 const PREPARE_RECOVERY_PATH: &str = "/api/auth/touchgrass/recovery/prepare";
 const COMMIT_RECOVERY_PATH: &str = "/api/auth/touchgrass/recovery/commit";
 const CONVEX_TOKEN_PATH: &str = "/api/auth/convex/token";
@@ -427,7 +429,29 @@ enum SignInOutcome {
     NoAccount,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MacSession {
+    active_mac_activated_at: u64,
+    active_mac_generation: u64,
+    display_name: String,
+    touch_grass_id: String,
+    token: String,
+}
+
 trait ProfileTransport: Send + Sync {
+    fn mac_session(
+        &self,
+        touch_grass_id: &str,
+        installation_credential: &Secret,
+        pairing_code: Option<&Secret>,
+    ) -> Result<MacSession, ProfileError>;
+    fn mac_settings(
+        &self,
+        session: &Secret,
+        mutation: &'static str,
+        payload: BTreeMap<String, Value>,
+    ) -> Result<Value, ProfileError>;
     fn prepare(&self) -> Result<PreparedProfile, ProfileError>;
     fn sign_up(
         &self,
@@ -584,6 +608,57 @@ pub(crate) struct ProfileProvisioningOutcome {
     pub(crate) profile: SanitizedProfileOutcome,
 }
 
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum MacOperation {
+    List,
+    Pair,
+    Revoke { device_id: String },
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProfileMac {
+    #[schemars(range(min = 0, max = 9007199254740991i64))]
+    created_at: f64,
+    current: bool,
+    #[schemars(regex(pattern = "^[a-zA-Z0-9]{1,64}$"))]
+    device_id: String,
+    incomplete: bool,
+    #[schemars(range(min = 0, max = 9007199254740991i64))]
+    last_synced_at: Option<f64>,
+    linked: bool,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum MacResult {
+    List {
+        #[schemars(length(min = 1, max = 33))]
+        macs: Vec<ProfileMac>,
+    },
+    Pair {
+        #[schemars(regex(
+            pattern = "^[23456789ABCDEFGHJKMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz]{24}$"
+        ))]
+        pairing_code: String,
+    },
+    Revoke,
+}
+
+fn valid_device_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
 pub(crate) struct ProfileCoordinator {
     active_mac_authority: Mutex<Option<ActiveMacActivation>>,
     lifecycle: DesktopLifecycle,
@@ -681,6 +756,140 @@ impl ProfileCoordinator {
             activation,
             profile,
         }))
+    }
+
+    pub(crate) fn manage_macs(
+        &self,
+        authorization: SettingsProfileAuthorization,
+        operation: MacOperation,
+    ) -> Result<MacResult, ProfileError> {
+        let unavailable = ProfileError::message(MAC_UNAVAILABLE);
+        if !self.lifecycle.is_current_profile_settings(authorization) {
+            return Err(unavailable);
+        }
+        let credentials = self.active_sync_credentials()?.ok_or(unavailable)?;
+        let mut payload = BTreeMap::from([
+            (
+                "activeMacGeneration".to_owned(),
+                Value::Float64(credentials.active_mac_generation as f64),
+            ),
+            (
+                "installationCredential".to_owned(),
+                Value::String(credentials.installation_credential.expose().to_owned()),
+            ),
+        ]);
+        let mut code = None;
+        let mutation = match &operation {
+            MacOperation::List => "tokenmaxxers:listMacs",
+            MacOperation::Pair => {
+                let secret = Secret::new(generate_secret(24)?);
+                payload.insert(
+                    "pairingCode".to_owned(),
+                    Value::String(secret.expose().to_owned()),
+                );
+                code = Some(secret);
+                "tokenmaxxers:createMacPairing"
+            }
+            MacOperation::Revoke { device_id } => {
+                if !valid_device_id(device_id) {
+                    return Err(unavailable);
+                }
+                payload.insert("deviceId".to_owned(), Value::String(device_id.clone()));
+                "tokenmaxxers:revokeMac"
+            }
+        };
+        let request = |session: &Secret| {
+            self.transport
+                .mac_settings(session, mutation, payload.clone())
+        };
+        let result = match request(&credentials.session) {
+            Err(error) if error.is_authority_rejected() => {
+                let fresh = self
+                    .refresh_active_sync_session(&credentials.session)?
+                    .ok_or(unavailable)?;
+                request(&fresh)?
+            }
+            outcome => outcome?,
+        };
+        if !self.lifecycle.is_current_profile_settings(authorization) {
+            return Err(unavailable);
+        }
+        match (operation, result) {
+            (MacOperation::Pair, Value::Null) => Ok(MacResult::Pair {
+                pairing_code: code.ok_or(unavailable)?.expose().to_owned(),
+            }),
+            (MacOperation::Revoke { .. }, Value::Null) => Ok(MacResult::Revoke),
+            (MacOperation::List, rows @ Value::Array(_)) => {
+                let macs: Vec<ProfileMac> =
+                    serde_json::from_value(rows.into()).map_err(|_| unavailable)?;
+                let valid_time = |time: f64| {
+                    (0.0..=MAX_SAFE_INTEGER as f64).contains(&time) && time.fract() == 0.0
+                };
+                if macs.len() > 33
+                    || macs.iter().filter(|mac| mac.current).count() != 1
+                    || macs.iter().any(|mac| {
+                        !valid_device_id(&mac.device_id)
+                            || !valid_time(mac.created_at)
+                            || !mac.last_synced_at.is_none_or(valid_time)
+                    })
+                {
+                    return Err(unavailable);
+                }
+                Ok(MacResult::List { macs })
+            }
+            _ => Err(unavailable),
+        }
+    }
+
+    pub(crate) fn connect_mac(
+        &self,
+        touch_grass_id: &str,
+        pairing_code: &Secret,
+    ) -> Result<ProfileProvisioningOutcome, ProfileError> {
+        if !self.lifecycle.can_pair_mac()
+            || self
+                .custody
+                .read(SecretKind::RecoveryPreparation)?
+                .is_some()
+            || self.custody.read(SecretKind::RecoveryKey)?.is_some()
+            || !valid_touch_grass_id(touch_grass_id)
+            || pairing_code.expose().len() != 24
+            || !pairing_code
+                .expose()
+                .bytes()
+                .all(|byte| SECRET_ALPHABET.contains(&byte))
+        {
+            return Err(ProfileError::message(MAC_UNAVAILABLE));
+        }
+        // Keep the same credential if the connection fails after the server accepts the code.
+        let installation = self.ensure_secret(SecretKind::InstallationCredential, 52)?;
+        let result =
+            self.transport
+                .mac_session(touch_grass_id, &installation, Some(pairing_code))?;
+        let activation = ActiveMacActivation {
+            activated_at: result.active_mac_activated_at,
+            generation: result.active_mac_generation,
+        };
+        self.custody
+            .write(SecretKind::BetterAuthSession, &Secret::new(result.token))?;
+        self.lifecycle
+            .activate_existing_profile(
+                &result.display_name,
+                touch_grass_id,
+                ProfileActivation::Pair,
+            )
+            .map_err(ProfileError::message)?;
+        *self
+            .active_mac_authority
+            .lock()
+            .map_err(|_| ProfileError::message(MAC_UNAVAILABLE))? = Some(activation);
+        Ok(ProfileProvisioningOutcome {
+            activation,
+            profile: SanitizedProfileOutcome::Ready {
+                display_name: result.display_name,
+                touch_grass_id: touch_grass_id.to_owned(),
+            },
+        })
     }
 
     pub(crate) fn recover_profile(
@@ -844,7 +1053,11 @@ impl ProfileCoordinator {
         )?;
         self.custody.write(SecretKind::BetterAuthSession, session)?;
         self.lifecycle
-            .recover_profile(&committed.display_name, &committed.touch_grass_id)
+            .activate_existing_profile(
+                &committed.display_name,
+                &committed.touch_grass_id,
+                ProfileActivation::Recover,
+            )
             .map_err(ProfileError::message)?;
         *self
             .active_mac_authority
@@ -1031,7 +1244,7 @@ impl ProfileCoordinator {
         ))
     }
 
-    /// Reuse a newer session or replace the rejected session with one Recovery Key sign-in.
+    /// Reuse a newer session or refresh the rejected session for this Mac.
     pub(crate) fn refresh_active_sync_session(
         &self,
         rejected_session: &Secret,
@@ -1071,15 +1284,24 @@ impl ProfileCoordinator {
     }
 
     fn refresh_session_for(&self, touch_grass_id: &str) -> Result<Secret, ProfileError> {
-        let recovery_key = self
-            .custody
-            .read(SecretKind::RecoveryKey)?
-            .ok_or(ProfileError::message("Active Mac authority unavailable"))?;
-        let SignInOutcome::Authenticated(session) =
-            self.transport.sign_in(touch_grass_id, &recovery_key)?
-        else {
-            let _ = self.custody.delete(SecretKind::BetterAuthSession);
-            return Err(ProfileError::authority_rejected());
+        let session = if let Some(recovery_key) = self.custody.read(SecretKind::RecoveryKey)? {
+            let SignInOutcome::Authenticated(session) =
+                self.transport.sign_in(touch_grass_id, &recovery_key)?
+            else {
+                let _ = self.custody.delete(SecretKind::BetterAuthSession);
+                return Err(ProfileError::authority_rejected());
+            };
+            session
+        } else {
+            let installation = self
+                .custody
+                .read(SecretKind::InstallationCredential)?
+                .ok_or(ProfileError::message(MAC_UNAVAILABLE))?;
+            Secret::new(
+                self.transport
+                    .mac_session(touch_grass_id, &installation, None)?
+                    .token,
+            )
         };
         self.custody
             .write(SecretKind::BetterAuthSession, &session)?;
@@ -1117,17 +1339,7 @@ impl ProfileCoordinator {
             .lifecycle
             .ready_touch_grass_id()
             .ok_or(ProfileError::message("Display Name update unavailable"))?;
-        let recovery_key = self
-            .custody
-            .read(SecretKind::RecoveryKey)?
-            .ok_or(ProfileError::message("Display Name update unavailable"))?;
-        let SignInOutcome::Authenticated(session) =
-            self.transport.sign_in(&touch_grass_id, &recovery_key)?
-        else {
-            return Err(ProfileError::message("Display Name update unavailable"));
-        };
-        self.custody
-            .write(SecretKind::BetterAuthSession, &session)?;
+        let session = self.refresh_session_for(&touch_grass_id)?;
         self.transport.update_display_name(&session, display_name)?;
         self.lifecycle
             .update_display_name(display_name)
@@ -1344,6 +1556,55 @@ struct ConvexTokenResponse {
 }
 
 impl ProfileTransport for HttpProfileTransport {
+    fn mac_session(
+        &self,
+        touch_grass_id: &str,
+        installation_credential: &Secret,
+        pairing_code: Option<&Secret>,
+    ) -> Result<MacSession, ProfileError> {
+        let response = self
+            .client
+            .post(self.endpoint(CONNECT_MAC_PATH)?)
+            .json(&serde_json::json!({
+                "touchGrassId": touch_grass_id,
+                "installationCredential": installation_credential.expose(),
+                "pairingCode": pairing_code.map(Secret::expose),
+            }))
+            .send()
+            .map_err(|_| ProfileError::message(MAC_UNAVAILABLE))?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return Err(ProfileError::authority_rejected());
+        }
+        let response = response
+            .error_for_status()
+            .map_err(|_| ProfileError::message(MAC_UNAVAILABLE))?;
+        let result: MacSession = Self::decode_auth_response(response)?;
+        if result.touch_grass_id != touch_grass_id
+            || !valid_touch_grass_id(&result.touch_grass_id)
+            || result.active_mac_generation != 1
+            || result.active_mac_activated_at > MAX_SAFE_INTEGER
+            || OffsetDateTime::from_unix_timestamp_nanos(
+                i128::from(result.active_mac_activated_at) * 1_000_000,
+            )
+            .is_err()
+            || result.display_name.trim().is_empty()
+            || result.display_name.chars().count() > 40
+            || result.token.is_empty()
+        {
+            return Err(ProfileError::authority_rejected());
+        }
+        Ok(result)
+    }
+
+    fn mac_settings(
+        &self,
+        session: &Secret,
+        mutation: &'static str,
+        payload: BTreeMap<String, Value>,
+    ) -> Result<Value, ProfileError> {
+        self.mutate_profile(session, mutation, payload, MAC_UNAVAILABLE)
+    }
+
     fn prepare(&self) -> Result<PreparedProfile, ProfileError> {
         let response = self
             .client
@@ -1724,6 +1985,52 @@ mod tests {
     }
 
     impl ProfileTransport for FakeTransport {
+        fn mac_session(
+            &self,
+            id: &str,
+            credential: &Secret,
+            code: Option<&Secret>,
+        ) -> Result<MacSession, ProfileError> {
+            if credential.expose().len() != 52
+                || id != self.touch_grass_id()
+                || code.is_some_and(|code| code.expose() != "X".repeat(24))
+            {
+                return Err(ProfileError::authority_rejected());
+            }
+            Ok(MacSession {
+                active_mac_activated_at: ACTIVE_MAC_ACTIVATED_AT,
+                active_mac_generation: 1,
+                display_name: "Fabien".to_owned(),
+                touch_grass_id: id.to_owned(),
+                token: generate_secret(52)?,
+            })
+        }
+
+        fn mac_settings(
+            &self,
+            _session: &Secret,
+            mutation: &'static str,
+            _payload: BTreeMap<String, Value>,
+        ) -> Result<Value, ProfileError> {
+            if mutation == "tokenmaxxers:listMacs" {
+                return Ok(Value::Array(vec![Value::Object(BTreeMap::from([
+                    (
+                        "createdAt".to_owned(),
+                        Value::Float64(ACTIVE_MAC_ACTIVATED_AT as f64),
+                    ),
+                    ("current".to_owned(), Value::Boolean(true)),
+                    (
+                        "deviceId".to_owned(),
+                        Value::String("deviceABC123".to_owned()),
+                    ),
+                    ("lastSyncedAt".to_owned(), Value::Null),
+                    ("incomplete".to_owned(), Value::Boolean(true)),
+                    ("linked".to_owned(), Value::Boolean(false)),
+                ]))]));
+            }
+            Ok(Value::Null)
+        }
+
         fn prepare(&self) -> Result<PreparedProfile, ProfileError> {
             if self.fail_next.swap(false, Ordering::SeqCst) {
                 return Err(ProfileError::message("Profile creation pending"));
@@ -1964,6 +2271,96 @@ mod tests {
             fixture.transport.touch_grass_id().to_owned(),
             fixture.coordinator,
         )
+    }
+
+    #[test]
+    fn pairing_preserves_the_existing_profile_and_refreshes_without_a_recovery_key() {
+        let fixture = ProfileFixture::new();
+        let id = fixture.transport.touch_grass_id();
+        let code = Secret::new("X".repeat(24));
+        assert!(
+            fixture
+                .coordinator
+                .connect_mac(id, &Secret::new("Y".repeat(24)))
+                .is_err()
+        );
+        assert!(fixture.lifecycle.should_show_bootstrap());
+        let outcome = fixture.coordinator.connect_mac(id, &code).unwrap();
+        assert_eq!(outcome.activation.generation, 1);
+        assert!(fixture.lifecycle.bootstrap_completion_ready());
+        assert_eq!(
+            fixture.lifecycle.ready_touch_grass_id().as_deref(),
+            Some(id)
+        );
+        assert!(!fixture.custody.contains(SecretKind::RecoveryKey));
+        let initial = fixture
+            .coordinator
+            .active_sync_credentials()
+            .unwrap()
+            .unwrap();
+        let restart = ProfileCoordinator::new(
+            fixture.lifecycle.clone(),
+            fixture.custody.clone(),
+            fixture.transport.clone(),
+        );
+        let session = restart
+            .refresh_active_sync_session(&initial.session)
+            .unwrap()
+            .unwrap();
+        assert_ne!(session.expose(), initial.session.expose());
+        let resumed = restart.active_sync_credentials().unwrap().unwrap();
+        assert_eq!(
+            resumed.installation_credential.expose(),
+            initial.installation_credential.expose()
+        );
+        assert!(restart.connect_mac("TG-ZZZZ22", &code).is_err());
+        assert_eq!(
+            fixture.lifecycle.ready_touch_grass_id().as_deref(),
+            Some(id)
+        );
+        for boundary in fixture.public_boundaries() {
+            fixture.assert_public_boundary_is_sanitized(&boundary);
+            assert!(!boundary.contains(code.expose()));
+        }
+    }
+
+    #[test]
+    fn mac_management_requires_the_current_profile_settings_and_keeps_custody_private() {
+        let fixture = ProfileFixture::new();
+        fixture.complete_bootstrap();
+        fixture.coordinator.retry_pending().unwrap();
+        fixture
+            .lifecycle
+            .request_settings_section(crate::lifecycle::SettingsSection::Profile);
+        let auth = fixture.lifecycle.authorize_profile_settings().unwrap();
+        let list = fixture
+            .coordinator
+            .manage_macs(auth, MacOperation::List)
+            .unwrap();
+        let response = serde_json::to_value(list).unwrap();
+        assert_eq!(response["kind"], "list");
+        assert_eq!(response["macs"][0]["deviceId"], "deviceABC123");
+        assert_eq!(response["macs"][0]["incomplete"], true);
+        let MacResult::Pair { pairing_code } = fixture
+            .coordinator
+            .manage_macs(auth, MacOperation::Pair)
+            .unwrap()
+        else {
+            panic!("expected a pairing code");
+        };
+        assert_eq!(pairing_code.len(), 24);
+        for boundary in fixture.public_boundaries() {
+            assert!(!boundary.contains(&pairing_code));
+        }
+        fixture
+            .lifecycle
+            .request_settings_section(crate::lifecycle::SettingsSection::General);
+        assert!(
+            fixture
+                .coordinator
+                .manage_macs(auth, MacOperation::Pair)
+                .is_err()
+        );
     }
 
     #[test]

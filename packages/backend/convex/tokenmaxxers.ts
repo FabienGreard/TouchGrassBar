@@ -1,11 +1,20 @@
 import { v } from "convex/values";
 
-import { mutation, query } from "./_generated/server";
+import { mutation, query, type MutationCtx } from "./_generated/server";
 import { requireAuthUser } from "./auth";
 import { rejectAuthority } from "./model/authority";
-import { claimActiveDevice, ensureTokenmaxxer, tokenmaxxerForAuthUser } from "./model/profile";
+import {
+  activeDevices,
+  claimActiveDevice,
+  ensureTokenmaxxer,
+  macPairingDigest,
+  requireActiveDevice,
+  revokeDevice,
+  tokenmaxxerForAuthUser,
+} from "./model/profile";
 import { validTouchGrassId } from "./model/touchGrassId";
-import { MAX_SAVED_TOKENMAXXERS } from "./model/values";
+import { recomputeScores } from "./model/scores";
+import { MAX_SAVED_TOKENMAXXERS, rankingDayAt } from "./model/values";
 
 const publicTokenmaxxer = v.object({
   displayName: v.string(),
@@ -60,11 +69,18 @@ export const ensureProfile = mutation({
       cleanDisplayName(args.displayName),
       touchGrassId,
     );
-    const activeDevice = await claimActiveDevice(ctx, tokenmaxxer._id, args.installationCredential);
-    await ctx.db.patch(tokenmaxxer._id, {
-      activeAuthSessionId: authUser.sessionId,
-      authSessionGeneration: activeDevice.generation,
-    });
+    const activeDevice = await claimActiveDevice(
+      ctx,
+      tokenmaxxer._id,
+      args.installationCredential,
+      authUser.sessionId,
+    );
+    if (!activeDevice.linked) {
+      await ctx.db.patch(tokenmaxxer._id, {
+        activeAuthSessionId: authUser.sessionId,
+        authSessionGeneration: activeDevice.generation,
+      });
+    }
     if (!Number.isSafeInteger(activeDevice.createdAt) || activeDevice.createdAt < 0) {
       return rejectAuthority();
     }
@@ -183,6 +199,111 @@ export const removeFromMyTokenmaxxers = mutation({
     if (edge) {
       await ctx.db.delete(edge._id);
     }
+    return null;
+  },
+});
+
+const macCredentials = v.object({
+  activeMacGeneration: v.number(),
+  installationCredential: v.string(),
+});
+
+async function currentMac(ctx: MutationCtx, args: typeof macCredentials.type) {
+  return requireActiveDevice(
+    ctx,
+    await requireAuthUser(ctx),
+    args.installationCredential,
+    args.activeMacGeneration,
+  );
+}
+
+export const createMacPairing = mutation({
+  args: macCredentials.extend({ pairingCode: v.string() }).fields,
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const { device, tokenmaxxer } = await currentMac(ctx, args);
+    await ctx.db.patch(tokenmaxxer._id, {
+      macPairing: {
+        digest: await macPairingDigest(args.pairingCode),
+        expiresAt: Date.now() + 5 * 60_000,
+        issuer: device._id,
+      },
+    });
+    return null;
+  },
+});
+
+export const listMacs = mutation({
+  args: macCredentials.fields,
+  returns: v.array(
+    v.object({
+      createdAt: v.number(),
+      current: v.boolean(),
+      deviceId: v.id("devices"),
+      incomplete: v.boolean(),
+      lastSyncedAt: v.union(v.number(), v.null()),
+      linked: v.boolean(),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    const { device, tokenmaxxer } = await currentMac(ctx, args);
+    const devices = await activeDevices(ctx, tokenmaxxer);
+    const now = Date.now();
+    return Promise.all(
+      devices.map(async ({ createdAt, _id, linked }) => {
+        const settings = await ctx.db
+          .query("deviceProviderSettings")
+          .withIndex("by_device_id", (q) => q.eq("deviceId", _id))
+          .unique();
+        const reports = await Promise.all(
+          (["codex", "claude"] as const)
+            .filter((provider) => settings?.[`${provider}Enabled`] !== false)
+            .map((provider) =>
+              ctx.db
+                .query("usageBuckets")
+                .withIndex("by_device_id_and_provider_and_ranking_day", (q) =>
+                  q.eq("deviceId", _id).eq("provider", provider),
+                )
+                .order("desc")
+                .first(),
+            ),
+        );
+        const latest = Math.max(0, ...reports.map((report) => report?.syncedAt ?? 0));
+        return {
+          createdAt,
+          current: _id === device._id,
+          deviceId: _id,
+          incomplete: reports.some(
+            (report) =>
+              !report ||
+              report.coverage === "partial" ||
+              report.rankingDay !== rankingDayAt(now) ||
+              report.observedAt < now - 5 * 60_000,
+          ),
+          lastSyncedAt: latest || null,
+          linked: linked ?? false,
+        };
+      }),
+    );
+  },
+});
+
+export const revokeMac = mutation({
+  args: macCredentials.extend({ deviceId: v.id("devices") }).fields,
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const { device, tokenmaxxer } = await currentMac(ctx, args);
+    const target = await ctx.db.get(args.deviceId);
+    if (!target || target.tokenmaxxerId !== tokenmaxxer._id || target._id === device._id) {
+      return rejectAuthority();
+    }
+    if (target.revokedAt !== undefined) return null;
+    await revokeDevice(ctx, target);
+    await ctx.db.patch(tokenmaxxer._id, {
+      ...(tokenmaxxer.activeDeviceId === target._id ? { activeAuthSessionId: null } : {}),
+      ...(tokenmaxxer.macPairing?.issuer === target._id ? { macPairing: undefined } : {}),
+    });
+    await recomputeScores(ctx, tokenmaxxer._id, rankingDayAt(Date.now()));
     return null;
   },
 });

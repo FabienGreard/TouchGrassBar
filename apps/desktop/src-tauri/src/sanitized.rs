@@ -571,6 +571,13 @@ impl RefreshAttempt {
         }
     }
 
+    pub(crate) fn bounded_to(&self, budget: Duration) -> Self {
+        Self {
+            deadline: self.deadline.min(Instant::now() + budget),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn with_provider_cancellation(
         &self,
         generation: Arc<AtomicU64>,
@@ -1189,6 +1196,10 @@ impl SqliteReadModelStore {
         match usage_sync {
             UsageSyncCommit::QueueCurrent(corrections) => {
                 if let Some(generation) = active_mac_generation {
+                    // A provider can commit new work without changing the daily total.
+                    pending_usage_changed |= pending_before
+                        .as_ref()
+                        .is_some_and(PendingUsageBatch::has_contributions);
                     if previous_enabled_providers != enabled_providers {
                         pending_usage_changed |=
                             queue_provider_settings(&transaction, generation, enabled_providers)
@@ -1307,12 +1318,12 @@ impl SqliteReadModelStore {
                     return Err("native state persistence unavailable");
                 }
                 if !acknowledgements.usage.is_empty()
-                    || (batch.is_empty_profile_backfill()
+                    || (batch.requires_usage_mutation()
                         && acknowledgements.usage_mutation_completed)
                 {
                     apply_usage_acknowledgements(&transaction, batch, &acknowledgements.usage)
                         .map_err(|_| "native state persistence unavailable")?;
-                } else if batch.has_usage_snapshots()
+                } else if (batch.has_usage_snapshots() || batch.has_contributions())
                     && !acknowledgements
                         .provider_settings
                         .as_ref()
@@ -3290,14 +3301,21 @@ impl NativeCore {
             .lock()
             .map_err(|_| "native state unavailable")?;
         let enabled_providers = self.inner.projection.enabled_providers()?;
-        match &*store {
+        let mut pending = match &*store {
             ReadModelStore::Persistent(persistent) => persistent.pending_usage_batch(
                 active_mac_generation,
                 self.inner.clock.now(),
                 &enabled_providers,
             ),
             ReadModelStore::Memory => Ok(None),
+        }?;
+        if let Some(batch) = &mut pending
+            && let SanitizedProfileOutcome::Ready { touch_grass_id, .. } =
+                self.inner.projection.snapshot()?.profile
+        {
+            batch.scope_to_profile(&touch_grass_id);
         }
+        Ok(pending)
     }
 
     #[cfg(test)]
@@ -3822,7 +3840,7 @@ impl ProviderSnapshot {
         }
     }
 
-    fn needs_refresh(&self, now: OffsetDateTime) -> bool {
+    pub(crate) fn needs_refresh(&self, now: OffsetDateTime) -> bool {
         match self {
             Self::Unavailable { .. } => false,
             Self::Stale { .. } => true,
@@ -3872,7 +3890,7 @@ impl ProviderSnapshot {
         }
     }
 
-    fn transition_on_restore(&self) -> (Self, bool) {
+    pub(crate) fn transition_on_restore(&self) -> (Self, bool) {
         match self {
             Self::Current {
                 provider,
@@ -4356,6 +4374,8 @@ pub fn native_contract_export() -> Value {
         "doomerboardContractVersion": DOOMERBOARD_CONTRACT_VERSION,
         "doomerboardViewSchema": doomerboard_view_schema(),
         "panelAddTokenmaxxerEvent": PANEL_ADD_TOKENMAXXER_EVENT,
+        "macResultSchema": schema_for!(crate::profile::MacResult),
+        "providerAccountsSchema": schema_for!(Vec<crate::providers::accounts::AccountSummary>),
         "refreshReceiptSchema": schema_for!(RefreshReceipt),
         "revisionNoticeEvent": REVISION_NOTICE_EVENT,
         "revisionNoticeSchema": schema_for!(RevisionNotice),

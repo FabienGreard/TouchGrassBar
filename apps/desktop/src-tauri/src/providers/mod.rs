@@ -1,5 +1,7 @@
+pub(crate) mod accounts;
 mod claude;
 mod codex;
+pub(crate) mod contributions;
 pub(crate) mod failure_capture;
 mod process;
 mod registry;
@@ -178,6 +180,25 @@ impl<'de> Visitor<'de> for BoundedUnknownFieldsVisitor {
             }
         }
         Ok(unknown)
+    }
+}
+
+fn mark_incomplete_accounts(
+    path: Option<&Path>,
+    provider: CodingProvider,
+    usage: &mut UsagePeriods,
+) {
+    if path.is_some_and(|path| accounts::incomplete(path, provider)) {
+        for total in [
+            &mut usage.today,
+            &mut usage.seven_days,
+            &mut usage.thirty_days,
+        ] {
+            if let UsageTotal::Current { coverage, .. } | UsageTotal::Stale { coverage, .. } = total
+            {
+                *coverage = crate::sanitized::UsageCoverage::Partial;
+            }
+        }
     }
 }
 

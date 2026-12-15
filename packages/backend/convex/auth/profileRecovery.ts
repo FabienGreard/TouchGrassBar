@@ -2,7 +2,12 @@ import { v } from "convex/values";
 
 import { internal } from "../_generated/api";
 import { internalMutation, internalQuery, type MutationCtx } from "../_generated/server";
-import { installationCredentialDigest, profileSessionIsAuthorized } from "../model/profile";
+import {
+  activeDevices,
+  installationCredentialDigest,
+  profileSessionIsAuthorized,
+  revokeDevice,
+} from "../model/profile";
 import { rateLimiter } from "../model/rateLimits";
 import { freezeTransferDayUsage } from "../model/sync";
 import { rankingDayAt } from "../model/values";
@@ -45,12 +50,9 @@ export const prepareRecoveryAttempt = internalMutation({
     if (!tokenmaxxer?.activeDeviceId || tokenmaxxer.publicId !== args.touchGrassId) {
       return null;
     }
+    // The Mac that holds the Recovery Key sets the generation even after removal.
     const activeDevice = await ctx.db.get(tokenmaxxer.activeDeviceId);
-    if (
-      !activeDevice ||
-      activeDevice.tokenmaxxerId !== tokenmaxxer._id ||
-      activeDevice.revokedAt !== undefined
-    ) {
+    if (!activeDevice || activeDevice.tokenmaxxerId !== tokenmaxxer._id) {
       return null;
     }
     const existing = await recoveryAttemptByDigest(ctx, args.attemptDigest);
@@ -156,7 +158,7 @@ export const claimRecoveryAttempt = internalMutation({
     const activeDevice = await ctx.db.get(tokenmaxxer.activeDeviceId);
     if (
       !activeDevice ||
-      activeDevice.revokedAt !== undefined ||
+      activeDevice.tokenmaxxerId !== tokenmaxxer._id ||
       activeDevice.generation !== attempt.expectedGeneration
     ) {
       return false;
@@ -232,7 +234,7 @@ export const commitRecoveryAttempt = internalMutation({
     const oldDevice = await ctx.db.get(attempt.expectedDeviceId);
     if (
       !oldDevice ||
-      oldDevice.revokedAt !== undefined ||
+      oldDevice.tokenmaxxerId !== tokenmaxxer._id ||
       oldDevice.generation !== attempt.expectedGeneration
     ) {
       return null;
@@ -247,12 +249,15 @@ export const commitRecoveryAttempt = internalMutation({
       tokenmaxxerId: tokenmaxxer._id,
       usageBackfillCompletedAt: null,
     });
-    await ctx.db.patch(oldDevice._id, { revokedAt: activatedAt });
+    for (const device of await activeDevices(ctx, tokenmaxxer)) {
+      await revokeDevice(ctx, device);
+    }
     const transferDay = rankingDayAt(activatedAt);
     await freezeTransferDayUsage(ctx, tokenmaxxer._id, oldDevice._id, newDeviceId, transferDay);
     await ctx.db.patch(tokenmaxxer._id, {
       activeAuthSessionId: null,
       activeDeviceId: newDeviceId,
+      macPairing: undefined,
       authSessionGeneration: generation,
     });
     await ctx.db.patch(attempt._id, {
@@ -413,9 +418,7 @@ export const profileAuthGeneration = internalQuery({
       .unique();
     if (!tokenmaxxer?.activeDeviceId) return null;
     const device = await ctx.db.get(tokenmaxxer.activeDeviceId);
-    return device?.tokenmaxxerId === tokenmaxxer._id && device.revokedAt === undefined
-      ? device.generation
-      : null;
+    return device?.tokenmaxxerId === tokenmaxxer._id ? device.generation : null;
   },
 });
 

@@ -20,6 +20,16 @@ pub(super) fn prune_expired_index(
     )
     .map_err(|_| ())?;
     let transaction = connection.unchecked_transaction().map_err(|_| ())?;
+    super::contributions::prune_expired(&transaction, "codex", history_cutoff)?;
+    transaction
+        .execute(
+            "DELETE FROM codex_usage_file_work WHERE rowid IN (
+             SELECT rowid FROM codex_usage_file_work WHERE day < ?1 LIMIT ?2
+         )",
+            params![history_cutoff.to_string(), PRUNE_ROWS_PER_PASS],
+        )
+        .map_err(|_| ())?;
+    let work_complete = transaction.changes() < PRUNE_ROWS_PER_PASS as u64;
     transaction
         .execute(
             "DELETE FROM codex_usage_token_snapshots
@@ -126,7 +136,8 @@ pub(super) fn prune_expired_index(
         .map_err(|_| ())?;
     let files_complete = transaction.changes() < PRUNE_ROWS_PER_PASS as u64;
     transaction.commit().map_err(|_| ())?;
-    Ok(snapshots_complete
+    Ok(work_complete
+        && snapshots_complete
         && model_days_complete
         && model_hours_complete
         && cost_details_complete

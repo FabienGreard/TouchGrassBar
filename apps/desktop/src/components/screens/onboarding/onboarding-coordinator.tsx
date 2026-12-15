@@ -107,7 +107,8 @@ function OnboardingCoordinator({
       />
       <RecoveryDialog
         onOpenChange={setRecoveryOpen}
-        onRecover={(credentials) => delivery.recoverProfile(credentials)}
+        onConnect={setupState === "required" ? delivery.connectMac : undefined}
+        onRecover={delivery.recoverProfile}
         open={recoveryOpen}
       />
     </>

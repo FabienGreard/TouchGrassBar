@@ -21,9 +21,9 @@ type FixtureDefinition = {
   sourceCommit: string;
   releaseStatus: ReleaseStatus;
   revision: string;
-  lifecycleVersion: 4 | 5;
+  lifecycleVersion: 4 | 5 | 6;
   updateStateVersion: 1 | 2 | 3;
-  codexUsageIndexVersion: 2 | 6 | 7 | 8 | 9 | 10 | 11;
+  codexUsageIndexVersion: 2 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
   hasClaudeUsageIndex: boolean;
   hasTopModelUsage: boolean;
   hasExplicitVersions: boolean;
@@ -39,8 +39,8 @@ type FixtureManifestEntry = {
     databaseFormat: number;
     lifecycle: number;
     sanitizedDesktopState: 4 | 5 | 6 | 7;
-    codexUsageIndex: 2 | 3 | 6 | 7 | 8 | 9 | 10 | 11;
-    claudeUsageIndex: 3 | 4 | 7 | null;
+    codexUsageIndex: 2 | 3 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
+    claudeUsageIndex: 3 | 4 | 7 | 8 | null;
     updateState: 1 | 2 | 3;
     databaseCoordinator: 1 | null;
   };
@@ -832,9 +832,9 @@ const definitions: FixtureDefinition[] = [
     sourceCommit: "candidate",
     releaseStatus: "candidate",
     revision: "371",
-    lifecycleVersion: 5,
+    lifecycleVersion: 6,
     updateStateVersion: 3,
-    codexUsageIndexVersion: 11,
+    codexUsageIndexVersion: 12,
     hasClaudeUsageIndex: true,
     hasTopModelUsage: true,
     hasExplicitVersions: true,
@@ -852,14 +852,24 @@ function readModelContractVersion(definition: FixtureDefinition): 3 | 4 {
   return definition.hasExplicitVersions ? 4 : 3;
 }
 
-function codexUsageVersion(definition: FixtureDefinition): 2 | 6 | 7 | 8 | 9 | 10 {
+function databaseFormatFor(definition: FixtureDefinition): number {
+  if (!definition.hasExplicitVersions) return definition.lifecycleVersion;
+  if (definition.codexUsageIndexVersion >= 12) return 10;
+  if (definition.codexUsageIndexVersion >= 11) return 9;
+  return definition.codexUsageIndexVersion >= 10 ? 8 : 7;
+}
+
+function codexUsageVersion(
+  definition: FixtureDefinition,
+): FixtureDefinition["codexUsageIndexVersion"] {
   return definition.codexUsageIndexVersion;
 }
 
-function claudeUsageVersion(definition: FixtureDefinition): 3 | 7 | null {
+function claudeUsageVersion(definition: FixtureDefinition): 3 | 7 | 8 | null {
   if (!definition.hasClaudeUsageIndex) {
     return null;
   }
+  if (definition.codexUsageIndexVersion >= 12) return 8;
   return definition.hasExplicitVersions ? 7 : 3;
 }
 
@@ -1068,7 +1078,7 @@ function createLifecycleSchema(database: Database, definition: FixtureDefinition
        ) VALUES (1, 1, 'ready', 1, 0, 30, ?1, ?2, 0)`,
     )
     .run(profileDisplayName, touchGrassId(definition));
-  if (definition.lifecycleVersion === 5) {
+  if (definition.lifecycleVersion >= 5) {
     database.exec(`
       CREATE TABLE provider_settings (
         provider TEXT PRIMARY KEY CHECK (provider IN ('codex', 'claude')),
@@ -1076,6 +1086,22 @@ function createLifecycleSchema(database: Database, definition: FixtureDefinition
       );
       INSERT INTO provider_settings (provider, enabled)
       VALUES ('codex', 0), ('claude', 1);
+    `);
+  }
+  if (definition.lifecycleVersion >= 6) {
+    database.exec(`
+      CREATE TABLE provider_accounts (
+        provider TEXT NOT NULL CHECK (provider IN ('codex', 'claude')),
+        slot INTEGER NOT NULL CHECK (slot >= 1),
+        root TEXT NOT NULL CHECK ((slot = 1 AND root = '') OR (slot > 1 AND root LIKE '/%')),
+        connected INTEGER NOT NULL CHECK (connected IN (0, 1)),
+        generation INTEGER NOT NULL CHECK (generation >= 1),
+        quota_json TEXT,
+        failed INTEGER NOT NULL CHECK (failed IN (0, 1)),
+        PRIMARY KEY (provider, slot)
+      ) STRICT;
+      INSERT INTO provider_accounts (provider, slot, root, connected, generation, failed)
+      VALUES ('codex', 1, '', 1, 1, 0), ('claude', 1, '', 1, 1, 0);
     `);
   }
   database.exec(`PRAGMA user_version = ${definition.lifecycleVersion}`);
@@ -1265,6 +1291,29 @@ function createCodexUsageSchema(database: Database, definition: FixtureDefinitio
       WHERE cost_usd IS NULL;
     ${currentCodexObjects}
   `);
+  if (definition.codexUsageIndexVersion >= 12) {
+    database.exec(`
+      CREATE TABLE codex_usage_file_work (
+        path TEXT NOT NULL,
+        day TEXT NOT NULL,
+        key TEXT NOT NULL,
+        tokens INTEGER NOT NULL,
+        PRIMARY KEY(path, day, key),
+        FOREIGN KEY(path) REFERENCES codex_usage_files(path) ON DELETE CASCADE
+      );
+      CREATE TABLE usage_contributions (
+        provider TEXT NOT NULL CHECK(provider IN ('codex', 'claude')),
+        day TEXT NOT NULL,
+        key TEXT NOT NULL CHECK(length(key) = 64),
+        tokens INTEGER NOT NULL CHECK(tokens >= 0),
+        account INTEGER NOT NULL CHECK(account IN (0, 1)),
+        pending INTEGER NOT NULL DEFAULT 1 CHECK(pending IN (0, 1)),
+        PRIMARY KEY(provider, day, key)
+      ) STRICT;
+      CREATE INDEX usage_contributions_pending
+        ON usage_contributions(pending, day, provider, key);
+    `);
+  }
   setModuleVersion(database, "codex-usage-index", codexUsageVersion(definition));
 
   const path = `fixture-codex-session-${definition.tag}`;
@@ -1819,13 +1868,7 @@ function validateFixtureContents(
   const database = new Database(databasePath, { readonly: true, strict: true });
   try {
     const databaseFormat = Number(scalarValue(database.query("PRAGMA user_version").get()));
-    const expectedDatabaseFormat = definition.hasExplicitVersions
-      ? definition.codexUsageIndexVersion >= 11
-        ? 9
-        : definition.codexUsageIndexVersion >= 10
-          ? 8
-          : 7
-      : definition.lifecycleVersion;
+    const expectedDatabaseFormat = databaseFormatFor(definition);
     if (databaseFormat !== expectedDatabaseFormat) {
       throw new Error(`The database format is wrong for ${definition.tag}.`);
     }
@@ -1846,6 +1889,9 @@ function validateFixtureContents(
       "sanitized_desktop_state",
       "touchgrassbar_schema_versions",
     ];
+    if (definition.codexUsageIndexVersion >= 12) {
+      expectedTables.push("codex_usage_file_work", "usage_contributions");
+    }
     if (definition.codexUsageIndexVersion >= 10)
       expectedTables.push("codex_usage_file_model_hours");
     expectedTables.push(
@@ -1853,8 +1899,9 @@ function validateFixtureContents(
         ? "touchgrassbar_update_state_v3"
         : "touchgrassbar_update_state",
     );
-    if (definition.lifecycleVersion === 5) {
+    if (definition.lifecycleVersion >= 5) {
       expectedTables.push("provider_settings");
+      if (definition.lifecycleVersion >= 6) expectedTables.push("provider_accounts");
     }
     if (definition.hasClaudeUsageIndex) {
       expectedTables.push(
@@ -1973,7 +2020,7 @@ function validateFixtureContents(
     if (definition.hasExplicitVersions) {
       expectedModuleVersions.push(
         { module: "database-coordinator", version: 1 },
-        { module: "desktop-lifecycle", version: 5 },
+        { module: "desktop-lifecycle", version: definition.lifecycleVersion },
         { module: "update-state", version: 3 },
       );
     }
@@ -2198,12 +2245,10 @@ async function writeFixture(definition: FixtureDefinition): Promise<FixtureManif
     }
     createUpdateStateSchema(database, definition);
     if (definition.hasExplicitVersions) {
-      setModuleVersion(database, "desktop-lifecycle", 5);
+      setModuleVersion(database, "desktop-lifecycle", definition.lifecycleVersion);
       setModuleVersion(database, "update-state", 3);
       setModuleVersion(database, "database-coordinator", 1);
-      database.exec(
-        `PRAGMA user_version = ${definition.codexUsageIndexVersion >= 11 ? 9 : definition.codexUsageIndexVersion >= 10 ? 8 : 7}`,
-      );
+      database.exec(`PRAGMA user_version = ${databaseFormatFor(definition)}`);
     }
     database.exec("COMMIT");
     database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
@@ -2227,13 +2272,7 @@ async function writeFixture(definition: FixtureDefinition): Promise<FixtureManif
     sourceCommit: definition.sourceCommit,
     releaseStatus: definition.releaseStatus,
     sourceSchema: {
-      databaseFormat: definition.hasExplicitVersions
-        ? definition.codexUsageIndexVersion >= 11
-          ? 9
-          : definition.codexUsageIndexVersion >= 10
-            ? 8
-            : 7
-        : definition.lifecycleVersion,
+      databaseFormat: databaseFormatFor(definition),
       lifecycle: definition.lifecycleVersion,
       sanitizedDesktopState: readModelVersion(definition),
       codexUsageIndex: codexUsageVersion(definition),
@@ -2242,7 +2281,7 @@ async function writeFixture(definition: FixtureDefinition): Promise<FixtureManif
       databaseCoordinator: definition.hasExplicitVersions ? 1 : null,
     },
     sourceFeatures: {
-      providerSettings: definition.lifecycleVersion === 5,
+      providerSettings: definition.lifecycleVersion >= 5,
       automaticUpdateChecks: definition.updateStateVersion >= 2,
       claudeUsageIndex: definition.hasClaudeUsageIndex,
       retainedUsage: true,

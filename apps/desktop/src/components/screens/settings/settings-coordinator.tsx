@@ -94,6 +94,12 @@ function SettingsCoordinator({
     typeof state.touchGrassId === "string"
       ? {
           displayName: state.displayName,
+          macSettings: {
+            hideCode: delivery.hideRecoveryKey,
+            manage: delivery.manageMacs,
+            pairingCode: view.pairingCode,
+            profileId: state.touchGrassId,
+          },
           recoveryKeySuffix: state.recoveryKeySuffix ?? null,
           touchGrassId: state.touchGrassId,
         }

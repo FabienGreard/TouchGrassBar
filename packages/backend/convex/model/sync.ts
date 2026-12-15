@@ -2,6 +2,7 @@ import type { GenericId } from "convex/values";
 
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { mergeContributions, type ContributionBatch } from "./contributions";
 import { rateLimiter } from "./rateLimits";
 import { requireActiveDevice, type AuthUserReference } from "./profile";
 import { calculateScore, recomputeScores } from "./scores";
@@ -42,27 +43,40 @@ const MAX_ACTIVE_MAC_SEGMENTS_PER_PROVIDER_DAY = 73;
 const MAX_TRANSFER_DAY_CARRYOVERS = 2;
 const PROVIDERS = ["codex", "claude"] as const satisfies readonly Provider[];
 const PROFILE_BACKFILL_DAYS = 30;
-const RETAINED_USAGE_DAYS = 60;
 
 async function upsertDailyUsage(
   ctx: MutationCtx,
   tokenmaxxerId: GenericId<"tokenmaxxers">,
   snapshot: Pick<UsageSnapshot, "provider" | "rankingDay">,
   costUnavailable: boolean,
+  changes?: { accountDelta: number; localDelta: number },
 ) {
-  const segments = await ctx.db
-    .query("usageBuckets")
-    .withIndex("by_tokenmaxxer_id_and_provider_and_ranking_day", (q) =>
-      q
-        .eq("tokenmaxxerId", tokenmaxxerId)
-        .eq("provider", snapshot.provider)
-        .eq("rankingDay", snapshot.rankingDay),
-    )
-    .take(MAX_ACTIVE_MAC_SEGMENTS_PER_PROVIDER_DAY + 1);
+  // Recovery segments cover consecutive periods. A paired Mac can share the
+  // same history. Only its largest snapshot can raise the daily total.
+  const buckets = (linked: true | undefined) =>
+    ctx.db
+      .query("usageBuckets")
+      .withIndex("by_tokenmaxxerId_provider_rankingDay_linked_observedTokens", (q) =>
+        q
+          .eq("tokenmaxxerId", tokenmaxxerId)
+          .eq("provider", snapshot.provider)
+          .eq("rankingDay", snapshot.rankingDay)
+          .eq("linked", linked),
+      );
+  const [segments, largestCopy] = await Promise.all([
+    buckets(undefined).take(MAX_ACTIVE_MAC_SEGMENTS_PER_PROVIDER_DAY + 1),
+    buckets(true).order("desc").first(),
+  ]);
   if (segments.length > MAX_ACTIVE_MAC_SEGMENTS_PER_PROVIDER_DAY) {
     throw new Error("Daily Usage has too many Active Mac segments");
   }
-  const dailyUsage = calculateScore(segments, snapshot.provider, 1, snapshot.rankingDay);
+  let dailyUsage = calculateScore(segments, snapshot.provider, 1, snapshot.rankingDay);
+  if (largestCopy && largestCopy.observedTokens > dailyUsage.tokenScore) {
+    dailyUsage = {
+      tokenScore: largestCopy.observedTokens,
+      apiEquivalentCost: largestCopy.apiEquivalentCost,
+    };
+  }
   const existing = await ctx.db
     .query("userDailyUsage")
     .withIndex("by_tokenmaxxer_id_and_provider_and_ranking_day", (q) =>
@@ -72,9 +86,25 @@ async function upsertDailyUsage(
         .eq("rankingDay", snapshot.rankingDay),
     )
     .unique();
+  const localTokens = (existing?.localTokens ?? 0) + (changes?.localDelta ?? 0);
+  const accountTokens = (existing?.accountTokens ?? 0) + (changes?.accountDelta ?? 0);
+  if (
+    !Number.isSafeInteger(localTokens) ||
+    !Number.isSafeInteger(accountTokens) ||
+    localTokens < 0
+  ) {
+    throw new Error("Daily usage exceeds the safe integer range");
+  }
+  // An account report can include any of the local work. Keep the larger
+  // proved total, including snapshots from older installations.
+  const observedTokens = Math.max(dailyUsage.tokenScore, localTokens, accountTokens);
   const values = {
-    apiEquivalentCost: costUnavailable ? null : dailyUsage.apiEquivalentCost,
-    observedTokens: dailyUsage.tokenScore,
+    ...(changes ? { accountTokens, localTokens } : {}),
+    apiEquivalentCost:
+      costUnavailable || observedTokens !== dailyUsage.tokenScore
+        ? null
+        : dailyUsage.apiEquivalentCost,
+    observedTokens,
     updatedAt: Date.now(),
   };
 
@@ -165,11 +195,18 @@ export async function freezeTransferDayUsage(
   }
 }
 
-function assertBatchSize(snapshots: UsageSnapshot[], profileBackfillAnchor: string | null) {
+function assertBatchSize(
+  snapshots: UsageSnapshot[],
+  profileBackfillAnchor: string | null,
+  contributions?: ContributionBatch,
+) {
   if (profileBackfillAnchor !== null && snapshots.length > 60) {
     throw new Error("a Profile backfill must contain at most 60 Daily Usage Snapshots");
   }
-  if (snapshots.length > 62 || (snapshots.length === 0 && profileBackfillAnchor === null)) {
+  if (
+    snapshots.length > 62 ||
+    (snapshots.length === 0 && profileBackfillAnchor === null && !contributions)
+  ) {
     throw new Error("sync must contain between 1 and 62 Daily Usage Snapshots");
   }
 }
@@ -267,8 +304,8 @@ function validateBatch(
         throw new Error("transfer-day evidence must be observed after Active Mac activation");
       }
     } else if (device.generation === 1) {
-      const firstRetainedDay = subtractRankingDays(today, RETAINED_USAGE_DAYS - 1);
-      if (snapshot.rankingDay < firstRetainedDay || snapshot.rankingDay >= today) {
+      // An unsent snapshot can outlive the local history window.
+      if (snapshot.rankingDay >= today) {
         throw new Error("historical snapshot is outside the retained UTC window");
       }
       assertUsageSnapshot(snapshot, snapshot.rankingDay, now, true);
@@ -276,6 +313,11 @@ function validateBatch(
       if (profileBackfillSnapshots > 60) {
         throw new Error("sync contains too many Profile backfill snapshots");
       }
+    } else if (
+      snapshot.rankingDay > rankingDayAt(device.createdAt) &&
+      snapshot.rankingDay < today
+    ) {
+      assertUsageSnapshot(snapshot, snapshot.rankingDay, now);
     } else {
       assertTransferDayCarryover(snapshot, device, today, now);
       transferDayCarryovers += 1;
@@ -557,10 +599,11 @@ async function planSnapshots(
 async function commitSnapshot(
   ctx: MutationCtx,
   tokenmaxxerId: GenericId<"tokenmaxxers">,
-  deviceId: GenericId<"devices">,
+  device: Doc<"devices">,
   plan: SnapshotPlan,
   costUnavailable: boolean,
 ) {
+  const deviceId = device._id;
   const { correctionAudit, existing, snapshot } = plan;
   const lineage = snapshotCorrectionLineage(snapshot);
   const values = {
@@ -587,6 +630,7 @@ async function commitSnapshot(
   } else {
     bucketId = await ctx.db.insert("usageBuckets", {
       ...values,
+      ...(device.linked ? { linked: true } : {}),
       deviceId,
       provider: snapshot.provider,
       rankingDay: snapshot.rankingDay,
@@ -615,10 +659,11 @@ export async function applyUsageSnapshots(
   activeMacGeneration: number,
   snapshots: UsageSnapshot[],
   profileBackfillAnchor: string | null,
+  contributions?: ContributionBatch,
 ) {
   const now = Date.now();
   const today = rankingDayAt(now);
-  assertBatchSize(snapshots, profileBackfillAnchor);
+  assertBatchSize(snapshots, profileBackfillAnchor, contributions);
   const { device, tokenmaxxer } = await requireActiveDevice(
     ctx,
     authUser,
@@ -644,12 +689,18 @@ export async function applyUsageSnapshots(
     await commitSnapshot(
       ctx,
       tokenmaxxer._id,
-      device._id,
+      device,
       plan,
-      device.generation > 1 && plan.snapshot.rankingDay !== today,
+      device.generation > 1 &&
+        plan.snapshot.rankingDay === rankingDayAt(device.createdAt) &&
+        plan.snapshot.rankingDay !== today,
     );
   }
-  if (committed.length > 0) {
+  const changes = contributions && (await mergeContributions(ctx, device, contributions, today));
+  if (contributions && changes) {
+    await upsertDailyUsage(ctx, tokenmaxxer._id, contributions, false, changes);
+  }
+  if (committed.length > 0 || changes) {
     const syncedAt = Date.now();
     await ctx.db.patch(tokenmaxxer._id, { lastSyncedAt: syncedAt });
     await recomputeScores(ctx, tokenmaxxer._id, today);

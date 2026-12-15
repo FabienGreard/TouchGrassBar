@@ -24,6 +24,7 @@ use std::{
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use super::accounts::{self, Reading};
 use super::registry::resolve_provider_executable;
 use super::{ProviderCorrection, ProviderObservation, ProviderObservationAdapter};
 use crate::daily_usage_aggregate::preserve_best_known_costs;
@@ -116,7 +117,6 @@ impl ClaudeQuotaObservation {
 pub(crate) struct ClaudeProviderObservationAdapter {
     clock: Arc<dyn Clock>,
     database_path: Option<PathBuf>,
-    probe_directory: Option<PathBuf>,
     processes: ProviderProcessSupervisor,
     #[cfg(test)]
     fixture: Option<ClaudeQuotaObservation>,
@@ -136,11 +136,7 @@ impl ClaudeProviderObservationAdapter {
     ) -> Self {
         Self {
             clock,
-            database_path: database_path.clone(),
-            probe_directory: database_path
-                .as_deref()
-                .and_then(Path::parent)
-                .map(|parent| parent.join("claude-quota-probe")),
+            database_path,
             processes,
             #[cfg(test)]
             fixture: None,
@@ -162,7 +158,6 @@ impl ClaudeProviderObservationAdapter {
         Self {
             clock,
             database_path: None,
-            probe_directory: None,
             processes,
             fixture: Some(observation),
             fixture_failure: None,
@@ -184,7 +179,6 @@ impl ClaudeProviderObservationAdapter {
         Self {
             clock,
             database_path: None,
-            probe_directory: None,
             processes: ProviderProcessSupervisor::default(),
             fixture,
             fixture_failure,
@@ -196,42 +190,53 @@ impl ClaudeProviderObservationAdapter {
     fn observe(
         &self,
         now: OffsetDateTime,
-        timeout: StdDuration,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ClaudeQuotaObservation, RefreshFailure> {
+        attempt: &RefreshAttempt,
+    ) -> Result<ProviderSnapshot, RefreshFailure> {
         #[cfg(test)]
         if let Some(failure) = self.fixture_failure {
             return Err(failure);
         }
-
         #[cfg(test)]
         if let Some(observation) = &self.fixture {
-            return Ok(observation.clone());
+            return observation
+                .sanitized_snapshot(now)
+                .map_err(|_| RefreshFailure::SourceUnavailable);
         }
-
-        let probe_directory = self.probe_directory.as_deref().ok_or_else(|| {
-            debug_event("cli_probe_unavailable reason=storage_unavailable");
-            RefreshFailure::SourceUnavailable
-        })?;
-        let executable = resolve_provider_executable(CodingProvider::Claude).ok_or_else(|| {
-            debug_event("cli_probe_unavailable reason=executable_unavailable");
-            RefreshFailure::SourceUnavailable
-        })?;
-        cli_probe::probe_usage(
-            &self.processes,
-            &executable,
-            probe_directory,
-            now,
-            timeout,
-            cancelled,
-        )
-        .map_err(|failure| match failure {
-            cli_probe::ProbeFailure::Cancelled => RefreshFailure::Cancelled,
-            cli_probe::ProbeFailure::Unavailable => {
-                debug_event("cli_probe_unavailable reason=probe_failed");
-                RefreshFailure::SourceUnavailable
+        let path = self
+            .database_path
+            .as_deref()
+            .ok_or(RefreshFailure::SourceUnavailable)?;
+        let executable = resolve_provider_executable(CodingProvider::Claude);
+        accounts::refresh(path, CodingProvider::Claude, attempt, |account, bounded| {
+            let executable = executable
+                .as_deref()
+                .ok_or(RefreshFailure::SourceUnavailable)?;
+            let probe_directory = accounts::probe_directory(path, &account.root);
+            if account.slot != 1 && !account.root.is_dir() {
+                return Err(RefreshFailure::SourceUnavailable);
             }
-        })
+            let observation = cli_probe::probe_usage(
+                &self.processes,
+                executable,
+                &probe_directory,
+                (account.slot != 1).then_some(account.root.as_path()),
+                now,
+                bounded.remaining()?,
+                &|| bounded.is_cancelled(),
+            )
+            .map_err(|failure| match failure {
+                cli_probe::ProbeFailure::Cancelled => RefreshFailure::Cancelled,
+                cli_probe::ProbeFailure::Unavailable => RefreshFailure::SourceUnavailable,
+            })?;
+            let quota = observation
+                .sanitized_snapshot(now)
+                .map_err(|_| RefreshFailure::SourceUnavailable)?;
+            Ok(Reading {
+                quota,
+                partial: !observation.is_complete(),
+            })
+        })?
+        .ok_or(RefreshFailure::SourceUnavailable)
     }
 
     fn observe_usage(
@@ -247,19 +252,15 @@ impl ClaudeProviderObservationAdapter {
             return Some((usage.clone(), None, self.fixture_correction));
         }
 
-        usage::scan_local_usage(
-            self.database_path.as_deref(),
-            self.probe_directory.as_deref(),
-            now,
-        )
-        .as_ref()
-        .map(|local| {
-            (
-                usage::project_usage_periods(Some(local), now),
-                local.top_model_usage.clone(),
-                local.correction,
-            )
-        })
+        usage::scan_local_usage(self.database_path.as_deref(), now)
+            .as_ref()
+            .map(|local| {
+                (
+                    usage::project_usage_periods(Some(local), now),
+                    local.top_model_usage.clone(),
+                    local.correction,
+                )
+            })
     }
 }
 
@@ -286,7 +287,7 @@ impl ProviderObservationAdapter for ClaudeProviderObservationAdapter {
         } else {
             None
         };
-        let (usage, top_model_usage, correction) = projected_usage
+        let (mut usage, top_model_usage, correction) = projected_usage
             .map(|(usage, top_model_usage, correction)| {
                 (
                     preserve_best_known_costs(usage, &cached.usage),
@@ -299,17 +300,10 @@ impl ProviderObservationAdapter for ClaudeProviderObservationAdapter {
         let quota = if skip_quota {
             cached.quota.clone()
         } else {
-            let timeout = attempt.remaining()?;
+            attempt.remaining()?;
             debug_event("cli_probe_started");
-            match self.observe(now, timeout, &|| attempt.is_cancelled()) {
-                Ok(observation) => match observation.sanitized_snapshot(now) {
-                    Ok(snapshot) => snapshot,
-                    Err(()) => {
-                        debug_event("cli_probe_unavailable reason=invalid_quota");
-                        quota_failed = true;
-                        cached.quota.clone()
-                    }
-                },
+            match self.observe(now, attempt) {
+                Ok(snapshot) => snapshot,
                 Err(RefreshFailure::SourceUnavailable) => {
                     quota_failed = true;
                     cached.quota.clone()
@@ -317,6 +311,11 @@ impl ProviderObservationAdapter for ClaudeProviderObservationAdapter {
                 Err(failure) => return Err(failure),
             }
         };
+        super::mark_incomplete_accounts(
+            self.database_path.as_deref(),
+            CodingProvider::Claude,
+            &mut usage,
+        );
         if cached.quota == quota
             && cached.usage == usage
             && cached.top_model_usage == top_model_usage
@@ -348,6 +347,7 @@ pub(super) fn debug_live_quota_report(
         &processes,
         &executable,
         probe_directory,
+        None,
         now,
         StdDuration::from_secs(30),
         &|| false,

@@ -1,6 +1,6 @@
 use crate::{lifecycle, providers, sanitized, updater};
 
-pub(super) const DATABASE_FORMAT_VERSION: i64 = 9;
+pub(super) const DATABASE_FORMAT_VERSION: i64 = 10;
 pub(super) const COORDINATOR_SCHEMA_MODULE: &str = "database-coordinator";
 pub(super) const COORDINATOR_SCHEMA_VERSION: i64 = 1;
 
@@ -42,14 +42,17 @@ pub(super) const TABLES: &[&str] = &[
     "codex_usage_file_model_days",
     "codex_usage_file_model_hours",
     "codex_usage_file_turns",
+    "codex_usage_file_work",
     "codex_usage_files",
     "codex_usage_index_meta",
     "codex_usage_token_snapshots",
     "lifecycle_state",
+    "provider_accounts",
     "provider_settings",
     "sanitized_desktop_state",
     "touchgrassbar_schema_versions",
     "touchgrassbar_update_state_v3",
+    "usage_contributions",
     "usage_sync_correction_lineage",
     "usage_sync_daily_aggregates",
     "usage_sync_generation_activations",
@@ -72,12 +75,15 @@ pub(super) const INDEXES: &[&str] = &[
     "codex_usage_model_days_by_day",
     "codex_usage_snapshots_by_path_timestamp",
     "codex_usage_unpriced_model_days",
+    "usage_contributions_pending",
     "usage_sync_latest_outbox_pending",
 ];
 
 pub(super) const VIEWS: &[&str] = &["touchgrassbar_update_state"];
 
 pub(super) const STRICT_TABLES: &[&str] = &[
+    "provider_accounts",
+    "usage_contributions",
     "usage_sync_correction_lineage",
     "usage_sync_daily_aggregates",
     "usage_sync_generation_activations",
@@ -93,6 +99,18 @@ pub(super) const STRICT_TABLES: &[&str] = &[
 // v0.0.3 through v0.0.9. Case and whitespace do not affect a definition. Any
 // other SQL is a new database shape and needs an explicit migration contract.
 pub(super) const KNOWN_OBJECT_DEFINITIONS: &[&str] = &[
+    concat!(
+        "createtablecodex_usage_file_work(pathtextnotnull,daytextnotnull,",
+        "keytextnotnull,tokensintegernotnull,primarykey(path,day,key),",
+        "foreignkey(path)referencescodex_usage_files(path)ondeletecascade)"
+    ),
+    concat!(
+        "createtableusage_contributions(providertextnotnullcheck(providerin('codex','claude')),",
+        "daytextnotnull,keytextnotnullcheck(length(key)=64),",
+        "tokensintegernotnullcheck(tokens>=0),accountintegernotnullcheck(accountin(0,1)),",
+        "pendingintegernotnulldefault1check(pendingin(0,1)),primarykey(provider,day,key))strict"
+    ),
+    "createindexusage_contributions_pendingonusage_contributions(pending,day,provider,key)",
     "createtablecodex_usage_file_model_hours(pathtextnotnull,daytextnotnull,hourintegernotnullcheck(hourbetween0and23),modeltextnotnull,pricing_input_tokensintegernotnull,pricing_modetextnotnullcheck(pricing_modein('standard','fast')),input_tokensintegernotnull,cached_input_tokensintegernotnull,cache_write_input_tokensintegernotnull,output_tokensintegernotnull,reasoning_output_tokensintegernotnull,observed_tokensintegernotnull,completeintegernotnull,observed_throughtextnotnull,primarykey(path,day,hour,model,pricing_input_tokens,pricing_mode),foreignkey(path)referencescodex_usage_files(path)ondeletecascade)",
     "createindexclaude_usage_frames_by_dayonclaude_usage_frames(day)",
     "createindexclaude_usage_messages_by_dayonclaude_usage_messages(day)",
@@ -414,6 +432,16 @@ pub(super) const KNOWN_OBJECT_DEFINITIONS: &[&str] = &[
         "recovery_disclosure_pendingin(0,1)))"
     ),
     concat!(
+        "createtableprovider_accounts(",
+        "providertextnotnullcheck(providerin('codex','claude')),",
+        "slotintegernotnullcheck(slot>=1),",
+        "roottextnotnullcheck((slot=1androot='')or(slot>1androotlike'/%')),",
+        "connectedintegernotnullcheck(connectedin(0,1)),",
+        "generationintegernotnullcheck(generation>=1),",
+        "quota_jsontext,failedintegernotnullcheck(failedin(0,1)),",
+        "primarykey(provider,slot))strict"
+    ),
+    concat!(
         "createtableprovider_settings(",
         "providertextprimarykeycheck(providerin('codex','claude')),",
         "enabledintegernotnullcheck(enabledin(0,1)))"
@@ -649,6 +677,8 @@ pub(super) const KNOWN_OBJECT_DEFINITIONS: &[&str] = &[
 ];
 
 pub(super) const PRIMARY_KEYS: &[(&str, &[&str])] = &[
+    ("usage_contributions", &["provider", "day", "key"]),
+    ("codex_usage_file_work", &["path", "day", "key"]),
     (
         "codex_usage_file_model_hours",
         &[
@@ -688,6 +718,7 @@ pub(super) const PRIMARY_KEYS: &[(&str, &[&str])] = &[
     ("codex_usage_index_meta", &["key"]),
     ("codex_usage_token_snapshots", &["path", "record_ordinal"]),
     ("lifecycle_state", &["singleton"]),
+    ("provider_accounts", &["provider", "slot"]),
     ("provider_settings", &["provider"]),
     ("sanitized_desktop_state", &["singleton"]),
     ("touchgrassbar_schema_versions", &["module"]),
@@ -725,6 +756,7 @@ pub(super) const PRIMARY_KEYS: &[(&str, &[&str])] = &[
 ];
 
 pub(super) const NULLABLE_COLUMNS: &[(&str, &[&str])] = &[
+    ("provider_accounts", &["quota_json"]),
     (
         "claude_usage_daily",
         &[
@@ -810,6 +842,7 @@ pub(super) const NULLABLE_COLUMNS: &[(&str, &[&str])] = &[
 ];
 
 pub(super) const COLUMN_DEFAULTS: &[(&str, &str, &str)] = &[
+    ("usage_contributions", "pending", "1"),
     ("claude_usage_daily", "cost_modeled", "0"),
     ("claude_usage_daily", "priced_tokens", "0"),
     ("claude_usage_message_supersedes", "aggregate_applied", "1"),
@@ -841,6 +874,13 @@ pub(super) const COLUMN_DEFAULTS: &[(&str, &str, &str)] = &[
 ];
 
 pub(super) const FOREIGN_KEYS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "codex_usage_file_work",
+        "path",
+        "codex_usage_files",
+        "path",
+        "CASCADE",
+    ),
     (
         "codex_usage_file_model_hours",
         "path",
@@ -950,6 +990,12 @@ pub(super) const FOREIGN_KEYS: &[(&str, &str, &str, &str, &str)] = &[
 
 pub(super) const INDEX_DEFINITIONS: &[(&str, &str, &[&str], Option<&str>)] = &[
     (
+        "usage_contributions_pending",
+        "usage_contributions",
+        &["pending", "day", "provider", "key"],
+        None,
+    ),
+    (
         "claude_usage_frames_by_day",
         "claude_usage_frames",
         &["day"],
@@ -1024,6 +1070,16 @@ pub(super) const INDEX_DEFINITIONS: &[(&str, &str, &[&str], Option<&str>)] = &[
 
 pub(super) const TABLE_CHECKS: &[(&str, &[&str])] = &[
     (
+        "usage_contributions",
+        &[
+            "check(providerin('codex','claude'))",
+            "check(length(key)=64)",
+            "check(tokens>=0)",
+            "check(accountin(0,1))",
+            "check(pendingin(0,1))",
+        ],
+    ),
+    (
         "codex_usage_file_model_hours",
         &[
             "check(hourbetween0and23)",
@@ -1063,6 +1119,17 @@ pub(super) const TABLE_CHECKS: &[(&str, &[&str])] = &[
             "check(backfill_window_days=30)",
             "check(display_nameisnullor(length(trim(display_name))between1and40))",
             "check(recovery_disclosure_pendingin(0,1))",
+        ],
+    ),
+    (
+        "provider_accounts",
+        &[
+            "check(providerin('codex','claude'))",
+            "check(slot>=1)",
+            "check((slot=1androot='')or(slot>1androotlike'/%'))",
+            "check(connectedin(0,1))",
+            "check(generation>=1)",
+            "check(failedin(0,1))",
         ],
     ),
     (
@@ -1193,6 +1260,11 @@ pub(super) const TABLE_CHECKS: &[(&str, &[&str])] = &[
 ];
 
 pub(super) const TABLE_COLUMNS: &[(&str, &[&str])] = &[
+    (
+        "usage_contributions",
+        &["provider", "day", "key", "tokens", "account", "pending"],
+    ),
+    ("codex_usage_file_work", &["path", "day", "key", "tokens"]),
     (
         "codex_usage_file_model_hours",
         &[
@@ -1405,6 +1477,18 @@ pub(super) const TABLE_COLUMNS: &[(&str, &[&str])] = &[
             "display_name",
             "touch_grass_id",
             "recovery_disclosure_pending",
+        ],
+    ),
+    (
+        "provider_accounts",
+        &[
+            "provider",
+            "slot",
+            "root",
+            "connected",
+            "generation",
+            "quota_json",
+            "failed",
         ],
     ),
     ("provider_settings", &["provider", "enabled"]),

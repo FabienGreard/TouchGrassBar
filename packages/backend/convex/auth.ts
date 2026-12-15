@@ -35,6 +35,10 @@ function touchGrassPolicy(
   const action = () => actionContext(ctx);
 
   return {
+    authorizeLinkedSession: (args) =>
+      action().runMutation(internal.auth.touchgrassSignup.authorizeLinkedSession, args),
+    claimLinkedMac: (args) =>
+      action().runMutation(internal.auth.touchgrassSignup.claimLinkedMac, args),
     claimRecoveryAuthFinalization: (args) =>
       action().runMutation(internal.auth.profileRecovery.claimRecoveryAuthFinalization, args),
     authorizeProfileSession: (args) =>
@@ -92,6 +96,10 @@ export const createAuthWithRequestIp = (
       "/delete-user/callback",
       "/is-username-available",
       "/link-social",
+      "/list-sessions",
+      "/revoke-session",
+      "/revoke-sessions",
+      "/revoke-other-sessions",
       "/request-password-reset",
       "/reset-password",
       "/sign-in/email",

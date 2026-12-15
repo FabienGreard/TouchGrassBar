@@ -2,6 +2,7 @@ import type { GenericId } from "convex/values";
 
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { activeDevices } from "./profile";
 import { doomerboard, doomerboardKey } from "./doomerboard";
 import {
   SCOPES,
@@ -189,24 +190,27 @@ export async function recomputeScores(
   if (!tokenmaxxer) {
     throw new Error("Tokenmaxxer no longer exists");
   }
-  const activeDeviceId = tokenmaxxer.activeDeviceId;
-  const providerSettings = activeDeviceId
-    ? await ctx.db
+  const devices = await activeDevices(ctx, tokenmaxxer);
+  const settings = await Promise.all(
+    devices.map((device) =>
+      ctx.db
         .query("deviceProviderSettings")
-        .withIndex("by_device_id", (q) => q.eq("deviceId", activeDeviceId))
-        .unique()
-    : null;
-  if (providerSettings && providerSettings.tokenmaxxerId !== tokenmaxxer._id) {
-    throw new Error("provider settings owner is invalid");
-  }
-  const enabledProviders = new Set(
-    providerSettings
-      ? [
-          ...(providerSettings.codexEnabled ? ["codex"] : []),
-          ...(providerSettings.claudeEnabled ? ["claude"] : []),
-        ]
-      : ["codex", "claude"],
+        .withIndex("by_device_id", (q) => q.eq("deviceId", device._id))
+        .unique(),
+    ),
   );
+  const enabledProviders = new Set<string>();
+  for (const setting of settings) {
+    if (setting && setting.tokenmaxxerId !== tokenmaxxerId) {
+      throw new Error("provider settings owner is invalid");
+    }
+    if (setting?.codexEnabled !== false) enabledProviders.add("codex");
+    if (setting?.claudeEnabled !== false) enabledProviders.add("claude");
+  }
+  if (devices.length === 0) {
+    enabledProviders.add("codex");
+    enabledProviders.add("claude");
+  }
   const fromDay = subtractRankingDays(asOfDay, MAX_DAYS_PER_PROVIDER - 1);
   const dailyRows = (
     await Promise.all(

@@ -69,3 +69,25 @@ test("the dialog cannot be dismissed while recovery is running", async () => {
   finishRecovery?.(true);
   await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
 });
+
+test("onboarding adds a Mac with a pairing code and keeps recovery separate", async () => {
+  const onConnect = vi.fn().mockResolvedValue(false);
+  const onRecover = vi.fn();
+  render(
+    <RecoveryDialog onOpenChange={vi.fn()} onRecover={onRecover} onConnect={onConnect} open />,
+  );
+  fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "tg-abc234" } });
+  fireEvent.change(screen.getByLabelText(/Pairing code/), { target: { value: "X".repeat(24) } });
+  fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
+  await waitFor(() =>
+    expect(screen.getByRole("status").textContent).toContain("Could not add this Mac"),
+  );
+  expect(onConnect).toHaveBeenCalledWith({
+    pairingCode: "X".repeat(24),
+    touchGrassId: "TG-ABC234",
+  });
+  expect(onRecover).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Use a Recovery Key" }));
+  expect((screen.getByLabelText(/Recovery Key/) as HTMLInputElement).value).toBe("");
+  expect(screen.getByText(/all other Macs/)).toBeDefined();
+});

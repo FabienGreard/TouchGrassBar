@@ -66,19 +66,19 @@ A full provider observation is required to initialize a Quota Snapshot. A sparse
 
 Observed Usage records three independent facts: its evidence basis is provider-reported or locally derived; its coverage is complete or partial; and current-day availability is current, stale, or unavailable. A period is mixed when its selected Ranking Days use both evidence bases. Complete means the selected evidence proves its declared provider scope and supported token categories through the observation time. Any known gap makes it partial. Partial Observed Tokens still contribute their known value to Token Score, with no imputation. Missing usage is unavailable, never zero or estimated. Completed historical days remain available with their recorded coverage rather than becoming stale with age.
 
-Exactly one source owns each provider and Ranking Day. Provider-reported usage wins when it is present. Valid locally derived usage is the fallback when the provider has no bucket for that day. TouchGrassBar never sums a provider-account total with local tokens for the same day. If neither source has valid evidence, the day is unavailable.
+The default account stays connected after an update. In **Settings → Providers**, select **Add Codex account** or **Add Claude account**. Select a separate folder where the coding tool is already signed in. Use `CODEX_HOME` for Codex or `CLAUDE_CONFIG_DIR` for Claude. Cancel to leave all accounts unchanged. Disconnecting an account stops its refresh and keeps its history. The coding tool stays signed in.
 
-Claude uses its provider total when that total is available for a Ranking Day. Local Claude evidence is the fallback and supplies private cost detail.
+Settings shows the last known quota and any failure for each account. The panel shows the first connected account's quota. A quota reset leaves recorded usage unchanged.
 
-Codex uses an account daily bucket when that bucket is present. If the account response omits a Ranking Day, valid local rollout evidence supplies the locally derived fallback for that day. If the cache retains an older account bucket for an omitted day, local evidence replaces it in the display only when its count is greater and its last usage event is after the bucket's observation time. Otherwise, the saved account count remains selected. A returned account bucket takes priority again, including a lower correction or zero. An omitted bucket is not evidence of zero usage. If neither source has valid evidence, the day is unavailable. A multi-day Codex period can therefore contain provider-reported and locally derived days. Local model evidence also supplies private cost detail and can model an estimate for a provider total. Price coverage does not control token source selection. An unresolved inherited rollout makes the local fallback partial, but it does not discard proved local tokens.
+TouchGrassBar counts each distinct piece of local work once across accounts and Macs. It also keeps the largest reported daily total for each identified account. It compares the sum of account totals with the local total and the accepted snapshots. The largest proved total wins. When the overlap is unknown, the result can be low. Incomplete data stays visible. Missing data never proves zero usage.
 
 Copied Codex history uses one trusted parent and the last safe parent snapshot at or before the fork. TouchGrassBar subtracts that snapshot per token category. Missing, ambiguous, cyclic, or unstable lineage contributes no local tokens and makes local coverage partial.
 
 Local Codex accounting uses cumulative deltas. It does not add cached-input or reasoning subsets again. The pricing tier uses the input size of each request. Claude sums input, cache-creation input, cache-read input, and output. Thinking is already included in Claude output. Claude groups message copies across main and subagent transcripts before it calculates totals. Superseded copies do not contribute. An incomplete message keeps only its proved lower bound and is partial. Unknown schemas fail closed as partial or unavailable.
 
-A Usage Snapshot may replace an earlier provider/day value only with a higher revision. Provider-reported usage that arrives after a locally derived value replaces that value, including when the provider total is lower. Other decreases require explicit stronger evidence from a parser correction; disappearing local logs never reduce a synchronized total. An accepted correction updates the daily total and its derived ranking state together. The revision and reason remain auditable, but “corrected” is not a lasting status or permanent public badge.
+Each Mac sends revisions of its own Usage Snapshots. A decrease requires an explicit correction. Missing logs and older reports cannot erase known usage. When Claude replaces a message, the old message stays excluded on replay.
 
-Usage synchronization contains only the provider/day aggregate, evidence basis, coverage, observation time, revision, and best defensible API-equivalent cost with its pricing basis. Raw logs, provider message or session identifiers, credentials, and file paths remain on the Mac.
+Usage synchronization includes Daily Usage Aggregates and private Usage Contributions. The latter use a digest for one Profile, provider and UTC day. Public scores show provider and Combined totals. Raw logs, provider identifiers, credentials and file paths stay on the Mac.
 
 When a supported native operation fails, TouchGrassBar sends a bounded
 Failure Report for private support access. It contains defined error codes,
@@ -95,9 +95,9 @@ reports expire after 14 days. See
 
 Provider detection, Quota Snapshots, local usage history, and API-Equivalent Cost remain usable without Convex. Profile creation, synchronization, My Tokenmaxxers, and Doomerboards report an honest unavailable or stale state until connectivity returns.
 
-Offline operation is temporary local-first behavior, not a private Profile mode. Pending Daily Usage Aggregates synchronize after connectivity returns and only while the Mac remains the Profile's Active Mac.
+Offline operation is temporary local-first behavior, not a private Profile mode. Pending Daily Usage Aggregates synchronize after connectivity returns and while that Mac remains authorized.
 
-TouchGrassBar retains 60 UTC Ranking Days of sanitized aggregate history for corrections, trends, and synchronization. Its provider-private cost-detail indexes retain only the current UTC Ranking Day and the preceding 29 days. A pricing-manifest update reprices retained details without changing Observed Tokens. Creating a Profile queues only the approved 30-day backfill. Pending Usage Snapshots are bound to the current Active Mac generation; transfer abandons the previous generation's queue without deleting its device-private history.
+Pending uploads stay in the queue until delivery or revocation. TouchGrassBar retains 60 UTC Ranking Days of sanitized aggregate history for corrections, trends, and synchronization. Its provider-private cost-detail indexes retain only the current UTC Ranking Day and the preceding 29 days. A pricing-manifest update reprices retained details without changing Observed Tokens. Creating a Profile queues only the approved 30-day backfill. Pending Usage Snapshots are bound to the current Active Mac generation; transfer abandons the previous generation's queue without deleting its device-private history.
 
 ## Public by design
 
@@ -111,9 +111,9 @@ TouchGrassBar creates a Profile without asking for an email address, social logi
 
 Doomerboard rows show the Display Name and TouchGrass ID together, for example `Fabien #TG-7K4P9D`. Adding a Tokenmaxxer and Profile recovery use the permanent TouchGrass ID, never the Display Name.
 
-The Recovery Key is stored in macOS Keychain and can restore the Profile on another Mac when paired with the TouchGrass ID. Successful recovery requires online confirmation, rotates the Recovery Key, and transfers Active Mac authority. An authenticated Active Mac may securely reveal or rotate its stored key; if the Tokenmaxxer loses both Active Mac access and the current Recovery Key, the Profile is permanently unrecoverable. TouchGrassBar provides no alternative account-recovery channel.
+To add a Mac, open **Settings → Profile → Add a Mac** on an Active Mac. On the new Mac, select **I have a Profile** during setup. Enter the TouchGrass ID and the single-use pairing code within five minutes. Both Macs can sync. Profile Settings shows the last upload for each Mac. Select **Remove** on another Mac to stop its access. Uploaded usage stays in the Profile.
 
-Only one Active Mac may synchronize a Profile at a time. Authority belongs to an opaque TouchGrassBar installation rather than a hardware fingerprint, so an update or reinstall that preserves Keychain remains the same Active Mac. Restoring elsewhere transfers synchronization authority and invalidates every previous session. Multi-device merging and device-management UI are outside the MVP.
+Use the Recovery Key only to restore a Profile. Recovery replaces the key and stops sync on every previous Mac. Pairing leaves the Recovery Key in Keychain on the original Mac. Save the key before removing that Mac. A saved key still works after removal.
 
 ## Explicit non-goals
 
@@ -123,7 +123,6 @@ Only one Active Mac may synchronize a Profile at a time. Authority belongs to an
 - Business-to-business administration or reporting
 - Private accounts or a ranking visibility setting
 - Email, social-login, or user-selected-password onboarding
-- Concurrent synchronization from multiple Macs
 - Web Doomerboards, public profile pages, or browser-based account management
 - Evaluating the quality, value, or content of a Tokenmaxxer's work
 - Ranking by price, subscription tier, quota percentage, or a normalized productivity score

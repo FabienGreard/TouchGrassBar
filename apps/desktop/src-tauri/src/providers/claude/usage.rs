@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fmt, fs,
+    fmt, fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{Duration as StdDuration, Instant},
@@ -20,7 +20,10 @@ use crate::daily_usage_aggregate::{
 use crate::diagnostics::{
     ParserReason, Provider, RecordRejection, RejectionField, RejectionProblem, TokenCounterState,
 };
-use crate::providers::{BoundedUnknownFields, ProviderCorrection, failure_capture};
+use crate::providers::{
+    BoundedUnknownFields, CodingProvider, ProviderCorrection, accounts, contributions,
+    failure_capture,
+};
 use crate::sanitized::{
     ApiEquivalentCostQuality, TopModelUsage, UsageCoverage, UsagePeriods, UsageScanStatus,
     UsageTotal,
@@ -50,9 +53,9 @@ const MAX_ASSISTANT_CONTENT_BLOCKS: usize = 4_096;
 const MAX_CONTENT_METADATA_BYTES: usize = 128;
 const MAX_PRICING_BASIS_BYTES: usize = 256;
 const INVALID_PRICING_MODIFIER: &str = "__invalid__";
-const TRANSCRIPT_PARSER_VERSION: i64 = 16;
+const TRANSCRIPT_PARSER_VERSION: i64 = 17;
 pub(crate) const USAGE_INDEX_SCHEMA_MODULE: &str = "claude-usage-index";
-pub(crate) const USAGE_INDEX_SCHEMA_VERSION: i64 = 7;
+pub(crate) const USAGE_INDEX_SCHEMA_VERSION: i64 = 8;
 const USAGE_AGGREGATE_PARSER_VERSION_KEY: &str = "usage_aggregate_parser_version";
 const PARSER_CORRECTION_PROVENANCE: &str = "parser-correction";
 
@@ -543,7 +546,7 @@ fn parse_transcript_line_inner(_line: &[u8], _dedupe_salt: &[u8; 32]) -> Transcr
     TranscriptLineOutcome::Usage(Box::new(NormalizedMessage {
         frame_key: frame.frame_key,
         supersedes_frame_keys: frame.supersedes_frame_keys,
-        message_key: dedupe_key(&line.message.id, _dedupe_salt),
+        message_key: contributions::work_key("claude-response", &line.message.id),
         day: frame.day,
         observed_at: frame.observed_at,
         model: line.message.model,
@@ -1257,17 +1260,26 @@ fn provider_usage_evidence(
 
 pub(super) fn scan_local_usage(
     database_path: Option<&Path>,
-    probe_directory: Option<&Path>,
     now: OffsetDateTime,
 ) -> Option<LocalUsageObservation> {
-    scan_local_usage_at(
-        database_path?,
-        &claude_config_root()?,
-        probe_directory.unwrap_or_else(|| Path::new("")),
-        now,
-    )
+    let path = database_path?;
+    let roots = accounts::active_roots(path, CodingProvider::Claude)
+        .into_iter()
+        .map(|root| {
+            let probe = accounts::probe_directory(path, &root);
+            (root, probe)
+        })
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return None;
+    }
+    let observation = index_local_usage_roots(path, &roots, now, DEFAULT_SCAN_BUDGET)?;
+    (observation.transcript_source_present
+        && (observation.scan_status == UsageScanStatus::Complete || observation.aggregate_changed))
+        .then_some(observation)
 }
 
+#[cfg(test)]
 fn scan_local_usage_at(
     database_path: &Path,
     config_root: &Path,
@@ -1278,22 +1290,6 @@ fn scan_local_usage_at(
     (observation.transcript_source_present
         && (observation.scan_status == UsageScanStatus::Complete || observation.aggregate_changed))
         .then_some(observation)
-}
-
-fn claude_config_root() -> Option<PathBuf> {
-    let home = env::var_os("HOME").map(PathBuf::from)?;
-    let configured = env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty());
-    Some(match configured {
-        Some(value) => {
-            let path = PathBuf::from(value);
-            if path.is_absolute() {
-                path
-            } else {
-                home.join(path)
-            }
-        }
-        None => home.join(".claude"),
-    })
 }
 
 fn utc_ranking_day(timestamp: OffsetDateTime) -> Date {
@@ -1455,6 +1451,16 @@ fn ensure_index_schema(connection: &mut Connection, database_path: &Path) -> Res
     }
     backup_usage_index_before_migration(connection, database_path, source_version)?;
     let transaction = connection.transaction().map_err(|_| ())?;
+    crate::providers::contributions::install_schema(&transaction).map_err(|_| ())?;
+    if source_version == 7 {
+        transaction
+            .execute(
+                "UPDATE touchgrassbar_schema_versions SET version = ?2 WHERE module = ?1",
+                params![USAGE_INDEX_SCHEMA_MODULE, USAGE_INDEX_SCHEMA_VERSION],
+            )
+            .map_err(|_| ())?;
+        return transaction.commit().map_err(|_| ());
+    }
     transaction
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS touchgrassbar_schema_versions (
@@ -1879,6 +1885,7 @@ fn collect_transcript_files(
 
 #[derive(Clone)]
 struct StoredMessage {
+    work_key: String,
     day: Date,
     observed_at: OffsetDateTime,
     model: String,
@@ -2359,6 +2366,7 @@ fn load_active_provider_messages(
                 Ok((
                     row.get::<_, String>(0)?,
                     StoredMessage {
+                        work_key: row.get(0)?,
                         day: parse_ranking_day(&row.get::<_, String>(1)?)
                             .map_err(|_| rusqlite::Error::InvalidQuery)?,
                         observed_at: OffsetDateTime::parse(&row.get::<_, String>(2)?, &Rfc3339)
@@ -2586,6 +2594,59 @@ fn stored_usage_aggregate_parser_version(connection: &Connection) -> Result<Opti
         .transpose()
 }
 
+fn retire_superseded_messages(
+    connection: &Connection,
+    cutoff: Date,
+    today: Date,
+) -> Result<(), ()> {
+    // The superseded frame can share a message with an active copy. Retire
+    // the message only when no active frame still reports that work.
+    let mut statement = connection
+        .prepare(
+            "SELECT DISTINCT old.day, old.message_key
+         FROM claude_usage_message_supersedes edge
+         JOIN claude_usage_messages old ON old.frame_key = edge.superseded_frame_key
+         JOIN claude_usage_frames replacement ON replacement.frame_key = edge.replacement_frame_key
+         WHERE edge.aggregate_applied = 0 AND edge.parser_version = ?1
+           AND old.parser_version = ?1 AND replacement.parser_version = ?1
+           AND old.day BETWEEN ?2 AND ?3
+           AND NOT EXISTS (
+             SELECT 1 FROM claude_usage_messages active
+             WHERE active.message_key = old.message_key AND active.parser_version = ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM claude_usage_message_supersedes supersedes
+                 WHERE supersedes.superseded_frame_key = active.frame_key
+                   AND supersedes.parser_version = ?1
+               )
+           )",
+        )
+        .map_err(|_| ())?;
+    let rows = statement
+        .query_map(
+            params![
+                TRANSCRIPT_PARSER_VERSION,
+                cutoff.to_string(),
+                today.to_string()
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .map_err(|_| ())?;
+    for row in rows {
+        let (day, work_key) = row.map_err(|_| ())?;
+        let key = contributions::key("claude-message", parse_ranking_day(&day)?, &work_key);
+        connection
+            .execute(
+                "INSERT INTO usage_contributions(provider, day, key, tokens, account)
+             VALUES ('claude', ?1, ?2, 0, 0)
+             ON CONFLICT(provider, day, key) DO UPDATE SET tokens=0, pending=1
+             WHERE usage_contributions.tokens > 0",
+                params![day, key],
+            )
+            .map_err(|_| ())?;
+    }
+    Ok(())
+}
+
 fn load_pending_explicit_supersede_days(
     connection: &Connection,
     cutoff: Date,
@@ -2715,6 +2776,10 @@ fn refresh_daily_aggregates_with_catalog(
     for message in provider_messages {
         let observed_tokens = message.observed_tokens;
         let day = message.day;
+        if observed_tokens > 0 && message.work_key.len() == 64 {
+            let key = contributions::key("claude-message", day, &message.work_key);
+            contributions::record(&transaction, "claude", day, &key, observed_tokens, false)?;
+        }
         let observed_at = message.observed_at;
         let complete = message.complete;
         let entry = daily.entry(day).or_insert_with(|| DailyAccumulator {
@@ -2961,6 +3026,9 @@ fn refresh_daily_aggregates_with_catalog(
             })?;
     }
     if scan_can_prove_complete {
+        if !explicit_corrections.is_empty() {
+            retire_superseded_messages(&transaction, cutoff, today)?;
+        }
         mark_explicit_supersede_edges_applied(&transaction, cutoff, today)?;
     }
     match pricing_catalog {
@@ -3029,6 +3097,7 @@ fn prune_expired_index(connection: &Connection, cutoff: Date, today: Date) -> Re
             &error,
         )
     })?;
+    contributions::prune_expired(&transaction, "claude", cutoff)?;
     transaction
         .execute(
             "DELETE FROM claude_usage_messages WHERE day < ?1 OR day > ?2",
@@ -3273,6 +3342,7 @@ fn read_indexed_daily(
         daily_usage.insert(
             day,
             DailyUsageEvidence {
+                unresolved_overlap: false,
                 observed_tokens,
                 coverage,
                 observed_through: Some(observed_through),
@@ -3636,6 +3706,20 @@ fn index_local_usage_with_budget(
     now: OffsetDateTime,
     budget: ScanBudget,
 ) -> Option<LocalUsageObservation> {
+    index_local_usage_roots(
+        database_path,
+        &[(config_root.to_owned(), probe_directory.to_owned())],
+        now,
+        budget,
+    )
+}
+
+fn index_local_usage_roots(
+    database_path: &Path,
+    roots: &[(PathBuf, PathBuf)],
+    now: OffsetDateTime,
+    budget: ScanBudget,
+) -> Option<LocalUsageObservation> {
     let _failures = failure_capture::ScanFailures::begin();
     let started = Instant::now();
     let max_bytes = budget.max_bytes.min(MAX_TRANSCRIPT_SCAN_BYTES);
@@ -3661,15 +3745,36 @@ fn index_local_usage_with_budget(
         .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
         .ok()?;
 
-    let transcripts_root = config_root.join("projects");
     let stored_files = load_file_summaries(&connection)
         .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
         .ok()?;
-    let transcript_source_missing = match fs::metadata(&transcripts_root) {
-        Ok(metadata) => !metadata.is_dir(),
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-    };
-    if transcript_source_missing {
+    let mut files = Vec::new();
+    let mut traversal_complete = true;
+    let mut probe_exclusion_safe = true;
+    let mut available_roots = 0;
+    for (config_root, probe) in roots {
+        let transcripts = config_root.join("projects");
+        if !transcripts.is_dir() {
+            continue;
+        }
+        available_roots += 1;
+        let exclusion = super::cli_probe::probe_transcript_exclusion(probe, config_root);
+        probe_exclusion_safe &= !matches!(
+            &exclusion,
+            super::cli_probe::ProbeTranscriptExclusion::UnsafeProject(_)
+        );
+        let mut discovered = Vec::new();
+        traversal_complete &=
+            collect_transcript_files(&transcripts, &mut discovered, started, max_millis).is_ok();
+        files.extend(discovered.into_iter().filter(|path| match &exclusion {
+            super::cli_probe::ProbeTranscriptExclusion::None => true,
+            super::cli_probe::ProbeTranscriptExclusion::Exact(excluded) => path != excluded,
+            super::cli_probe::ProbeTranscriptExclusion::UnsafeProject(project) => {
+                !path.starts_with(project)
+            }
+        }));
+    }
+    if available_roots == 0 {
         connection
             .execute(
                 "UPDATE claude_usage_files SET completion_state = 'missing'",
@@ -3703,22 +3808,6 @@ fn index_local_usage_with_budget(
         .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
         .ok();
     }
-    let probe_exclusion =
-        super::cli_probe::probe_transcript_exclusion(probe_directory, config_root);
-    let probe_exclusion_safe = !matches!(
-        &probe_exclusion,
-        super::cli_probe::ProbeTranscriptExclusion::UnsafeProject(_)
-    );
-    let mut files = Vec::new();
-    let traversal_complete =
-        collect_transcript_files(&transcripts_root, &mut files, started, max_millis).is_ok();
-    files.retain(|path| match &probe_exclusion {
-        super::cli_probe::ProbeTranscriptExclusion::None => true,
-        super::cli_probe::ProbeTranscriptExclusion::Exact(excluded) => path != excluded,
-        super::cli_probe::ProbeTranscriptExclusion::UnsafeProject(project) => {
-            !path.starts_with(project)
-        }
-    });
     let cutoff_modified_ns =
         i64::try_from(cutoff.midnight().assume_utc().unix_timestamp_nanos()).ok()?;
     let mut ordered_files = Vec::with_capacity(files.len());
@@ -3765,7 +3854,7 @@ fn index_local_usage_with_budget(
     }
     let mut remaining_bytes = max_bytes;
     let mut all_complete = traversal_complete;
-    let mut failed = !probe_exclusion_safe;
+    let mut failed = !probe_exclusion_safe || available_roots != roots.len();
     let file_scan_context = FileScanContext {
         connection: &connection,
         dedupe_salt: &dedupe_salt,
@@ -3917,6 +4006,41 @@ fn stored_daily_revision(database_path: &Path, day: Date) -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn claude_account_folders_keep_distinct_work_after_disconnect_and_reconnect() {
+        use crate::providers::{CodingProvider::Claude, accounts};
+        let first = FixtureRoot::new();
+        let other = FixtureRoot::new();
+        let db = first.database();
+        crate::lifecycle::DesktopLifecycle::open(&db).unwrap();
+        accounts::set_connected(&db, Claude, 1, false).unwrap();
+        accounts::add(&db, Claude, Some(&first.config())).unwrap();
+        accounts::add(&db, Claude, Some(&other.config())).unwrap();
+        let work = |id, tokens| {
+            transcript_line(
+                id,
+                now(),
+                "claude-sonnet-4-20250514",
+                usage(tokens, 0, 0, 0),
+            )
+        };
+        let path = first.config().join("projects/project-a/session.jsonl");
+        write_transcript(&path, &[work("shared", 100)]);
+        write_transcript(
+            &other.config().join("projects/project-b/copy.jsonl"),
+            &[work("shared", 100), work("other", 40)],
+        );
+        let total = || {
+            scan_local_usage(Some(&db), now()).unwrap().daily_usage[&now().date()].observed_tokens
+        };
+        assert_eq!(total(), 140);
+        accounts::set_connected(&db, Claude, 3, false).unwrap();
+        write_transcript(&path, &[work("shared", 100), work("new", 30)]);
+        assert_eq!(total(), 170);
+        accounts::set_connected(&db, Claude, 3, true).unwrap();
+        assert_eq!(total(), 170);
+    }
 
     #[test]
     fn bounded_scan_keeps_a_rejected_record_after_resuming_valid_usage() {
@@ -4318,6 +4442,7 @@ mod tests {
         let first_day = now.date() - Duration::days(1);
         let second_day = now.date() - Duration::days(2);
         let usage = |tokens| DailyUsageEvidence {
+            unresolved_overlap: false,
             observed_tokens: tokens,
             coverage: UsageCoverage::Complete,
             observed_through: Some(now - Duration::minutes(1)),
@@ -5442,6 +5567,7 @@ mod tests {
     #[test]
     fn conflicting_message_copies_keep_the_larger_whole_record_as_partial() {
         let smaller = StoredMessage {
+            work_key: String::new(),
             day: now().date() - Duration::days(1),
             observed_at: now() - Duration::days(1),
             model: "claude-sonnet-4-5-20250929".to_owned(),
@@ -5453,6 +5579,7 @@ mod tests {
             conflicting_copies: false,
         };
         let larger = StoredMessage {
+            work_key: String::new(),
             day: now().date(),
             observed_at: now(),
             model: "claude-sonnet-4-5-20250929".to_owned(),
@@ -6967,6 +7094,7 @@ mod tests {
     #[test]
     fn pricing_keeps_conflicting_stream_copies_unpriced_in_every_order() {
         let base = StoredMessage {
+            work_key: String::new(),
             day: now().date(),
             observed_at: now() - Duration::minutes(3),
             model: "claude-sonnet-4-5-20250929".to_owned(),
@@ -7562,6 +7690,113 @@ mod tests {
         );
         assert_eq!(stored_message_count(&fixture.database()), 1);
         assert_eq!(stored_frame_count(&fixture.database()), 2);
+    }
+
+    #[test]
+    fn both_macs_upload_one_key_and_supersession_retires_it_even_while_offline() {
+        let first = FixtureRoot::new();
+        let second = FixtureRoot::new();
+        let scan = |mac: &FixtureRoot, lines: &[String]| {
+            let config = mac.config();
+            write_transcript(&config.join("projects/example/session.jsonl"), lines);
+            index_local_usage_at(&mac.database(), &config, &mac.probe(), now()).unwrap();
+            contributions::pending_upload(&mac.database(), now(), now(), CodingProvider::Claude)
+        };
+        let work = |id, tokens| {
+            transcript_line(
+                id,
+                now(),
+                "claude-sonnet-4-20250514",
+                usage(tokens, 0, 0, 0),
+            )
+        };
+        let shared = work("private-original", 100);
+        let before = scan(&first, std::slice::from_ref(&shared));
+        assert_eq!(before, scan(&second, std::slice::from_ref(&shared)));
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0]["tokens"], 100);
+        assert!(!before[0].to_string().contains("private"));
+        let replacement = work("replacement", 40).replacen(
+            r#""timestamp""#,
+            r#""supersedes":["frame-private-original"],"timestamp""#,
+            1,
+        );
+        let corrected = scan(&first, &[shared.clone(), replacement.clone()]);
+        assert_eq!(corrected.len(), 2);
+        assert!(
+            corrected
+                .iter()
+                .any(|entry| entry["key"] == before[0]["key"]
+                    && entry["tokens"] == 0
+                    && entry["superseded"] == true)
+        );
+        assert!(corrected.iter().any(|entry| entry["tokens"] == 40));
+        let surviving = shared.replace("frame-private-original", "frame-copy");
+        let retained = scan(&second, &[shared, surviving, replacement]);
+        assert!(
+            retained
+                .iter()
+                .any(|entry| entry["key"] == before[0]["key"] && entry["tokens"] == 100)
+        );
+
+        let later = now() + Duration::days(65);
+        index_local_usage_at(&first.database(), &first.config(), &first.probe(), later).unwrap();
+        assert_eq!(
+            contributions::pending_upload(&first.database(), now(), later, CodingProvider::Claude),
+            corrected
+        );
+    }
+
+    #[test]
+    fn history_expiry_keeps_only_the_pending_work_that_can_still_sync() {
+        use crate::{sanitized::unavailable_state, usage_sync};
+        for (generation, first_day) in [(1, 29), (2, 0)] {
+            let fixture = FixtureRoot::new();
+            let config = fixture.config();
+            let work = |id, days| {
+                transcript_line(
+                    id,
+                    now() - Duration::days(days),
+                    "claude-sonnet-4-20250514",
+                    usage(100, 0, 0, 0),
+                )
+            };
+            write_transcript(
+                &config.join("projects/example/session.jsonl"),
+                &[work("before", first_day + 1), work("eligible", first_day)],
+            );
+            index_local_usage_at(&fixture.database(), &config, &fixture.probe(), now()).unwrap();
+            let mut connection = Connection::open(fixture.database()).unwrap();
+            let days = |db: &Connection| {
+                db.prepare(
+                    "SELECT day FROM usage_contributions WHERE provider='claude' ORDER BY day",
+                )
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            };
+            assert_eq!(days(&connection).len(), 2);
+            usage_sync::install_usage_sync_schema(&connection).unwrap();
+            let tx = connection.transaction().unwrap();
+            usage_sync::activate_generation(&tx, generation).unwrap();
+            usage_sync::capture_generation_baselines(
+                &tx,
+                generation,
+                &unavailable_state(1),
+                now(),
+                now(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            let later = now() + Duration::days(65);
+            index_local_usage_at(&fixture.database(), &config, &fixture.probe(), later).unwrap();
+            assert_eq!(
+                days(&connection),
+                vec![(now().date() - Duration::days(first_day)).to_string()]
+            );
+        }
     }
 
     #[test]

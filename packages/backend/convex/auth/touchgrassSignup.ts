@@ -5,7 +5,14 @@ import { v } from "convex/values";
 import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { internalMutation } from "../_generated/server";
-import { installationCredentialDigest } from "../model/profile";
+import { recomputeScores } from "../model/scores";
+import { rankingDayAt } from "../model/values";
+import {
+  activeDevices,
+  installationCredentialDigest,
+  macPairingDigest,
+  MAX_LINKED_MACS,
+} from "../model/profile";
 import { TOUCH_GRASS_ID_ALPHABET, validTouchGrassId } from "../model/touchGrassId";
 
 const PREPARATION_LIFETIME_MS = 120_000;
@@ -49,6 +56,22 @@ type RecoveryCommitResult = {
 };
 
 export type TouchGrassPolicyPort = {
+  authorizeLinkedSession: (args: {
+    deviceId: Id<"devices">;
+    sessionId: string;
+  }) => Promise<boolean>;
+  claimLinkedMac: (args: {
+    installationDigest: string;
+    pairingDigest: string | null;
+    touchGrassId: string;
+  }) => Promise<{
+    activeMacActivatedAt: number;
+    activeMacGeneration: number;
+    authSubject: string;
+    deviceId: Id<"devices">;
+    displayName: string;
+    touchGrassId: string;
+  } | null>;
   authorizeProfileSession: (args: {
     activeMacGeneration: number;
     authSubject: string;
@@ -370,11 +393,12 @@ async function failedCredentialKeys(
   secret: string,
   ipAddress: string,
   touchGrassId: unknown,
+  scope: "" | "pair:" | "renew:" = "",
 ): Promise<FailedCredentialKeys> {
   const touchGrassIdInput = touchGrassIdLimitInput(touchGrassId);
   const [ipKey, touchGrassIdKey] = await Promise.all([
-    opaqueLimitKey(secret, "ip", ipAddress),
-    opaqueLimitKey(secret, "touchgrass-id", touchGrassIdInput),
+    opaqueLimitKey(secret, "ip", scope + ipAddress),
+    opaqueLimitKey(secret, "touchgrass-id", scope + touchGrassIdInput),
   ]);
   return { ipKey, touchGrassIdKey };
 }
@@ -383,6 +407,46 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
   return {
     id: "touchgrass-signup",
     endpoints: {
+      connectMac: createAuthEndpoint("/touchgrass/mac", { method: "POST" }, async (ctx) => {
+        const touchGrassId = boundedStringField(ctx.body, "touchGrassId", 9);
+        const code = boundedStringField(ctx.body, "pairingCode", 24);
+        const credential = boundedStringField(ctx.body, "installationCredential", 52);
+        const keys = await failedCredentialKeys(
+          ctx.context.secret,
+          await requestIpAddress(policy),
+          touchGrassId,
+          stringField(ctx.body, "pairingCode") !== null ? "pair:" : "renew:",
+        );
+        const reservationId = await policy.reserveCredentialAttempt(keys).catch(() => null);
+        if (!reservationId) rejectRateLimitedCredential();
+        const claim =
+          touchGrassId &&
+          validTouchGrassId(touchGrassId) &&
+          credential &&
+          INSTALLATION_CREDENTIAL_PATTERN.test(credential)
+            ? await policy.claimLinkedMac({
+                installationDigest: await installationCredentialDigest(credential),
+                pairingDigest: code ? await macPairingDigest(code).catch(() => null) : null,
+                touchGrassId,
+              })
+            : null;
+        const finalized = await policy.finalizeCredentialAttempt({
+          outcome: claim ? "success" : "failure",
+          reservationId,
+        });
+        if (!finalized) rejectRateLimitedCredential();
+        if (!claim) throw new APIError("UNAUTHORIZED", { message: "Mac connection failed." });
+        const { authSubject, deviceId, ...profile } = claim;
+        const session = await ctx.context.internalAdapter.createSession(authSubject);
+        const authorized = await policy
+          .authorizeLinkedSession({ deviceId, sessionId: session.id })
+          .catch(() => false);
+        if (!authorized) {
+          await ctx.context.internalAdapter.deleteSession(session.token);
+          throw new APIError("UNAUTHORIZED", { message: "Mac connection failed." });
+        }
+        return ctx.json({ ...profile, token: session.token });
+      }),
       prepareTouchGrassSignup: createAuthEndpoint(
         "/touchgrass/prepare",
         { method: "POST" },
@@ -965,5 +1029,84 @@ export const expireSignupProof = internalMutation({
     }
     await ctx.db.delete(signupProof._id);
     return null;
+  },
+});
+
+export const claimLinkedMac = internalMutation({
+  args: {
+    installationDigest: v.string(),
+    pairingDigest: v.union(v.string(), v.null()),
+    touchGrassId: v.string(),
+  },
+  returns: v.union(
+    v.null(),
+    v.object({
+      activeMacActivatedAt: v.number(),
+      activeMacGeneration: v.number(),
+      authSubject: v.string(),
+      deviceId: v.id("devices"),
+      displayName: v.string(),
+      touchGrassId: v.string(),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    const profile = await ctx.db
+      .query("tokenmaxxers")
+      .withIndex("by_public_id", (q) => q.eq("publicId", args.touchGrassId))
+      .unique();
+    if (!profile?.activeDeviceId) return null;
+    const devices = await activeDevices(ctx, profile);
+    const existing = devices.find(
+      (device) => device.installationCredentialDigest === args.installationDigest,
+    );
+    const now = Date.now();
+    const result = {
+      activeMacGeneration: 1,
+      authSubject: profile.authSubject,
+      displayName: profile.displayName,
+      touchGrassId: profile.publicId,
+    };
+    if (existing) {
+      // A retry can follow a lost reply. The original installation secret is required.
+      if (!existing.linked) return null;
+      return { ...result, deviceId: existing._id, activeMacActivatedAt: existing.createdAt };
+    }
+    const pairing = profile.macPairing;
+    if (
+      !pairing ||
+      pairing.expiresAt <= now ||
+      pairing.digest !== args.pairingDigest ||
+      !devices.some((device) => device._id === pairing.issuer) ||
+      devices.filter((device) => device.linked).length >= MAX_LINKED_MACS
+    ) {
+      return null;
+    }
+    await ctx.db.patch(profile._id, { macPairing: undefined });
+    const deviceId = await ctx.db.insert("devices", {
+      createdAt: now,
+      generation: 1,
+      installationCredentialDigest: args.installationDigest,
+      lastSeenAt: now,
+      linked: true,
+      tokenmaxxerId: profile._id,
+      usageBackfillCompletedAt: null,
+    });
+    await ctx.db.insert("linkedMacs", { deviceId, sessionId: null, tokenmaxxerId: profile._id });
+    await recomputeScores(ctx, profile._id, rankingDayAt(now));
+    return { ...result, deviceId, activeMacActivatedAt: now };
+  },
+});
+
+export const authorizeLinkedSession = internalMutation({
+  args: { deviceId: v.id("devices"), sessionId: v.string() },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    const link = await ctx.db
+      .query("linkedMacs")
+      .withIndex("by_deviceId", (q) => q.eq("deviceId", args.deviceId))
+      .unique();
+    if (!link) return false;
+    await ctx.db.patch(link._id, { sessionId: args.sessionId });
+    return true;
   },
 });

@@ -2,17 +2,19 @@
 
 ## Responsibility
 
-Convex receives authenticated daily usage snapshots from the Rust native core and owns every public score. It never receives prompts, conversations, provider credentials, cookies, raw logs, or local paths. React has no Convex client, JWT, or session material. The shared Profile recovery dialog may hold the entered Recovery Key only in volatile component state until it sends one narrow native recovery command.
+Convex validates usage from each Active Mac and calculates the public scores. The Mac keeps prompts, conversations, identifiers from providers, credentials, cookies, logs and local paths private. React has no Convex client or Profile session. The pairing and recovery dialogs keep user input only in memory.
 
 The deployed flow is:
 
-`usageBuckets → userDailyUsage → publicUsages → doomerboard`
+`usageBuckets + usageContributions → userDailyUsage → publicUsages → doomerboard`
 
 `deviceProviderSettings → filtered publicUsages recompute`
 
-`usageBuckets` is the synchronization ledger. It owns Active Mac authority,
-revisions, evidence, and correction provenance. `userDailyUsage` is the
-canonical private history for one Tokenmaxxer, provider, and UTC day.
+`usageBuckets` stores revisions and correction evidence for each Active Mac.
+`usageContributions` stores private keys and counts for one Profile, provider
+and UTC day. `userDailyUsage` stores the two sums and the accepted total.
+Older rows can omit the sums until the first contribution arrives.
+
 `publicUsages` materializes each public scope and window. The
 `doomerboard` wraps `@convex-dev/aggregate` only for ordered
 pagination. It does not calculate daily usage or rolling scores.
@@ -43,21 +45,25 @@ device, provider, or failure group. See the
 
 ## Snapshot invariant
 
-The display and synchronization use the same selected Daily Usage Aggregate.
-When a newer Codex local total replaces an omitted, older account bucket,
-both the native queue and backend accept it only if its token count and
-observation time are greater. The new value replaces the old value. A later
-account report can replace that local fallback through the existing audited
-provider-replacement path.
+Each Active Mac sends its own Daily Usage Aggregates. It also sends up to
+256 Usage Contributions for one provider and UTC day. Each key identifies
+one account total or one piece of work within that Profile and day. Only
+the increase over a previous count changes its sum. A superseded Claude
+message keeps a zero count so older copies cannot restore it.
+
+Convex compares the account sum, the local work sum and the snapshot total.
+It keeps the largest value. A snapshot from a paired Mac can increase the
+known total. Only consecutive recovery segments add together. If the merged
+total exceeds the snapshot total, API-Equivalent Cost is unavailable. See
+[ADR 0022](adr/0022-share-usage-across-macs.md).
 
 One Usage Bucket represents one Active Mac generation, Coding Provider, and UTC Ranking Day. Rust sends a cumulative Daily Usage Snapshot with a monotonically increasing revision. The server treats an equal, exact payload as idempotent. A lower revision is stale. An equal revision with different data is also stale if its token total is not lower. The client rebases that snapshot to the server revision plus one. A snapshot is a conflict if its observation time moves backward or an equal revision has a lower unproved total. The client keeps that uncommitted request, records a terminal conflict for the exact revision, and stops retrying it. A new local observation can create a later revision. An older observation cannot overwrite a newer one. A higher revision may increase the total; a decrease is accepted only with an explicit provider-replacement or parser-correction reason. The request pairs that reason with the original correction revision. A later cumulative retry can identify the same correction without a second audit or authority for a new decrease. Disappearance of a local record is never valid downward evidence.
 
-Each request contains at most 62 snapshots and commits atomically. A committed or idempotent acknowledgement names the submitted revision. A conflict result also names the submitted revision, but it does not acknowledge a commit. A stale acknowledgement names the same or a newer server revision. A timeout retry or concurrent duplicate is a no-op; one invalid snapshot rolls back the whole request. An accepted snapshot updates its Usage Bucket. The server then rebuilds the User Daily Usage value from every accepted Active Mac generation segment. It recomputes the derived score state in the same mutation. “Corrected” is audit provenance rather than a lasting public state. The client cannot submit a Tokenmaxxer ID, combined total, Token Score, rank, or public projection.
+Each request contains at most 62 snapshots and commits atomically. A committed or idempotent acknowledgement names the submitted revision. A conflict result also names the submitted revision, but it does not acknowledge a commit. A stale acknowledgement names the same or a newer server revision. A timeout retry or concurrent duplicate is a no-op; one invalid snapshot rolls back the whole request. An accepted snapshot updates its Usage Bucket. The server then updates the private daily total. It recomputes the derived score state in the same mutation. “Corrected” is audit provenance rather than a lasting public state. The client cannot submit a Tokenmaxxer ID, combined total, Token Score, rank, or public projection.
 
 The native synchronization module also keeps one latest-only provider-setting
 outbox row for the Active Mac generation. Its authenticated mutation stores a
-monotonic enabled-provider revision before later usage delivery. Score
-recomputation excludes accepted daily rows for disabled providers. The daily
+monotonic enabled-provider revision before later usage delivery. Scores include a provider when any Active Mac enables it. The daily
 facts stay retained and private to this projection path. A later re-enable
 restores their valid 1-day, 7-day, and 30-day contribution without a new scan.
 A stale provider-setting acknowledgement advances the local revision floor;
@@ -93,20 +99,13 @@ with unavailable API-Equivalent Cost, and recomputes the rolling scores.
 A stale zero-token carryover is complete because the server has a newer
 historical revision. Native removes it. A stale non-zero carryover rebases and
 keeps its carryover tag.
-Normal Usage Snapshots remain limited to the current UTC Ranking Day. The first
-Active Mac can submit one atomic sparse Profile backfill for its server-owned
-creation Ranking Day and the preceding 29 UTC days. This backfill has at most
-60 provider-day rows. The request includes the server-owned creation Ranking
-Day as a completion marker, including when no row is derivable. The marker and
-all rows commit atomically. An exact retry is idempotent. After completion, a
-later historical request can update an existing generation-one bucket at a
-higher revision or add a recovered day inside the original 30-day window.
-The retained 60-day limit still applies. An absent day is not proof of zero
-usage or a permanent exclusion. A post-creation row that was first observed as current can retry after
-its day closes only when `observedAt` is inside that exact UTC day. Later Active
-Mac generations cannot use this authority. Other historical observations can
-occur after their Ranking Day, but they cannot precede that day or exceed the
-clock-skew limit.
+Each generation-one Mac can send one sparse batch for its activation day
+and the preceding 29 UTC days. The batch includes a completion marker and
+up to 60 snapshots. An empty batch can complete setup. Later scans can add
+missing days in that window. An offline Mac can retry an upload after its
+day closes, even after 60 days. A new snapshot for a day after activation
+must have an observation time within that day. A recovered Mac still uses
+the special carryover rules on the day of recovery.
 
 ## Usage-contract verification
 
@@ -184,13 +183,13 @@ documents. This branch does not change a cloud deployment.
 
 ## Authentication boundary
 
-Every protected operation calls one shared authorization guard. The guard validates the live Better Auth session, derives the Tokenmaxxer from the Better Auth user, and never accepts a client-supplied user identifier as authority. Synchronization additionally requires the server-owned Active Mac generation and installation credential. Transfer revokes every earlier session and generation immediately.
-
-Every Profile has a required Auth Session fence. A `null` session is denied.
-An unclaimed Profile uses generation `0` until its first Active Mac claim, and
-the first authorized sign-in replaces both fence values.
-
-Better Auth generated credentials and the desktop session-to-JWT exchange are wired. Active Mac transfer and recovery remain separate implementation gates. Synchronization accepts only the current claimed installation credential and server-owned generation.
+The shared authorization guard checks the live Better Auth session and
+derives the Profile from the authenticated user. A Profile starts at
+generation zero before the first claim. The first Mac keeps its original
+session. Each additional Mac has a separate session in `linkedMacs`.
+Synchronization also requires that Mac's installation credential and generation.
+A pairing code works once for five minutes. Removing an Active Mac ends its
+access. Recovery revokes all previous Macs and invalidates the pairing code.
 
 ## Abuse policy
 

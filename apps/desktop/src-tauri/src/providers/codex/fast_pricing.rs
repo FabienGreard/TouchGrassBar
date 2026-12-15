@@ -631,7 +631,7 @@ fn classify_trace_sources(
     Ok(state.finish())
 }
 
-fn fast_turn_fingerprint(turns: &BTreeMap<String, Option<String>>) -> String {
+pub(super) fn fast_turn_fingerprint(turns: &BTreeMap<String, Option<String>>) -> String {
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in turns.iter().flat_map(|(turn_id, model)| {
         turn_id

@@ -132,11 +132,12 @@ pub(super) fn inspect_registered_modules(connection: &Connection) -> Result<(), 
     let lifecycle_version = explicit_lifecycle_version.unwrap_or(database_format);
     let has_lifecycle = table_exists(connection, "lifecycle_state")?;
     let has_provider_settings = table_exists(connection, "provider_settings")?;
-    if !matches!(lifecycle_version, 0 | 4 | 5)
+    if !matches!(lifecycle_version, 0 | 4 | 5 | 6)
         || (lifecycle_version == 0 && (has_lifecycle || has_provider_settings))
         || (lifecycle_version >= 4 && !has_lifecycle)
         || (lifecycle_version == 4 && has_provider_settings)
-        || (lifecycle_version == 5 && !has_provider_settings)
+        || (lifecycle_version >= 5 && !has_provider_settings)
+        || (lifecycle_version >= 6) != table_exists(connection, "provider_accounts")?
     {
         return Err(DatabaseOpenError::MigrationFailed {
             stage: "inspect-desktop-lifecycle",
@@ -172,7 +173,7 @@ pub(super) fn inspect_registered_modules(connection: &Connection) -> Result<(), 
         "codex_usage_file_days",
     ];
     let codex_table_count = count_tables(connection, &codex_tables)?;
-    if !matches!(codex_version, 0 | 2 | 3 | 6 | 7 | 8 | 9 | 10 | 11)
+    if !matches!(codex_version, 0 | 2 | 3 | 6 | 7 | 8 | 9 | 10 | 11 | 12)
         || (codex_version == 0 && codex_table_count != 0)
         || (codex_version >= 2 && codex_table_count != codex_tables.len())
     {
@@ -195,7 +196,7 @@ pub(super) fn inspect_registered_modules(connection: &Connection) -> Result<(), 
         "claude_usage_daily",
     ];
     let claude_table_count = count_tables(connection, &claude_tables)?;
-    if !matches!(claude_version, 0 | 3 | 4 | 7)
+    if !matches!(claude_version, 0 | 3 | 4 | 7 | 8)
         || (claude_version == 0 && claude_table_count != 0)
         || (claude_version >= 3 && claude_table_count != claude_tables.len())
     {
@@ -523,6 +524,9 @@ fn inspect_known_object_definitions(
     if versions.lifecycle >= 5 {
         expected_objects.push(("table", "provider_settings"));
     }
+    if versions.lifecycle >= 6 {
+        expected_objects.push(("table", "provider_accounts"));
+    }
     if versions.read_model > 0 {
         expected_objects.push(("table", "sanitized_desktop_state"));
     }
@@ -550,6 +554,15 @@ fn inspect_known_object_definitions(
             ("table", "codex_usage_file_days"),
             ("index", "codex_usage_model_days_by_day"),
             ("index", "codex_usage_unpriced_model_days"),
+        ]);
+    }
+    if versions.codex >= 12 {
+        expected_objects.push(("table", "codex_usage_file_work"));
+    }
+    if versions.codex >= 12 || versions.claude >= 8 {
+        expected_objects.extend([
+            ("table", "usage_contributions"),
+            ("index", "usage_contributions_pending"),
         ]);
     }
     if versions.codex >= 10 {
@@ -645,12 +658,12 @@ fn inspect_known_object_definitions(
             },
             ("table", "codex_account_usage_days") => match versions.codex {
                 2 | 3 | 6 | 7 => !definition.contains("observed_attextnotnull"),
-                8..=11 => definition.contains("observed_attextnotnull"),
+                8..=12 => definition.contains("observed_attextnotnull"),
                 _ => false,
             },
             ("table", "codex_account_usage_meta") => match versions.codex {
                 2 | 3 | 6 | 7 => definition.contains("observed_attextnotnull"),
-                8..=11 => definition.contains("refreshed_attextnotnull"),
+                8..=12 => definition.contains("refreshed_attextnotnull"),
                 _ => false,
             },
             ("table", "touchgrassbar_update_state") => match versions.update {

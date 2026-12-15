@@ -127,8 +127,9 @@ export async function requireDiagnosticReporter(
     device.revokedAt !== undefined ||
     device.tokenmaxxerId !== reporter.tokenmaxxerId ||
     device.generation !== reporter.generation ||
-    profile.activeDeviceId !== device._id ||
-    profile.authSessionGeneration !== reporter.generation
+    (!device.linked &&
+      (profile.activeDeviceId !== device._id ||
+        profile.authSessionGeneration !== reporter.generation))
   ) {
     throw new ConvexError("DIAGNOSTIC_AUTHORITY_REJECTED");
   }

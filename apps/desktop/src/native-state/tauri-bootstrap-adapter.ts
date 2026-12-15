@@ -35,6 +35,13 @@ function createTauriBootstrapAdapter(
       closedInvoke(bindings, "complete_bootstrap", "bootstrap-completion-unavailable", {
         displayName,
       }),
+    connectMac: async ({ pairingCode, touchGrassId }) => {
+      const outcome = await closedInvoke(bindings, "connect_mac", "mac-connection-unavailable", {
+        pairingCode,
+        touchGrassId,
+      });
+      return outcome.ok ? { ok: true, value: undefined } : outcome;
+    },
     hide: async () => {
       const outcome = await closedInvoke(bindings, "hide_surface", "surface-unavailable");
       return outcome.ok ? { ok: true, value: undefined } : outcome;

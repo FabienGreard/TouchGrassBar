@@ -8,7 +8,6 @@ use crate::providers::failure_capture;
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
     time::{Duration as StdDuration, Instant},
 };
 
@@ -96,6 +95,7 @@ pub(super) fn probe_usage(
     processes: &ProviderProcessSupervisor,
     executable: &Path,
     probe_directory: &Path,
+    config_root: Option<&Path>,
     observed_at: OffsetDateTime,
     timeout: StdDuration,
     cancelled: &dyn Fn() -> bool,
@@ -113,7 +113,7 @@ pub(super) fn probe_usage(
         );
         ProbeFailure::Unavailable
     })?;
-    if !cleanup_probe_session_artifacts(probe_directory) {
+    if !cleanup_probe_session_artifacts(probe_directory, config_root) {
         probe_event("cli_probe_failed stage=cleanup_pending");
         if cancelled() {
             return Err(ProbeFailure::Cancelled);
@@ -125,7 +125,7 @@ pub(super) fn probe_usage(
         );
         return Err(ProbeFailure::Unavailable);
     }
-    prepare_probe_directory(probe_directory, session_id).map_err(|()| {
+    prepare_probe_directory(probe_directory, &session_id).map_err(|()| {
         failure_capture::claude_quota_access(
             ClaudeQuotaStage::PrepareDirectory,
             AccessReason::ReadFailed,
@@ -133,7 +133,10 @@ pub(super) fn probe_usage(
         );
         ProbeFailure::Unavailable
     })?;
-    let _cleanup = ProbeCleanup(probe_directory.to_path_buf());
+    let _cleanup = ProbeCleanup {
+        probe_directory,
+        config_root,
+    };
 
     let mut command = ProviderCommand::new(executable);
     command.args([
@@ -143,9 +146,15 @@ pub(super) fn probe_usage(
         "--settings",
         "{\"disableDeepLinkRegistration\":\"disable\"}",
         "--session-id",
-        session_id,
+        session_id.as_str(),
     ]);
     command.env("DISABLE_AUTOUPDATER", "1");
+    if let Some(root) = config_root {
+        command
+            .env("CLAUDE_CONFIG_DIR", root)
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR");
+    }
     for (key, _) in env::vars_os() {
         if key.to_string_lossy().starts_with("ANTHROPIC_") {
             command.env_remove(key);
@@ -381,39 +390,32 @@ fn respond_once(
     Ok(true)
 }
 
-fn probe_session_id() -> Result<&'static str, ()> {
-    static SESSION_ID: OnceLock<Option<Zeroizing<String>>> = OnceLock::new();
-    SESSION_ID
-        .get_or_init(|| {
-            let mut bytes = [0_u8; 16];
-            getrandom::fill(&mut bytes).ok()?;
-            bytes[6] = (bytes[6] & 0x0f) | 0x40;
-            bytes[8] = (bytes[8] & 0x3f) | 0x80;
-            let id = format!(
-                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                bytes[0],
-                bytes[1],
-                bytes[2],
-                bytes[3],
-                bytes[4],
-                bytes[5],
-                bytes[6],
-                bytes[7],
-                bytes[8],
-                bytes[9],
-                bytes[10],
-                bytes[11],
-                bytes[12],
-                bytes[13],
-                bytes[14],
-                bytes[15]
-            );
-            bytes.fill(0);
-            Some(Zeroizing::new(id))
-        })
-        .as_deref()
-        .map(String::as_str)
-        .ok_or(())
+fn probe_session_id() -> Result<Zeroizing<String>, ()> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| ())?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let id = format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    );
+    bytes.fill(0);
+    Ok(Zeroizing::new(id))
 }
 
 fn prepare_probe_directory(directory: &Path, session_id: &str) -> Result<(), ()> {
@@ -430,15 +432,21 @@ fn prepare_probe_directory(directory: &Path, session_id: &str) -> Result<(), ()>
     Ok(())
 }
 
-struct ProbeCleanup(PathBuf);
+struct ProbeCleanup<'a> {
+    probe_directory: &'a Path,
+    config_root: Option<&'a Path>,
+}
 
-impl Drop for ProbeCleanup {
+impl Drop for ProbeCleanup<'_> {
     fn drop(&mut self) {
-        let _ = cleanup_probe_session_artifacts(&self.0);
+        let _ = cleanup_probe_session_artifacts(self.probe_directory, self.config_root);
     }
 }
 
-fn cleanup_probe_session_artifacts(probe_directory: &Path) -> bool {
+fn cleanup_probe_session_artifacts(probe_directory: &Path, config_root: Option<&Path>) -> bool {
+    if let Some(root) = config_root {
+        return cleanup_probe_session_artifacts_at(probe_directory, root);
+    }
     if let Some(config_root) = claude_config_root(probe_directory) {
         cleanup_probe_session_artifacts_at(probe_directory, &config_root)
     } else if probe_session_marker_exists(probe_directory) {
@@ -983,6 +991,7 @@ mod tests {
                     &ProviderProcessSupervisor::default(),
                     &executable,
                     &root.0.join("probe"),
+                    None,
                     test_time(),
                     StdDuration::from_millis(100),
                     &|| false
@@ -1016,6 +1025,7 @@ mod tests {
                     &processes,
                     &root.0.join("absent-claude"),
                     &root.0.join("probe"),
+                    None,
                     test_time(),
                     StdDuration::from_secs(1),
                     &|| false,
@@ -1035,6 +1045,7 @@ mod tests {
                     &ProviderProcessSupervisor::default(),
                     &root.0.join("absent-claude"),
                     &root.0.join("probe"),
+                    None,
                     test_time(),
                     StdDuration::from_secs(1),
                     &|| cancelled,
@@ -1432,6 +1443,44 @@ Resets 6:50pm (Europe/Paris)"
 
     #[cfg(unix)]
     #[test]
+    fn concurrent_claude_accounts_use_private_probe_sessions_and_their_own_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = FixtureRoot::new();
+        let executable = fixture.0.join("claude-cli");
+        fs::write(&executable, br##"#!/bin/sh
+[ "$CLAUDE_CONFIG_DIR" = "$0.home1" ] || [ "$CLAUDE_CONFIG_DIR" = "$0.home2" ] || exit 1
+cat .touchgrassbar-claude-probe-session > "$CLAUDE_CONFIG_DIR/session"
+printf '%s\n' 'Current session' '42% used' 'Resets 6:50pm (Europe/Paris)' 'Current week (all models)' '4% used' 'Resets Aug 10 at 6am (Europe/Paris)'
+while :; do sleep 1; done
+"##).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let processes = ProviderProcessSupervisor::default();
+        let probe = |number| {
+            let config = executable.with_extension(format!("home{number}"));
+            fs::create_dir(&config).unwrap();
+            let directory = fixture.0.join(format!("probe{number}"));
+            probe_usage(
+                &processes,
+                &executable,
+                &directory,
+                Some(&config),
+                test_time(),
+                StdDuration::from_secs(3),
+                &|| false,
+            )
+            .unwrap();
+            assert!(!directory.exists());
+            fs::read_to_string(config.join("session")).unwrap()
+        };
+        thread::scope(|scope| {
+            let first = scope.spawn(|| probe(1));
+            let second = probe(2);
+            assert!(first.join().unwrap() != second);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cli_probe_accepts_the_quick_safety_check_before_requesting_usage() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1474,6 +1523,7 @@ while :; do sleep 1; done
             &processes,
             &executable,
             &probe_directory,
+            None,
             test_time(),
             StdDuration::from_secs(5),
             &|| false,
@@ -1524,6 +1574,7 @@ while :; do sleep 1; done
             &processes,
             &executable,
             &fixture.0.join("probe"),
+            None,
             test_time(),
             StdDuration::from_secs(7),
             &|| false,
@@ -1558,6 +1609,7 @@ while :; do sleep 1; done
                 &processes,
                 &executable,
                 &probe_directory,
+                None,
                 test_time(),
                 StdDuration::from_secs(5),
                 &|| task_cancelled.load(Ordering::Acquire),

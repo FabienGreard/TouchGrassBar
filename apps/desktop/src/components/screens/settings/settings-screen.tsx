@@ -21,6 +21,7 @@ import {
   type SettingsSection,
 } from "./settings-section";
 import { SettingsToggleRow } from "./settings-toggle-row";
+import { ProviderAccounts } from "./provider-accounts";
 import { UpdatesSettings } from "./updates-settings";
 
 const settingsSectionDetails: Record<SettingsSection, { description: string; label: string }> = {
@@ -233,21 +234,28 @@ function SettingsScreen({
           {section === "providers" ? (
             <div className="grid gap-3">
               {providers.map((provider) => (
-                <CodingProviderAccessCard
-                  busy={busyProviders}
-                  displayName={provider.displayName}
-                  enabled={provider.enabled}
-                  key={provider.provider}
-                  onCheck={onCheckProviders}
-                  onEnabledChange={
-                    onProviderEnabledChange === undefined
-                      ? undefined
-                      : (enabled) => onProviderEnabledChange(provider.provider, enabled)
-                  }
-                  provider={provider.provider}
-                  savingEnabled={savingProviderSet.has(provider.provider)}
-                  state={provider.state}
-                />
+                <div className="grid gap-1" key={provider.provider}>
+                  <CodingProviderAccessCard
+                    busy={busyProviders}
+                    displayName={provider.displayName}
+                    enabled={provider.enabled}
+                    onCheck={onCheckProviders}
+                    onEnabledChange={
+                      onProviderEnabledChange === undefined
+                        ? undefined
+                        : (enabled) => onProviderEnabledChange(provider.provider, enabled)
+                    }
+                    provider={provider.provider}
+                    savingEnabled={savingProviderSet.has(provider.provider)}
+                    state={provider.state}
+                  />
+                  {provider.enabled ? (
+                    <ProviderAccounts
+                      displayName={provider.displayName}
+                      provider={provider.provider}
+                    />
+                  ) : null}
+                </div>
               ))}
             </div>
           ) : null}

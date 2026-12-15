@@ -30,6 +30,8 @@ type NativeContractExport = {
   doomerboardContractVersion: number;
   doomerboardViewSchema: JsonSchema;
   panelAddTokenmaxxerEvent: string;
+  macResultSchema: JsonSchema;
+  providerAccountsSchema: JsonSchema;
   refreshReceiptSchema: JsonSchema;
   revisionNoticeEvent: string;
   revisionNoticeSchema: JsonSchema;
@@ -73,6 +75,8 @@ const definitions = {
   ...(addTokenmaxxerOutcomeSchema.$defs ?? {}),
   ...(bootstrapStateSchema.$defs ?? {}),
   ...(doomerboardViewSchema.$defs ?? {}),
+  ...(contract.macResultSchema.$defs ?? {}),
+  ...(contract.providerAccountsSchema.$defs ?? {}),
   ...(refreshReceiptSchema.$defs ?? {}),
   ...(schema.$defs ?? {}),
   ...(revisionNoticeSchema.$defs ?? {}),
@@ -250,6 +254,8 @@ export const addTokenmaxxerOutcomeSchema = ${render(pinContractVersion(addTokenm
 export const bootstrapStateSchema = ${render({ ...bootstrapStateSchema, properties: { ...bootstrapStateSchema.properties, contractVersion: { const: contract.bootstrapContractVersion } } })};
 export const doomerboardViewSchema = ${render(pinContractVersion(doomerboardViewSchema, contract.doomerboardContractVersion))};
 export const sanitizedDesktopStateSchema = ${render({ ...schema, properties: { ...schema.properties, contractVersion: { const: contract.contractVersion } } })};
+export const macResultSchema = ${render(contract.macResultSchema)};
+export const providerAccountsSchema = ${render(contract.providerAccountsSchema)};
 export const refreshReceiptSchema = ${render(refreshReceiptSchema)};
 export const revisionNoticeSchema = ${render(revisionNoticeSchema)};
 export const settingsNavigationRequestSchema = ${render(settingsNavigationSchema)};
@@ -261,6 +267,7 @@ export type AddTokenmaxxerOutcome = z.infer<typeof addTokenmaxxerOutcomeSchema>;
 export type BootstrapState = z.infer<typeof bootstrapStateSchema>;
 export type DoomerboardView = z.infer<typeof doomerboardViewSchema>;
 export type SanitizedDesktopState = z.infer<typeof sanitizedDesktopStateSchema>;
+export type MacResult = z.infer<typeof macResultSchema>;
 export type RefreshReceipt = z.infer<typeof refreshReceiptSchema>;
 export type RevisionNotice = z.infer<typeof revisionNoticeSchema>;
 export type SettingsNavigationRequest = z.infer<typeof settingsNavigationRequestSchema>;

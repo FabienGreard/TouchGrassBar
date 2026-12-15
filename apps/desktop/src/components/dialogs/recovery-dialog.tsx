@@ -19,7 +19,13 @@ type ProfileRecoveryCredentials = {
   touchGrassId: string;
 };
 
+type MacPairing = {
+  pairingCode: string;
+  touchGrassId: string;
+};
+
 type RecoveryDialogProps = {
+  onConnect?: ((credentials: MacPairing) => boolean | Promise<boolean>) | undefined;
   onOpenChange: (open: boolean) => void;
   onRecover: (credentials: ProfileRecoveryCredentials) => boolean | Promise<boolean>;
   open: boolean;
@@ -27,13 +33,16 @@ type RecoveryDialogProps = {
 };
 
 function RecoveryDialog({
+  onConnect,
   onOpenChange,
   onRecover,
   open,
   portalContainer = null,
 }: RecoveryDialogProps) {
+  const [useRecovery, setUseRecovery] = useState(false);
+  const connect = useRecovery ? undefined : onConnect;
   const [touchGrassId, setTouchGrassId] = useState("");
-  const [recoveryKey, setRecoveryKey] = useState("");
+  const [credential, setCredential] = useState("");
   const [recoveryFailed, setRecoveryFailed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const touchGrassIdInputId = useId();
@@ -42,8 +51,9 @@ function RecoveryDialog({
   const touchGrassIdInput = useRef<HTMLInputElement>(null);
 
   function reset() {
+    setUseRecovery(false);
     setTouchGrassId("");
-    setRecoveryKey("");
+    setCredential("");
     setRecoveryFailed(false);
     setSubmitting(false);
   }
@@ -76,14 +86,18 @@ function RecoveryDialog({
         position={portalContainer ? "container" : "viewport"}
       >
         <div className="relative px-8 text-center">
-          <DialogTitle className="m-0 text-[14px] font-bold">Recover from another Mac</DialogTitle>
+          <DialogTitle className="m-0 text-[14px] font-bold">
+            {connect ? "Add this Mac" : "Recover from another Mac"}
+          </DialogTitle>
           <DialogDescription className="mt-1 mb-0 text-[10px] leading-4 text-pearl-muted contrast-more:text-pearl-ink">
-            Enter the Profile details stored on your other Mac.
+            {connect
+              ? "Keep your other Macs connected to this Profile."
+              : "Enter the Profile details stored on your other Mac."}
           </DialogDescription>
           <span className="absolute -top-1 -right-1 text-[16px]">
             <DialogClose asChild>
               <Button
-                aria-label="Close recovery dialog"
+                aria-label={connect ? "Close pairing dialog" : "Close recovery dialog"}
                 disabled={submitting}
                 size="icon"
                 type="button"
@@ -103,10 +117,9 @@ function RecoveryDialog({
             setRecoveryFailed(false);
             setSubmitting(true);
             void Promise.resolve(
-              onRecover({
-                recoveryKey: recoveryKey.trim(),
-                touchGrassId: touchGrassId.trim(),
-              }),
+              connect
+                ? connect({ pairingCode: credential.trim(), touchGrassId: touchGrassId.trim() })
+                : onRecover({ recoveryKey: credential.trim(), touchGrassId: touchGrassId.trim() }),
             )
               .then((recovered) => {
                 if (recovered) closeAfterRecovery();
@@ -140,7 +153,7 @@ function RecoveryDialog({
 
           <label className="mt-3 block" htmlFor={recoveryKeyInputId}>
             <small className="block text-[9px] font-semibold text-pearl-muted contrast-more:text-pearl-ink">
-              Recovery Key
+              {connect ? "Pairing code" : "Recovery Key"}
             </small>
             <Input
               aria-describedby={recoveryKeyHelpId}
@@ -149,39 +162,62 @@ function RecoveryDialog({
               disabled={submitting}
               id={recoveryKeyInputId}
               onChange={(event) => {
-                setRecoveryKey(event.target.value);
+                setCredential(event.target.value);
                 setRecoveryFailed(false);
               }}
               onFocus={(event) => event.currentTarget.select()}
-              placeholder={RECOVERY_KEY_PLACEHOLDER}
+              placeholder={connect ? "24 characters" : RECOVERY_KEY_PLACEHOLDER}
               spellCheck={false}
               type="password"
-              value={recoveryKey}
+              value={credential}
             />
             <small
               className="mt-1.5 block text-[8px] leading-4 text-pearl-muted contrast-more:text-pearl-ink"
               id={recoveryKeyHelpId}
             >
-              Find both in TouchGrassBar → Settings → Profile on your other Mac.
+              {connect
+                ? "On the other Mac, open Settings → Profile and select Add a Mac."
+                : "Find both in TouchGrassBar → Settings → Profile on your other Mac."}
             </small>
           </label>
 
-          <div className="mt-3 rounded-[10px] border border-[#d7bd83] bg-[#fff4d9] px-3 py-2.5 text-left">
-            <strong className="block text-[10px] text-[#4f3912]">One-use Recovery Key</strong>
-            <small className="mt-1 block text-[8px] leading-3.5 text-[#6d5a32]">
-              This key works once. After recovery, this Mac takes over and the other Mac stops
-              syncing. A new Recovery Key is created here.
-            </small>
-          </div>
+          {!connect ? (
+            <div className="mt-3 rounded-[10px] border border-[#d7bd83] bg-[#fff4d9] px-3 py-2.5 text-left">
+              <strong className="block text-[10px] text-[#4f3912]">One-use Recovery Key</strong>
+              <small className="mt-1 block text-[8px] leading-3.5 text-[#6d5a32]">
+                Recovery stops sync on all other Macs. This Mac gets a new Recovery Key.
+              </small>
+            </div>
+          ) : null}
+          {onConnect ? (
+            <Button
+              className="mt-3"
+              disabled={submitting}
+              onClick={() => {
+                setCredential("");
+                setRecoveryFailed(false);
+                setUseRecovery(!useRecovery);
+              }}
+              type="button"
+              size="link"
+              variant="link"
+            >
+              {connect ? "Use a Recovery Key" : "Use a pairing code"}
+            </Button>
+          ) : null}
 
           {recoveryFailed ? (
             <div
               className="mt-4 rounded-[10px] border border-sheet-line bg-white/52 px-3 py-2.5"
               role="status"
             >
-              <strong className="block text-[10px]">Profile recovery unavailable</strong>
+              <strong className="block text-[10px]">
+                {connect ? "Could not add this Mac" : "Profile recovery unavailable"}
+              </strong>
               <small className="mt-1 block text-[8px] leading-4 text-pearl-muted">
-                Check the details and try again.
+                {connect
+                  ? "Check the ID and code. Pairing codes expire after five minutes."
+                  : "Check the details and try again."}
               </small>
             </div>
           ) : null}
@@ -193,7 +229,13 @@ function RecoveryDialog({
               </Button>
             </DialogClose>
             <Button disabled={submitting} type="submit">
-              {submitting ? "Recovering…" : "Recover on this Mac"}
+              {connect
+                ? submitting
+                  ? "Adding…"
+                  : "Add this Mac"
+                : submitting
+                  ? "Recovering…"
+                  : "Recover on this Mac"}
             </Button>
           </div>
         </form>
@@ -203,4 +245,4 @@ function RecoveryDialog({
 }
 
 export { RecoveryDialog };
-export type { ProfileRecoveryCredentials, RecoveryDialogProps };
+export type { MacPairing, ProfileRecoveryCredentials, RecoveryDialogProps };

@@ -4,11 +4,13 @@ import { useEffect, useRef } from "react";
 
 import { useCopyText } from "@/components/use-copy-text";
 
+import { MacSettings, type MacSettingsProps } from "./mac-settings";
 import { ProfileEditor } from "./profile-editor";
 import { focusAndSelectRecoveryInput, maskRecoveryKeySuffix } from "./recovery-key-input";
 
 type SettingsProfile = {
   displayName: string;
+  macSettings?: MacSettingsProps;
   recoveryKeySuffix: string | null;
   touchGrassId: string;
 };
@@ -46,10 +48,8 @@ function ProfileSettings({
     (recoveryKeyVisible ? onHideRecoveryKey === undefined : onRevealRecoveryKey === undefined);
 
   useEffect(() => {
-    if (recoveryKey === null || onHideRecoveryKey === undefined) return;
-    focusAndSelectRecoveryInput(recoveryInput.current);
-    return () => onHideRecoveryKey();
-  }, [onHideRecoveryKey, recoveryKey]);
+    if (recoveryKey !== null) focusAndSelectRecoveryInput(recoveryInput.current);
+  }, [recoveryKey]);
 
   function toggleRecoveryKey() {
     if (recoveryKeyVisible) {
@@ -89,6 +89,9 @@ function ProfileSettings({
           touchGrassId={profile.touchGrassId}
         />
       )}
+      {profile?.macSettings ? (
+        <MacSettings key={profile.touchGrassId} {...profile.macSettings} />
+      ) : null}
       <section
         className="mt-1 border-t border-sheet-line pt-5"
         data-profile-recovery-state="native-required"
@@ -104,7 +107,7 @@ function ProfileSettings({
               <small className="mt-0.5 block text-[9px] text-sheet-muted">
                 {profile === null
                   ? "Available when this Profile is ready."
-                  : "Keychain status is not available."}
+                  : "Check the Keychain on the Mac that created or recovered the Profile."}
               </small>
             </div>
           ) : (

@@ -1270,3 +1270,146 @@ test("Profile recovery credential failures are indistinguishable and rate-limite
     ),
   ).resolves.toMatchObject({ status: 429 });
 });
+
+async function pairingFixture() {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-08-05T00:00:00.000Z"));
+  vi.stubEnv("BETTER_AUTH_SECRET", `${crypto.randomUUID()}${crypto.randomUUID()}`);
+  vi.stubEnv("CONVEX_SITE_URL", "https://example.convex.site");
+  const t = testBackend();
+  const profile = await createRecoverableProfile(t);
+  const first = { activeMacGeneration: 1, installationCredential: INSTALLATION_CREDENTIAL };
+  const second = { activeMacGeneration: 1, installationCredential: "B".repeat(52) };
+  const pairingCode = "Q".repeat(24);
+  const connect = (installationCredential: string, code?: string) =>
+    authFetch(t, "/api/auth/touchgrass/mac", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        pairingCode: code,
+        touchGrassId: profile.touchGrassId,
+        installationCredential,
+      }),
+    });
+  const session = async (token: unknown) => {
+    const linkedToken = await authFetch(t, "/api/auth/convex/token", {
+      headers: bearer(String(token)),
+    });
+    expect(linkedToken.status).toBe(200);
+    const payload = jwtPayload(String((await json(linkedToken)).token));
+    return t.withIdentity({
+      sessionId: String(payload.sessionId),
+      subject: profile.user.id,
+      tokenIdentifier: `touchgrass|${profile.user.id}`,
+    });
+  };
+  return { connect, session, first, second, pairingCode, profile, t };
+}
+
+test("pairing keeps the original session, binds each credential, and revokes one Mac", async () => {
+  const { connect, session, first, second, pairingCode, profile } = await pairingFixture();
+  await profile.authenticated.mutation(api.tokenmaxxers.createMacPairing, {
+    ...first,
+    pairingCode,
+  });
+  vi.advanceTimersByTime(301_000);
+  expect((await connect(second.installationCredential, pairingCode)).status).toBe(401);
+  await profile.authenticated.mutation(api.tokenmaxxers.createMacPairing, {
+    ...first,
+    pairingCode,
+  });
+  const result = await connect(second.installationCredential, pairingCode);
+  expect(result.status).toBe(200);
+  const linked = await json(result);
+  expect(linked).toMatchObject({
+    activeMacGeneration: 1,
+    displayName: "Fabien",
+    touchGrassId: profile.touchGrassId,
+  });
+  expect((await connect("C".repeat(52), pairingCode)).status).toBe(401);
+  const other = await session(linked.token);
+  const ensure = { displayName: "Fabien", expectedTouchGrassId: profile.touchGrassId };
+  await expect(
+    other.mutation(api.tokenmaxxers.ensureProfile, {
+      ...ensure,
+      installationCredential: INSTALLATION_CREDENTIAL,
+    }),
+  ).rejects.toThrow("authority-rejected");
+  await expect(
+    other.mutation(api.tokenmaxxers.ensureProfile, {
+      ...ensure,
+      installationCredential: second.installationCredential,
+    }),
+  ).resolves.toMatchObject({ activeMacGeneration: 1 });
+  const macs = await profile.authenticated.mutation(api.tokenmaxxers.listMacs, first);
+  expect(macs).toHaveLength(2);
+  const original = macs.find((mac) => mac.current)!;
+  const added = macs.find((mac) => !mac.current)!;
+  await expect(
+    profile.authenticated.mutation(api.tokenmaxxers.revokeMac, {
+      ...first,
+      deviceId: original.deviceId,
+    }),
+  ).rejects.toThrow("authority-rejected");
+  await profile.authenticated.mutation(api.tokenmaxxers.revokeMac, {
+    ...first,
+    deviceId: added.deviceId,
+  });
+  await expect(other.mutation(api.tokenmaxxers.listMacs, second)).rejects.toThrow(
+    "authority-rejected",
+  );
+  expect((await connect(second.installationCredential)).status).toBe(401);
+  await expect(profile.authenticated.mutation(api.tokenmaxxers.listMacs, first)).resolves.toEqual([
+    original,
+  ]);
+});
+
+test("the added Mac can renew, remove the first Mac, and keep recovery separate", async () => {
+  const { connect, session, first, second, pairingCode, profile, t } = await pairingFixture();
+  await profile.authenticated.mutation(api.tokenmaxxers.createMacPairing, {
+    ...first,
+    pairingCode,
+  });
+  const result = await connect(second.installationCredential, pairingCode);
+  expect(result.status).toBe(200);
+  const renewed = await json(await connect(second.installationCredential));
+  const other = await session(renewed.token);
+  const macs = await other.mutation(api.tokenmaxxers.listMacs, second);
+  const original = macs.find((mac) => !mac.current)!;
+  await other.mutation(api.tokenmaxxers.revokeMac, { ...second, deviceId: original.deviceId });
+  await expect(profile.authenticated.mutation(api.tokenmaxxers.listMacs, first)).rejects.toThrow(
+    "authority-rejected",
+  );
+  await expect(other.mutation(api.tokenmaxxers.listMacs, second)).resolves.toMatchObject([
+    { current: true, lastSyncedAt: null, incomplete: true },
+  ]);
+  const newRecoveryKey = replacementRecoveryKey("F");
+  const recoveryProof = await prepareRecovery(t, profile, recoveryAttemptId("E"), newRecoveryKey);
+  const committed = await authFetch(t, "/api/auth/touchgrass/recovery/commit", {
+    body: JSON.stringify({
+      currentRecoveryKey: profile.recoveryKey,
+      installationCredential: "C".repeat(52),
+      newRecoveryKey,
+      recoveryProof,
+    }),
+    headers: { "content-type": "application/json" },
+    method: "POST",
+  });
+  expect(committed.status).toBe(200);
+  expect((await connect(second.installationCredential)).status).toBe(401);
+});
+
+test("failed pairing attempts cannot block a Mac session renewal or recovery", async () => {
+  const { connect, first, second, pairingCode, profile, t } = await pairingFixture();
+  await profile.authenticated.mutation(api.tokenmaxxers.createMacPairing, {
+    ...first,
+    pairingCode,
+  });
+  expect((await connect(second.installationCredential, pairingCode)).status).toBe(200);
+  for (let index = 0; index < touchGrassAuthPolicy.failedRecoveryKey.attempts; index++) {
+    expect((await connect("C".repeat(52), pairingCode)).status).toBe(401);
+  }
+  expect((await connect("C".repeat(52), pairingCode)).status).toBe(429);
+  expect((await connect(second.installationCredential)).status).toBe(200);
+  await prepareRecovery(t, profile, recoveryAttemptId("E"), replacementRecoveryKey("F"));
+});
