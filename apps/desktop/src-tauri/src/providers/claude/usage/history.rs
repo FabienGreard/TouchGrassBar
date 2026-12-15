@@ -1,14 +1,14 @@
 //! Claude daily totals, model counts, and hourly chart detail from the local index.
 use super::super::{current_pricing_basis, pricing};
 use super::{
-    StoredMessage, TOKEN_HISTORY_RETENTION_DAYS, load_active_provider_messages,
+    ScanSummary, StoredMessage, TOKEN_HISTORY_RETENTION_DAYS, load_active_provider_messages,
     price_stored_message, provider_usage_evidence, read_indexed_daily,
 };
 use crate::daily_usage_aggregate::calculate_daily_usage_aggregates;
 use crate::providers::{
     CodingProvider, ProviderCorrection, normalized_model_display_name, select_top_model_usage,
 };
-use crate::sanitized::{TopModelUsage, UsageScanStatus, UsageTotal};
+use crate::sanitized::{TopModelUsage, UsageTotal};
 use crate::usage_history::{HourPart, ModelDay, ProviderHistoryDetail};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
@@ -31,10 +31,7 @@ pub(crate) fn load_daily_usage_history(
         connection,
         cutoff,
         anchor_day,
-        UsageScanStatus::Complete,
-        true,
-        true,
-        false,
+        ScanSummary::COMPLETE_UNCHANGED,
     )?;
     // Validate all retained messages for sync. The chart uses the same validated
     // messages to resolve copies that span the start of its 30-day window.

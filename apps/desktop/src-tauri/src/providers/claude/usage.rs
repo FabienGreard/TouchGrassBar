@@ -3164,24 +3164,29 @@ fn prune_private_message_details(connection: &Connection, today: Date) -> Result
     })
 }
 
+struct ScanSummary {
+    status: UsageScanStatus,
+    scope_known: bool,
+    transcript_source_present: bool,
+    aggregate_changed: bool,
+}
+
+impl ScanSummary {
+    const COMPLETE_UNCHANGED: Self = Self {
+        status: UsageScanStatus::Complete,
+        scope_known: true,
+        transcript_source_present: true,
+        aggregate_changed: false,
+    };
+}
+
 fn read_indexed_usage(
     connection: &Connection,
     cutoff: Date,
     today: Date,
-    scan_status: UsageScanStatus,
-    scan_scope_known: bool,
-    transcript_source_present: bool,
-    aggregate_changed: bool,
+    scan: ScanSummary,
 ) -> Result<LocalUsageObservation, ()> {
-    let mut local = read_indexed_daily(
-        connection,
-        cutoff,
-        today,
-        scan_status,
-        scan_scope_known,
-        transcript_source_present,
-        aggregate_changed,
-    )?;
+    let mut local = read_indexed_daily(connection, cutoff, today, scan)?;
     local.top_model_usage = read_top_model_usage(connection, today)?;
     Ok(local)
 }
@@ -3190,10 +3195,7 @@ fn read_indexed_daily(
     connection: &Connection,
     cutoff: Date,
     today: Date,
-    scan_status: UsageScanStatus,
-    scan_scope_known: bool,
-    transcript_source_present: bool,
-    aggregate_changed: bool,
+    scan: ScanSummary,
 ) -> Result<LocalUsageObservation, ()> {
     let cost_cutoff = today - Duration::days(COST_DETAIL_RETENTION_DAYS - 1);
     let mut statement = connection
@@ -3216,7 +3218,7 @@ fn read_indexed_daily(
                 "partial" => UsageCoverage::Partial,
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
-            let coverage = if scan_scope_known && scan_status == UsageScanStatus::Complete {
+            let coverage = if scan.scope_known && scan.status == UsageScanStatus::Complete {
                 stored_coverage
             } else {
                 UsageCoverage::Partial
@@ -3325,12 +3327,12 @@ fn read_indexed_daily(
         daily_cost,
         top_model_usage: None,
         pricing_basis,
-        scan_status,
+        scan_status: scan.status,
         latest_pending_modified_at: parse_modified(latest_pending_ns)?,
         latest_error_modified_at: parse_modified(latest_error_ns)?,
-        scan_scope_known,
-        transcript_source_present,
-        aggregate_changed,
+        scan_scope_known: scan.scope_known,
+        transcript_source_present: scan.transcript_source_present,
+        aggregate_changed: scan.aggregate_changed,
         daily_corrections,
         correction,
     })
@@ -3691,10 +3693,12 @@ fn index_local_usage_with_budget(
             &connection,
             cutoff,
             today,
-            UsageScanStatus::Unavailable,
-            false,
-            false,
-            aggregate_changed,
+            ScanSummary {
+                status: UsageScanStatus::Unavailable,
+                scope_known: false,
+                transcript_source_present: false,
+                aggregate_changed,
+            },
         )
         .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
         .ok();
@@ -3844,10 +3848,12 @@ fn index_local_usage_with_budget(
         &connection,
         cutoff,
         today,
-        scan_status,
-        traversal_complete && !failed && probe_exclusion_safe,
-        true,
-        aggregate_changed,
+        ScanSummary {
+            status: scan_status,
+            scope_known: traversal_complete && !failed && probe_exclusion_safe,
+            transcript_source_present: true,
+            aggregate_changed,
+        },
     )
     .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
     .ok()
@@ -7716,10 +7722,7 @@ mod tests {
             &connection,
             cutoff,
             now().date(),
-            UsageScanStatus::Complete,
-            true,
-            true,
-            false,
+            ScanSummary::COMPLETE_UNCHANGED,
         )
         .expect("an unproved decrease must keep the accepted lower bound");
         assert_eq!(
@@ -7928,10 +7931,7 @@ mod tests {
             &connection,
             cutoff,
             now().date(),
-            UsageScanStatus::Complete,
-            true,
-            true,
-            false,
+            ScanSummary::COMPLETE_UNCHANGED,
         )
         .unwrap();
         assert_eq!(
@@ -9259,10 +9259,12 @@ mod tests {
             &connection,
             cutoff,
             now().date(),
-            UsageScanStatus::Unavailable,
-            false,
-            true,
-            aggregate_changed,
+            ScanSummary {
+                status: UsageScanStatus::Unavailable,
+                scope_known: false,
+                transcript_source_present: true,
+                aggregate_changed,
+            },
         )
         .unwrap();
         let expected_basis = format!("{old_basis} + {NEW_BASIS}");
