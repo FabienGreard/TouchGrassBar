@@ -12,6 +12,8 @@ html[data-desktop-preview="true"] [data-slot="native-window"] {
   width: min(760px, calc(100vw - 48px));
   height: 580px;
   min-height: 580px;
+  border-radius: 14px;
+  box-shadow: var(--shadow-native-sheet);
 }
 
 html[data-desktop-preview="true"] [data-slot="panel-viewport"] {
@@ -19,34 +21,38 @@ html[data-desktop-preview="true"] [data-slot="panel-viewport"] {
   box-shadow: var(--shadow-panel-glass);
 }
 
-[data-mac-preview] [data-slot="native-window"] {
-  border-radius: 14px;
-  box-shadow: var(--shadow-native-sheet);
+.preview-guide {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  max-width: min(760px, calc(100vw - 48px));
+  min-height: 36px;
+  margin-bottom: 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-sheet-muted);
+}
+.preview-guide strong {
+  color: var(--color-sheet-ink);
+}
+.preview-guide code {
+  user-select: text;
+  color: var(--color-sheet-ink);
+  overflow-wrap: anywhere;
 }
 
-/* Keep the Settings navigation accessible in a narrow browser pane. */
-@media (width < 680px) {
-  [data-mac-preview="settings"] [data-slot="native-window"] {
-    grid-template-rows: auto minmax(0, 1fr);
+@media (width < 808px) {
+  html[data-desktop-preview="true"] [data-slot="native-window"] {
+    grid-template-columns: minmax(150px, 28%) minmax(0, 1fr);
   }
-
-  [data-mac-preview="settings"] [data-slot="native-window-sidebar"] {
+  html[data-desktop-preview="true"] [data-slot="native-window-sidebar"] {
     display: flex;
-    height: auto;
-    padding: 8px 12px;
-    border: 0;
+    padding-inline: 12px;
   }
-
-  [data-mac-preview="settings"] [data-slot="native-window-sidebar"] > :not(nav) {
-    display: none;
-  }
-
-  [data-mac-preview="settings"] [data-slot="native-window-nav"] {
-    display: flex;
-    margin: 0;
-  }
-
-  [data-mac-preview] [data-slot="native-window-content"] {
-    padding: clamp(12px, 4vw, 24px);
+  html[data-desktop-preview="true"]
+    [data-slot="native-window"]:has([aria-label="Settings sections"])
+    [data-slot="native-window-content"] {
+    padding: 24px;
   }
 }

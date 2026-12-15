@@ -3,10 +3,12 @@ import type { AccountSummary, CodingProvider } from "@touchgrass/contracts";
 import { Button } from "@touchgrass/ui";
 import { useState } from "react";
 
-import { providerAccounts as nativeProviderAccounts } from "@/native-state/tauri-provider-accounts-adapter";
+import { providerAccounts } from "@/native-state/tauri-provider-accounts-adapter";
+
+export type ProviderAccountsAdapter = typeof providerAccounts;
 
 type ProviderProps = {
-  providerAccounts?: typeof nativeProviderAccounts | undefined;
+  accountAdapter?: ProviderAccountsAdapter | undefined;
   displayName: string;
   provider: CodingProvider;
 };
@@ -35,23 +37,19 @@ function AccountQuota({ account }: { account: AccountSummary }) {
   );
 }
 
-function AccountList({
-  displayName,
-  provider,
-  providerAccounts = nativeProviderAccounts,
-}: ProviderProps) {
+function AccountList({ accountAdapter = providerAccounts, displayName, provider }: ProviderProps) {
   const [page, setPage] = useState(0);
   const accounts = useQuery({
     queryKey: ["provider-accounts", provider, page],
-    queryFn: () => providerAccounts.read(provider, page),
+    queryFn: () => accountAdapter.read(provider, page),
     retry: false,
     refetchInterval: 5_000,
   });
   const change = useMutation({
     mutationFn: (account: AccountSummary | null) =>
       account
-        ? providerAccounts.setConnected(provider, account.slot, !account.connected)
-        : providerAccounts.add(provider),
+        ? accountAdapter.setConnected(provider, account.slot, !account.connected)
+        : accountAdapter.add(provider),
     onSuccess: (status) => (status === "saved" ? accounts.refetch() : undefined),
   });
   const current = accounts.data?.status === "available" ? accounts.data : null;
@@ -63,15 +61,9 @@ function AccountList({
   return (
     <div className="grid gap-3 px-4 pb-4 text-[11px] leading-4 text-sheet-muted">
       <p className="m-0">
-        {import.meta.env.DEV && providerAccounts !== nativeProviderAccounts ? (
-          "This preview uses sample accounts and quotas. Reload the page to reset changes."
-        ) : (
-          <>
-            Select the {provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"} folder for
-            another signed-in account. The panel shows the first connected account’s quota.
-            Disconnecting keeps recorded usage and leaves the coding tool signed in.
-          </>
-        )}
+        Select the {provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"} folder for another
+        signed-in account. The panel shows the first connected account’s quota. Disconnecting keeps
+        recorded usage and leaves the coding tool signed in.
       </p>
       {accounts.data?.status === "unavailable" || accounts.isError ? (
         <span role="alert">Could not read the accounts.</span>

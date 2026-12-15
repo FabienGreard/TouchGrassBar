@@ -5,8 +5,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 
-import { createPreviewProviderAccounts } from "@/dev/preview-provider-accounts";
+import { createPreviewAccounts } from "@/dev/preview-accounts";
+import { usePreviewAccounts } from "@/dev/preview-folder";
 
+import type { ProviderAccountsAdapter } from "./provider-accounts";
 import { SettingsScreen } from "./settings-screen";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -17,6 +19,23 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+function PreviewSettings() {
+  const { accountAdapter, folderDialog } = usePreviewAccounts();
+  return (
+    <>
+      <SettingsScreen
+        accountAdapter={accountAdapter}
+        providers={[
+          { provider: "codex", displayName: "Codex", enabled: true, state: "detected" },
+          { provider: "claude", displayName: "Claude", enabled: true, state: "detected" },
+        ]}
+        section="providers"
+      />
+      {folderDialog}
+    </>
+  );
+}
+
 async function clickAccountButton(name: string) {
   const button = await screen.findByRole("button", { name });
   await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
@@ -26,20 +45,17 @@ async function clickAccountButton(name: string) {
 test("the browser preview changes sample accounts without calling native commands", async () => {
   render(
     <QueryClientProvider client={new QueryClient()}>
-      <SettingsScreen
-        providerAccounts={createPreviewProviderAccounts()}
-        providers={[
-          { provider: "codex", displayName: "Codex", enabled: true, state: "detected" },
-          { provider: "claude", displayName: "Claude", enabled: true, state: "detected" },
-        ]}
-        section="providers"
-      />
+      <PreviewSettings />
     </QueryClientProvider>,
   );
   for (const name of ["Codex", "Claude"]) {
     await clickAccountButton(`Manage ${name} accounts`);
     await screen.findByText(`${name} account 2`);
     await clickAccountButton(`Add ${name} account…`);
+    await screen.findByRole("dialog", { name: `Add ${name} account` });
+    await clickAccountButton("Cancel");
+    await clickAccountButton(`Add ${name} account…`);
+    await clickAccountButton("Use sample folder");
     await clickAccountButton(`Disconnect ${name} account 3`);
     await clickAccountButton(`Reconnect ${name} account 3`);
     await screen.findByRole("button", { name: `Disconnect ${name} account 3` });
@@ -112,10 +128,11 @@ test.each(["codex", "claude"] as const)(
   },
 );
 
-function openCodexAccounts() {
+function openCodexAccounts(accountAdapter?: ProviderAccountsAdapter) {
   render(
     <QueryClientProvider client={new QueryClient()}>
       <SettingsScreen
+        accountAdapter={accountAdapter}
         providers={[{ provider: "codex", displayName: "Codex", enabled: true, state: "detected" }]}
         section="providers"
       />
@@ -123,6 +140,18 @@ function openCodexAccounts() {
   );
   fireEvent.click(screen.getByRole("button", { name: "Manage Codex accounts" }));
 }
+
+test("reconnecting a sample account clears its stale quota warning", async () => {
+  openCodexAccounts(createPreviewAccounts());
+  await screen.findByText(/Could not read the account\./);
+  await clickAccountButton("Disconnect Codex account 2");
+  await clickAccountButton("Reconnect Codex account 2");
+  await screen.findByRole("button", { name: "Disconnect Codex account 2" });
+  expect(screen.queryByText(/Could not read the account\./)).toBeNull();
+  await clickAccountButton("Add Codex account…");
+  await screen.findByRole("button", { name: "Disconnect Codex account 3" });
+  expect(invoke).not.toHaveBeenCalled();
+});
 
 test("rejects account pages larger than the native limit", async () => {
   vi.mocked(invoke).mockResolvedValue({

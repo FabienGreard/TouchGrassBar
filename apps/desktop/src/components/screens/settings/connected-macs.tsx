@@ -22,22 +22,13 @@ type ProfileAccess = {
   replaceRecoveryKey: () => Promise<boolean>;
 };
 
-function ConnectedMacs({ access }: { access: ProfileAccess }) {
-  const [pairing, setPairing] = useState<"idle" | "creating" | "failed">("idle");
+function ConnectedMacs({ access, touchGrassId }: { access: ProfileAccess; touchGrassId: string }) {
   const [target, setTarget] = useState<TrustedMac | "replace" | null>(null);
   const [status, setStatus] = useState<"idle" | "saving" | "failed" | "saved">("idle");
   const opener = useRef<HTMLButtonElement>(null);
-  const pairingButton = useRef<HTMLButtonElement>(null);
   const statusText = useRef<HTMLParagraphElement>(null);
   const saving = status === "saving";
   const replacing = target === "replace";
-
-  async function createPairingCode() {
-    if (pairing === "creating") return;
-    setPairing("creating");
-    const created = await access.createPairingCode();
-    setPairing(created ? "idle" : "failed");
-  }
 
   function confirm(button: HTMLButtonElement, action: TrustedMac | "replace") {
     opener.current = button;
@@ -69,36 +60,14 @@ function ConnectedMacs({ access }: { access: ProfileAccess }) {
           <Button size="quiet" type="button" variant="ghost" onClick={access.refreshMacs}>
             Refresh list
           </Button>
-          <Button
-            ref={pairingButton}
-            onClick={() => void createPairingCode()}
-            aria-disabled={pairing === "creating"}
-            aria-expanded={Boolean(access.pairingCode)}
-            type="button"
-          >
-            {pairing === "creating"
-              ? "Creating code…"
-              : access.pairingCode
-                ? "New code"
-                : "Add a Mac"}
-          </Button>
+          <PairingCode
+            code={access.pairingCode}
+            onCreate={access.createPairingCode}
+            onHide={access.hideCode}
+            touchGrassId={touchGrassId}
+          />
         </div>
       </div>
-      {access.pairingCode ? (
-        <PairingCode
-          code={access.pairingCode}
-          onExpire={access.hideCode}
-          onHide={() => {
-            access.hideCode();
-            pairingButton.current?.focus();
-          }}
-        />
-      ) : null}
-      {pairing === "failed" ? (
-        <p className="m-0 text-[10px]" role="alert">
-          Could not create a pairing code. Check your connection and try again.
-        </p>
-      ) : null}
       {access.macs ? (
         <ul className="m-0 grid list-none divide-y divide-sheet-line rounded-[12px] border border-sheet-line bg-sheet-row px-3">
           {access.macs.map((mac) => (

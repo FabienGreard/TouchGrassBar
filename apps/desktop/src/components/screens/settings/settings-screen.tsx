@@ -13,7 +13,6 @@ import { useState } from "react";
 
 import { CodingProviderAccessCard } from "@/components/provider-access/card";
 import type { SettingsProviderAccessPresentation } from "@/components/provider-access/presentation";
-import type { providerAccounts } from "@/native-state/tauri-provider-accounts-adapter";
 
 import { ProfileSettings, type SettingsProfile } from "./profile-settings";
 import {
@@ -22,7 +21,7 @@ import {
   type SettingsSection,
 } from "./settings-section";
 import { SettingsToggleRow } from "./settings-toggle-row";
-import { ProviderAccounts } from "./provider-accounts";
+import { ProviderAccounts, type ProviderAccountsAdapter } from "./provider-accounts";
 import { UpdatesSettings } from "./updates-settings";
 
 const settingsSectionDetails: Record<SettingsSection, { description: string; label: string }> = {
@@ -40,6 +39,7 @@ const settingsSectionDetails: Record<SettingsSection, { description: string; lab
   },
 };
 type SettingsScreenProps = {
+  accountAdapter?: ProviderAccountsAdapter | undefined;
   autoUpdates?: boolean | null | undefined;
   busyProviders?: boolean | undefined;
   launchAtLogin?: boolean | null | undefined;
@@ -65,7 +65,6 @@ type SettingsScreenProps = {
   pendingDisplayName?: string | null | undefined;
   profile?: SettingsProfile | null | undefined;
   profileProvisioning?: ProfileProvisioningStatus | undefined;
-  providerAccounts?: typeof providerAccounts | undefined;
   recoveryFailed?: boolean | undefined;
   providers?: readonly SettingsProviderAccessPresentation[] | undefined;
   recoveryKey?: string | null | undefined;
@@ -77,6 +76,7 @@ type SettingsScreenProps = {
 };
 
 function SettingsScreen({
+  accountAdapter,
   autoUpdates = null,
   busyProviders = false,
   launchAtLogin = null,
@@ -100,7 +100,6 @@ function SettingsScreen({
   pendingDisplayName = null,
   profile = null,
   profileProvisioning = "not-authorized",
-  providerAccounts,
   providers = [],
   recoveryFailed = false,
   recoveryKey = null,
@@ -254,7 +253,7 @@ function SettingsScreen({
                   />
                   {provider.enabled ? (
                     <ProviderAccounts
-                      providerAccounts={providerAccounts}
+                      accountAdapter={accountAdapter}
                       displayName={provider.displayName}
                       provider={provider.provider}
                     />

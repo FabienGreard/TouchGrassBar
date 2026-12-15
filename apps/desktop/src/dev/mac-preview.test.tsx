@@ -7,8 +7,12 @@ import { DevPreviewApp } from "./dev-preview-app";
 
 afterEach(cleanup);
 
-function openDemo() {
-  window.history.replaceState(null, "", "/?demo=macs");
+function openProfile() {
+  window.history.replaceState(
+    null,
+    "",
+    "/?window=settings&fixture=current&syncStatus=synced#settings-profile",
+  );
   render(
     <QueryClientProvider client={new QueryClient()}>
       <DevPreviewApp />
@@ -16,11 +20,22 @@ function openDemo() {
   );
 }
 
-test("the browser demo pairs a Mac and can forget it without using native credentials", async () => {
-  openDemo();
-  fireEvent.click(screen.getByRole("button", { name: "Add a Mac" }));
-  const code = (await screen.findByLabelText<HTMLInputElement>("Pairing code")).value;
-  fireEvent.click(screen.getByRole("button", { name: "New Mac" }));
+test("the desktop viewer pairs a Mac and can forget it without using native credentials", async () => {
+  openProfile();
+  expect(screen.getByRole("complementary", { name: "Development preview" })).toBeDefined();
+  const opener = screen.getByRole("button", { name: "Add a Mac" });
+  fireEvent.click(opener);
+  const popup = within(await screen.findByRole("dialog", { name: "Add a Mac" }));
+  const first = (await popup.findByLabelText<HTMLInputElement>("Pairing code")).value;
+  fireEvent.click(popup.getByRole("button", { name: "New code" }));
+  const code = (await popup.findByLabelText<HTMLInputElement>("Pairing code")).value;
+  expect(code).not.toBe(first);
+  expect(code).toHaveLength(24);
+  fireEvent.click(popup.getByRole("button", { name: "Done" }));
+  await waitFor(() => expect(document.activeElement).toBe(opener));
+  expect(screen.queryByLabelText("Pairing code")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Open second Mac" }));
+  expect(screen.queryByText(code)).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "I have a Profile" }));
   fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: code } });
   fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "TG-7K4P9D" } });
@@ -32,8 +47,8 @@ test("the browser demo pairs a Mac and can forget it without using native creden
   expect(screen.getByText("Mac 2")).toBeDefined();
 });
 
-test("the demo warns before key-only recovery and shows the new key on the remaining Mac", async () => {
-  openDemo();
+test("the desktop viewer warns before key-only recovery and shows the new key on the remaining Mac", async () => {
+  openProfile();
   fireEvent.click(screen.getByRole("button", { name: "Enter Recovery Key…" }));
   const dialog = within(screen.getByRole("dialog"));
   fireEvent.change(dialog.getByLabelText("Recovery Key"), { target: { value: "demo-1" } });

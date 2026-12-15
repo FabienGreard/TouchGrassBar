@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { Window as HappyWindow } from "happy-dom";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -70,15 +70,16 @@ test("Connected Macs shows upload coverage and creates a separate pairing code",
   expect(access.forgetMac).not.toHaveBeenCalled();
 });
 
-test("pairing instructions explain the one-use code and restore focus after hiding", () => {
+test("the pairing popup shows both values and can issue a new code", async () => {
   const access = settings("X".repeat(24));
-  expect(screen.getByText(/within five minutes/)).toBeDefined();
-  expect(screen.getByLabelText("Pairing code")).toBeDefined();
-  const hide = screen.getByRole("button", { name: "Hide pairing code" });
-  hide.focus();
-  fireEvent.click(hide);
+  const popup = within(screen.getByRole("dialog", { name: "Add a Mac" }));
+  expect(popup.getByText(/within five minutes/)).toBeDefined();
+  expect(popup.getByText("TG-234567")).toBeDefined();
+  expect(popup.getByLabelText<HTMLInputElement>("Pairing code").value).toBe("X".repeat(24));
+  fireEvent.click(popup.getByRole("button", { name: "New code" }));
+  await waitFor(() => expect(access.createPairingCode).toHaveBeenCalledOnce());
+  fireEvent.keyDown(document, { key: "Escape" });
   expect(access.hideCode).toHaveBeenCalledOnce();
-  expect(document.activeElement).toBe(screen.getByRole("button", { name: "New code" }));
 });
 
 test("a Mac can only forget another Mac after confirmation", async () => {
