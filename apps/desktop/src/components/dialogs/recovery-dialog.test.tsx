@@ -134,6 +134,32 @@ test("the dialog cannot be dismissed while recovery is running", async () => {
   await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
 });
 
+test("a successful pairing never shows the recovery warning while onboarding closes", async () => {
+  const onOpenChange = vi.fn();
+  const onRecover = vi.fn();
+  let finish: ((connected: boolean) => void) | undefined;
+  const onConnect = vi.fn(
+    () =>
+      new Promise<boolean>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const { rerender } = render(
+    <RecoveryDialog onOpenChange={onOpenChange} onRecover={onRecover} onConnect={onConnect} open />,
+  );
+  fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "TG-ABC234" } });
+  fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: "X".repeat(24) } });
+  fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
+  await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
+  // The refreshed native Profile is already ready while the window is still visible.
+  rerender(<RecoveryDialog onOpenChange={onOpenChange} onRecover={onRecover} open />);
+  expect(screen.queryByText(/All other Macs will sign out/)).toBeNull();
+  expect(screen.getByRole("dialog", { name: "Add this Mac" })).toBeDefined();
+  finish?.(true);
+  await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  expect(onRecover).not.toHaveBeenCalled();
+});
+
 test("onboarding adds a Mac with a pairing code and keeps recovery separate", async () => {
   const onConnect = vi.fn().mockResolvedValue(false);
   const onRecover = vi.fn();

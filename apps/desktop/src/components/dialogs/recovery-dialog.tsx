@@ -46,17 +46,19 @@ function RecoveryDialog({
   const [touchGrassId, setTouchGrassId] = useState("");
   const [credential, setCredential] = useState("");
   const [useRecovery, setUseRecovery] = useState(false);
-  const connect = useRecovery ? undefined : onConnect;
-  const [step, setStep] = useState<"enter" | "review" | "submitting" | "failed">("enter");
+  const [step, setStep] = useState<"enter" | "review" | "pairing" | "recovering" | "failed">(
+    "enter",
+  );
   const touchGrassIdInputId = useId();
   const credentialInputId = useId();
   const warningId = useId();
   const credentialInput = useRef<HTMLInputElement>(null);
   const opener = useRef<HTMLElement | null>(null);
-  const submitting = step === "submitting";
-  const reviewing = !connect && (step === "review" || submitting);
+  const submitting = step === "pairing" || step === "recovering";
+  const reviewing = step === "review" || step === "recovering";
+  const pairing = step === "pairing" || (!reviewing && !useRecovery && Boolean(onConnect));
   const normalizedId = normalizeTouchGrassId(touchGrassId);
-  const ready = Boolean(credential.trim()) && (!connect || Boolean(normalizedId));
+  const ready = Boolean(credential.trim()) && (!pairing || Boolean(normalizedId));
 
   useEffect(() => {
     if (step === "failed") focusAndSelectRecoveryInput(credentialInput.current);
@@ -72,15 +74,16 @@ function RecoveryDialog({
 
   async function submit() {
     if (submitting || !ready) return;
-    if (!connect && !reviewing) {
+    if (!pairing && !reviewing) {
       setStep("review");
       return;
     }
-    setStep("submitting");
+    setStep(pairing ? "pairing" : "recovering");
     try {
-      const recovered = connect
-        ? await connect({ pairingCode: credential.trim(), touchGrassId: normalizedId })
-        : await onRecover({ recoveryKey: credential.trim(), touchGrassId: normalizedId });
+      const recovered =
+        pairing && onConnect
+          ? await onConnect({ pairingCode: credential.trim(), touchGrassId: normalizedId })
+          : await onRecover({ recoveryKey: credential.trim(), touchGrassId: normalizedId });
       if (recovered) close();
       else setStep("failed");
     } catch {
@@ -118,10 +121,10 @@ function RecoveryDialog({
       >
         <div className="relative px-8 text-center">
           <DialogTitle className="m-0 text-[14px] font-bold">
-            {connect ? "Add this Mac" : "Recover your Profile"}
+            {pairing ? "Add this Mac" : "Recover your Profile"}
           </DialogTitle>
           <DialogDescription className="mt-1 mb-0 text-[10px] leading-4 text-pearl-muted contrast-more:text-pearl-ink">
-            {connect
+            {pairing
               ? "Keep your other Macs connected to this Profile."
               : reviewing
                 ? "Check what will change before you confirm."
@@ -130,7 +133,7 @@ function RecoveryDialog({
           <span className="absolute -top-1 -right-1 text-[16px]">
             <DialogClose asChild>
               <Button
-                aria-label={connect ? "Close pairing dialog" : "Close recovery dialog"}
+                aria-label={pairing ? "Close pairing dialog" : "Close recovery dialog"}
                 disabled={submitting}
                 size="icon"
                 type="button"
@@ -177,7 +180,7 @@ function RecoveryDialog({
             <>
               <div>
                 <label className="block font-semibold" htmlFor={credentialInputId}>
-                  {connect ? "Pairing code" : "Recovery Key"}
+                  {pairing ? "Pairing code" : "Recovery Key"}
                 </label>
                 <Input
                   aria-describedby={
@@ -193,7 +196,7 @@ function RecoveryDialog({
                     setStep("enter");
                   }}
                   onFocus={(event) => event.currentTarget.select()}
-                  placeholder={connect ? "24 characters" : RECOVERY_KEY_PLACEHOLDER}
+                  placeholder={pairing ? "24 characters" : RECOVERY_KEY_PLACEHOLDER}
                   ref={credentialInput}
                   required
                   spellCheck={false}
@@ -204,19 +207,19 @@ function RecoveryDialog({
                   className="mt-1 mb-0 text-pearl-muted contrast-more:text-pearl-ink"
                   id={`${credentialInputId}-help`}
                 >
-                  {connect
+                  {pairing
                     ? "On a trusted Mac, open Settings → Profile and select Add a Mac. The code works once and expires in five minutes."
                     : "On a trusted Mac, open Settings → Profile to view or replace the key. Without a trusted Mac or the current key, you cannot recover this Profile."}
                 </p>
               </div>
               <div>
                 <label className="block font-semibold" htmlFor={touchGrassIdInputId}>
-                  {connect ? "TouchGrass ID" : "TouchGrass ID (optional)"}
+                  {pairing ? "TouchGrass ID" : "TouchGrass ID (optional)"}
                 </label>
                 <Input
-                  aria-describedby={connect ? undefined : `${touchGrassIdInputId}-help`}
+                  aria-describedby={pairing ? undefined : `${touchGrassIdInputId}-help`}
                   disabled={submitting}
-                  required={Boolean(connect)}
+                  required={pairing}
                   autoComplete="off"
                   className="mt-1 font-mono tracking-[0.06em] uppercase"
                   id={touchGrassIdInputId}
@@ -229,7 +232,7 @@ function RecoveryDialog({
                   spellCheck={false}
                   value={touchGrassId}
                 />
-                {!connect ? (
+                {!pairing ? (
                   <p
                     className="mt-1 mb-0 text-pearl-muted contrast-more:text-pearl-ink"
                     id={`${touchGrassIdInputId}-help`}
@@ -253,16 +256,16 @@ function RecoveryDialog({
                   size="link"
                   variant="link"
                 >
-                  {connect ? "Use a Recovery Key" : "Use a pairing code"}
+                  {pairing ? "Use a Recovery Key" : "Use a pairing code"}
                 </Button>
               ) : null}
               {step === "failed" ? (
                 <p
                   className="m-0 font-semibold"
                   id={`${credentialInputId}-error`}
-                  role={connect ? "status" : "alert"}
+                  role={pairing ? "status" : "alert"}
                 >
-                  {connect
+                  {pairing
                     ? "Could not add this Mac. Check the ID and code. Pairing codes expire after five minutes."
                     : "Could not connect this Mac. Check the key and ID, then try again."}
                 </p>
@@ -296,7 +299,7 @@ function RecoveryDialog({
             >
               {submitting
                 ? "Connecting…"
-                : connect
+                : pairing
                   ? "Add this Mac"
                   : reviewing
                     ? "Recover Profile"
