@@ -5,7 +5,9 @@
 Important product facts:
 
 - TouchGrassBar runs in the macOS menu bar.
-- It detects Codex and Claude locally on the Mac.
+- It detects Codex and Claude locally. You can connect multiple Codex and Claude accounts on each Mac.
+- Switch the limits shown in the menu bar without changing the account that your coding tool uses.
+- You can connect multiple Macs to one Profile for combined usage. Each pairing code works once and expires in five minutes.
 - It shows usage limits and observed token counts.
 - The Doomerboard compares public token usage.
 - Prompts and provider data stay on the user's Mac.
