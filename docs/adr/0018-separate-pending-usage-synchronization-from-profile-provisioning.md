@@ -87,9 +87,13 @@ midnight but an activation-day partial snapshot is still pending at rollover,
 the Module sends that exact snapshot. It does not change its tokens, cost,
 correction, or revision. A stale zero-token carryover is complete because the
 server has a newer historical revision. The Module removes it. A stale non-zero
-segment rebases and keeps its carryover tag. Later generations send no other
-historical row. The Module sends the transfer-day carryover before current-day
-usage. These day policies do not change the external Interface.
+segment rebases and keeps its carryover tag.
+
+[ADR 0022](0022-connect-and-forget-macs.md) extends this rule to connected
+Macs. Each Mac can retry pending uploads for UTC days after its activation
+day. The observation must be in that UTC day and within the 60-day limit.
+The Module sends the transfer-day carryover first, then pending days in date
+order and then current usage.
 
 ## Dependency seams
 

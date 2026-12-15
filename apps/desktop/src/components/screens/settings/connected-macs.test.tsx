@@ -1,9 +1,12 @@
 // @vitest-environment happy-dom
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { Window as HappyWindow } from "happy-dom";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { ProfileSettings } from "./profile-settings";
+
+declare const window: HappyWindow;
 
 afterEach(cleanup);
 
@@ -37,7 +40,8 @@ test("a Mac can only forget another Mac after confirmation", async () => {
   expect(screen.getByText("Connected Macs")).toBeDefined();
   expect(screen.getByText("Mac 2 (This Mac)")).toBeDefined();
   expect(screen.getAllByRole("button", { name: /Forget Mac/ })).toHaveLength(2);
-  fireEvent.click(screen.getByRole("button", { name: "Forget Mac 3" }));
+  const opener = screen.getByRole("button", { name: "Forget Mac 3" });
+  fireEvent.click(opener);
   const dialog = screen.getByRole("dialog", { name: "Forget Mac 3?" });
   expect(dialog.textContent).toContain("pending uploads");
   expect(dialog.textContent).toContain("Other Macs stay connected");
@@ -46,6 +50,8 @@ test("a Mac can only forget another Mac after confirmation", async () => {
   fireEvent.keyDown(document, { key: "Escape" });
   expect(access.forgetMac).not.toHaveBeenCalled();
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await window.happyDOM.waitUntilComplete();
+  expect(document.activeElement).toBe(opener);
   fireEvent.click(screen.getByRole("button", { name: "Forget Mac 1" }));
   fireEvent.click(screen.getByRole("button", { name: "Forget Mac" }));
   expect(access.forgetMac).toHaveBeenCalledExactlyOnceWith(1);

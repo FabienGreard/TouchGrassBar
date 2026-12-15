@@ -10,7 +10,7 @@ import {
 } from "../model/profile";
 import { rateLimiter } from "../model/rateLimits";
 import { freezeTransferDayUsage } from "../model/sync";
-import { saveKey, savedKey } from "./trustedMacs";
+import { rotateVerifiedKey, saveKey, savedKey } from "./trustedMacs";
 import { rankingDayAt } from "../model/values";
 
 const RECOVERY_ATTEMPT_LIFETIME_MS = 5 * 60 * 1_000;
@@ -146,7 +146,7 @@ export const claimRecoveryAttempt = internalMutation({
     replacementRecoveryKeyDigest: v.string(),
     replacementReusesCurrentKey: v.boolean(),
   }).fields,
-  returns: v.boolean(),
+  returns: v.union(v.boolean(), v.literal("rate-limited")),
   handler: async (ctx, args) => {
     const attempt = await recoveryAttemptByDigest(ctx, args.attemptDigest);
     if (!attempt) return false;
@@ -207,10 +207,10 @@ export const claimRecoveryAttempt = internalMutation({
         return false;
       }
     }
-    await rateLimiter.limit(ctx, "successfulProfileRecovery", {
+    const limit = await rateLimiter.limit(ctx, "successfulProfileRecovery", {
       key: String(tokenmaxxer._id),
-      throws: true,
     });
+    if (!limit.ok) return "rate-limited" as const;
     await ctx.db.patch(attempt._id, {
       installationCredentialDigest: args.installationCredentialDigest,
       replacementRecoveryKeyDigest: args.replacementRecoveryKeyDigest,
@@ -224,6 +224,7 @@ export const claimRecoveryAttempt = internalMutation({
 export const commitRecoveryAttempt = internalMutation({
   args: recoveryAttemptArgs.extend({
     installationCredential: v.string(),
+    passwordHash: v.optional(v.string()),
   }).fields,
   returns: v.union(recoveryCommitResult, v.null()),
   handler: async (ctx, args) => {
@@ -267,6 +268,17 @@ export const commitRecoveryAttempt = internalMutation({
     ) {
       return null;
     }
+    // Adding a Mac has no old sessions to delete. Rotate the key in this
+    // transaction so losing the new Mac cannot block the remaining owners.
+    if (attempt.mode === "add") {
+      if (!args.passwordHash || !attempt.replacementRecoveryKeyDigest) return null;
+      await rotateVerifiedKey(
+        ctx,
+        args.authSubject,
+        args.passwordHash,
+        attempt.replacementRecoveryKeyDigest,
+      );
+    }
     const activatedAt = Date.now();
     const generation = attempt.expectedGeneration + 1;
     const newDeviceId = await ctx.db.insert("devices", {
@@ -309,13 +321,14 @@ export const commitRecoveryAttempt = internalMutation({
     await ctx.db.patch(attempt._id, {
       activatedAt,
       committedAt: activatedAt,
+      ...(preserveSessions ? { authFinalizedAt: activatedAt } : {}),
       newDeviceId,
       status: "committed",
     });
     return {
       activeMacActivatedAt: activatedAt,
       activeMacGeneration: generation,
-      authFinalized: false,
+      authFinalized: preserveSessions,
       preserveSessions,
       displayName: tokenmaxxer.displayName,
       touchGrassId: tokenmaxxer.publicId,

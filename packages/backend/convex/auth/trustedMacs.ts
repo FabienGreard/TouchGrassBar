@@ -36,6 +36,27 @@ export async function saveKey(
   }
 }
 
+export async function rotateVerifiedKey(
+  ctx: MutationCtx,
+  authSubject: string,
+  passwordHash: string,
+  digest: string,
+  revokedGeneration?: number,
+) {
+  const account = await ctx.runMutation(components.betterAuth.adapter.updateOne, {
+    input: {
+      model: "account",
+      where: [
+        { field: "userId", value: authSubject },
+        { field: "providerId", value: "credential" },
+      ],
+      update: { password: passwordHash, updatedAt: Date.now() },
+    },
+  });
+  if (!account) throw new Error("Profile credential unavailable");
+  await saveKey(ctx, authSubject, digest, revokedGeneration);
+}
+
 // Only index credentials that Better Auth has verified. A late sign-in cannot
 // overwrite a replacement after recovery.
 export const rememberVerifiedKey = internalMutation({
@@ -163,18 +184,13 @@ export const replaceKey = internalMutation({
     if (args.revokeGeneration !== undefined && (!target || target._id === current._id))
       return false;
 
-    const account = await ctx.runMutation(components.betterAuth.adapter.updateOne, {
-      input: {
-        model: "account",
-        where: [
-          { field: "userId", value: profile.authSubject },
-          { field: "providerId", value: "credential" },
-        ],
-        update: { password: args.passwordHash, updatedAt: Date.now() },
-      },
-    });
-    if (!account) throw new Error("Profile credential unavailable");
-    await saveKey(ctx, profile.authSubject, args.newDigest, args.revokeGeneration);
+    await rotateVerifiedKey(
+      ctx,
+      profile.authSubject,
+      args.passwordHash,
+      args.newDigest,
+      args.revokeGeneration,
+    );
     await ctx.db.patch(profile._id, { recoveryAttemptId: undefined });
     if (target) {
       const remaining = devices.filter((device) => device._id !== target._id);

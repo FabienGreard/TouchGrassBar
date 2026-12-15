@@ -65,7 +65,7 @@ therefore, a late disable or re-enable request cannot restore an older setting.
 
 Each connected Mac has a separate installation credential, session and revision sequence. Adding a Mac preserves the other sessions and their queues. Forgetting a Mac freezes its contribution. Full recovery freezes the contributions of all previous Macs. The server marks the affected transfer day as partial.
 
-For each provider and UTC day, the server groups Macs that can report the same history between recoveries. It adds local segments and compares that sum with the largest full account report. It keeps the larger count. A positive provider segment on the activation day can include `cumulativeTokens`. The server counts only the part of the interval from the baseline to the cumulative count that earlier reports did not cover. It omits the segment price if it cannot attribute the cost to the uncovered tokens. See [ADR 0022](adr/0022-connect-and-forget-macs.md) for the limits of aggregate data.
+For each provider and UTC day, the server groups Macs that can report the same history between recoveries. Matching local counts, observation times and costs establish a shared baseline. Later local changes add only the increases over that baseline. A change to a provider report preserves the last verified local count. The server compares the sum of local segments with the largest full account report. It keeps the larger count. A positive provider segment on the activation day can include `cumulativeTokens`. The server counts only the part of the interval from the baseline to the cumulative count that earlier reports did not cover. It omits the segment price if it cannot attribute the cost to the uncovered tokens. See [ADR 0022](adr/0022-connect-and-forget-macs.md) for the limits of aggregate data.
 
 Native records the server-owned activation time. It captures a sanitized
 baseline at installation only when the observation matches that time. Native
@@ -92,8 +92,13 @@ with unavailable API-Equivalent Cost, and recomputes the rolling scores.
 A stale zero-token carryover is complete because the server has a newer
 historical revision. Native removes it. A stale non-zero carryover rebases and
 keeps its carryover tag.
-Normal Usage Snapshots remain limited to the current UTC Ranking Day. The first
-Active Mac can submit one atomic sparse Profile backfill for its server-owned
+
+Each connected Mac can retry pending uploads for UTC days after its activation
+day. The observation time must be in the same UTC day as the usage. The 60-day
+retention limit applies. A Mac sends transfer-day data first, then pending
+days in date order and then current usage.
+
+The first Active Mac can submit one atomic sparse Profile backfill for its server-owned
 creation Ranking Day and the preceding 29 UTC days. This backfill has at most
 60 provider-day rows. The request includes the server-owned creation Ranking
 Day as a completion marker, including when no row is derivable. The marker and
@@ -101,11 +106,9 @@ all rows commit atomically. An exact retry is idempotent. After completion, a
 later historical request can update an existing generation-one bucket at a
 higher revision or add a recovered day inside the original 30-day window.
 The retained 60-day limit still applies. An absent day is not proof of zero
-usage or a permanent exclusion. A post-creation row that was first observed as current can retry after
-its day closes only when `observedAt` is inside that exact UTC day. Later Active
-Mac generations cannot use this authority. Other historical observations can
-occur after their Ranking Day, but they cannot precede that day or exceed the
-clock-skew limit.
+usage or a permanent exclusion. Only the first Mac can backfill a Profile.
+A backfill observation can occur after its Ranking Day. It cannot precede that
+day or exceed the clock-skew limit.
 
 ## Usage-contract verification
 
@@ -185,7 +188,7 @@ documents. This branch does not change a cloud deployment.
 
 Protected Convex functions derive the Profile from the live Better Auth user and session. A sync request must also match the installation credential and generation for that session. The newest connected Mac uses the session fields on the Profile. Other connected Macs use their device records. The server retains the last issued generation when it forgets the newest Mac.
 
-The native client uses the installation credential to renew its session, list connected Macs, replace the Recovery Key or forget another Mac. The server checks authorization again when it commits a change. Forgetting a Mac and changing the key are one transaction. Recovery uses the signed preparation and retry protocol. Full recovery revokes all previous installations. Adding a Mac preserves them.
+The native client uses the installation credential to renew its session, list connected Macs, replace the Recovery Key or forget another Mac. The server checks authorization again when it commits a change. Forgetting a Mac and changing the key are one transaction. Recovery uses the signed preparation and retry protocol. Full recovery revokes all previous installations. When the owner adds a Mac, the server saves the new credential and replaces the key in one transaction. Other sessions stay active.
 
 The server stores an indexed digest for the current high-entropy key. It uses a unique match to find a missing TouchGrass ID and verifies the key with Better Auth before returning the ID. An existing installation can register its verified key when the owner opens Profile Settings online. An ambiguous match requires the ID.
 

@@ -561,10 +561,12 @@ impl PendingUsageBatch {
         } else if let Some(anchor_day) = self.profile_backfill_anchor.as_deref() {
             validate_profile_backfill_batch(&self.snapshots, anchor_day, now)?;
         } else if let Some(anchor) = self.retained_history_anchor.as_deref() {
-            if self.active_mac_generation != 1 {
-                return Err(UsageSyncError::INVALID_VALUE);
-            }
-            validate_retained_history_batch(&self.snapshots, anchor, now)?;
+            validate_retained_history_batch(
+                &self.snapshots,
+                self.active_mac_generation,
+                anchor,
+                now,
+            )?;
         } else {
             validate_current_day_batch(&self.snapshots, now)?;
         }
@@ -2627,67 +2629,19 @@ pub(crate) fn load_next_pending_usage_batch(
         let activated_at =
             u64::try_from(activated_at).map_err(|_| UsageSyncError::STORAGE_UNAVAILABLE)?;
         validate_safe_integer(activated_at).map_err(|_| UsageSyncError::STORAGE_UNAVAILABLE)?;
-        if active_mac_generation == 1 {
-            if generation_one_profile_backfill_state(activated_at, profile_backfill_completed)?
+        if active_mac_generation == 1
+            && generation_one_profile_backfill_state(activated_at, profile_backfill_completed)?
                 != GenerationOneProfileBackfillState::Complete
-            {
-                return load_pending_usage_batch_for_day(
-                    connection,
-                    active_mac_generation,
-                    None,
-                    None,
-                    None,
-                    Some(activation_day),
-                    None,
-                );
-            }
-            let retained_day = connection
-                .query_row(
-                    "SELECT ranking_day
-                     FROM usage_sync_latest_outbox
-                     WHERE active_generation = 1
-                       AND queue_state = 'active'
-                       AND ranking_day < ?1
-                       AND (revision > 1 OR ranking_day >= ?4)
-                       AND NOT EXISTS (
-                           SELECT 1
-                           FROM usage_sync_terminal_conflicts AS terminal_conflict
-                           WHERE terminal_conflict.active_generation =
-                                     usage_sync_latest_outbox.active_generation
-                             AND terminal_conflict.provider = usage_sync_latest_outbox.provider
-                             AND terminal_conflict.ranking_day =
-                                     usage_sync_latest_outbox.ranking_day
-                             AND terminal_conflict.revision = usage_sync_latest_outbox.revision
-                       )
-                       AND (
-                           (provider = 'codex' AND ?2 = 1)
-                           OR (provider = 'claude' AND ?3 = 1)
-                       )
-                     ORDER BY ranking_day
-                     LIMIT 1",
-                    params![
-                        ranking_day,
-                        i64::from(enabled_providers.contains(&CodingProvider::Codex)),
-                        i64::from(enabled_providers.contains(&CodingProvider::Claude)),
-                        parse_ranking_day_value(&activation_day)?
-                            .checked_sub(Duration::days(29))
-                            .ok_or(UsageSyncError::INVALID_VALUE)?
-                            .to_string()
-                    ],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            if let Some(retained_day) = retained_day {
-                return load_pending_usage_batch_for_day(
-                    connection,
-                    active_mac_generation,
-                    Some(&retained_day),
-                    Some(enabled_providers),
-                    None,
-                    None,
-                    Some(activation_day),
-                );
-            }
+        {
+            return load_pending_usage_batch_for_day(
+                connection,
+                active_mac_generation,
+                None,
+                None,
+                None,
+                Some(activation_day),
+                None,
+            );
         }
         if activation_day < ranking_day
             && let Some(kind) = load_transfer_day_carryover_kind(
@@ -2722,6 +2676,64 @@ pub(crate) fn load_next_pending_usage_batch(
                 )
                 .map_err(|_| UsageSyncError::STORAGE_UNAVAILABLE)?;
                 return Ok(Some(batch));
+            }
+        }
+        // On a recovered Mac, retry only days after activation. Its first
+        // UTC day requires the transfer metadata checked above.
+        if active_mac_generation == 1 || activation_day < ranking_day {
+            let retained_day = connection
+                .query_row(
+                    "SELECT ranking_day
+                     FROM usage_sync_latest_outbox
+                     WHERE active_generation = ?5
+                       AND queue_state = 'active'
+                       AND ranking_day < ?1
+                       AND ranking_day >= ?6
+                       AND (
+                           (?5 = 1 AND (revision > 1 OR ranking_day >= date(?4, '-29 days')))
+                           OR (?5 > 1 AND ranking_day > ?4)
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1
+                           FROM usage_sync_terminal_conflicts AS terminal_conflict
+                           WHERE terminal_conflict.active_generation =
+                                     usage_sync_latest_outbox.active_generation
+                             AND terminal_conflict.provider = usage_sync_latest_outbox.provider
+                             AND terminal_conflict.ranking_day =
+                                     usage_sync_latest_outbox.ranking_day
+                             AND terminal_conflict.revision = usage_sync_latest_outbox.revision
+                       )
+                       AND (
+                           (provider = 'codex' AND ?2 = 1)
+                           OR (provider = 'claude' AND ?3 = 1)
+                       )
+                     ORDER BY ranking_day
+                     LIMIT 1",
+                    params![
+                        ranking_day,
+                        i64::from(enabled_providers.contains(&CodingProvider::Codex)),
+                        i64::from(enabled_providers.contains(&CodingProvider::Claude)),
+                        activation_day,
+                        to_database_integer(active_mac_generation)?,
+                        now.to_offset(UtcOffset::UTC)
+                            .date()
+                            .checked_sub(Duration::days(USAGE_HISTORY_RETENTION_DAYS - 1))
+                            .ok_or(UsageSyncError::INVALID_VALUE)?
+                            .to_string()
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(retained_day) = retained_day {
+                return load_pending_usage_batch_for_day(
+                    connection,
+                    active_mac_generation,
+                    Some(&retained_day),
+                    Some(enabled_providers),
+                    None,
+                    None,
+                    Some(activation_day),
+                );
             }
         }
     }
@@ -3961,6 +3973,7 @@ fn validate_retained_history_aggregate(
 
 fn validate_retained_history_batch(
     snapshots: &[UsageSyncSnapshot],
+    active_mac_generation: u64,
     anchor: &str,
     now: OffsetDateTime,
 ) -> Result<(), UsageSyncError> {
@@ -3974,8 +3987,13 @@ fn validate_retained_history_batch(
         .ok_or(UsageSyncError::INVALID_VALUE)?;
     for snapshot in snapshots {
         validate_retained_history_aggregate(&snapshot.as_aggregate(), now)?;
-        if snapshot.revision == 1 {
-            let day = parse_ranking_day_value(&snapshot.ranking_day)?;
+        let day = parse_ranking_day_value(&snapshot.ranking_day)?;
+        if active_mac_generation > 1 {
+            if day <= anchor || snapshot.cumulative_tokens.is_some() {
+                return Err(UsageSyncError::INVALID_VALUE);
+            }
+            validate_delayed_current_day_retry(snapshot)?;
+        } else if snapshot.revision == 1 {
             if day < first_day {
                 return Err(UsageSyncError::INVALID_VALUE);
             }
@@ -6838,6 +6856,127 @@ mod tests {
                 .observed_tokens,
             50
         );
+    }
+
+    #[test]
+    fn recovery_retries_later_utc_days_in_order_and_keeps_each_latest_revision() {
+        let database = PersistentTestDatabase::new("recovery-later-days");
+        let mut connection = database.connect();
+        let enabled = enabled_providers();
+        let unavailable = state_with_totals(UsageTotal::Unavailable, UsageTotal::Unavailable);
+        let transfer = now() - Duration::days(1);
+        let retry = now() + Duration::days(2);
+        let transaction = connection.transaction().unwrap();
+        activate_generation(&transaction, 3).unwrap();
+        capture_generation_baselines(&transaction, 3, &unavailable, transfer, transfer).unwrap();
+        for (at, tokens) in [
+            (transfer + Duration::seconds(1), 5),
+            (now(), 10),
+            (now() + Duration::seconds(1), 20),
+            (now() + Duration::days(1), 30),
+            (retry, 40),
+        ] {
+            let timestamp = at.format(&Rfc3339).unwrap();
+            let state = state_with_totals(
+                total(
+                    UsageEvidenceBasis::ProviderReported,
+                    tokens,
+                    &timestamp,
+                    None,
+                ),
+                UsageTotal::Unavailable,
+            );
+            queue_usage_for_commit(
+                &transaction,
+                3,
+                &state,
+                at,
+                &enabled,
+                UsageQueueRequest::Refresh(&UsageSyncCorrections::default()),
+            )
+            .unwrap();
+        }
+        capture_generation_baselines(&transaction, 3, &unavailable, transfer, retry).unwrap();
+        transaction.commit().unwrap();
+        drop(connection);
+        let mut connection = database.connect();
+        let disabled = BTreeSet::from([CodingProvider::Claude]);
+        assert!(
+            load_next_pending_usage_batch(&connection, 3, retry, &disabled)
+                .unwrap()
+                .is_none()
+        );
+        for (day, tokens, revision, outcome) in [
+            ("2026-08-07", 0, 1, AcknowledgementOutcome::Committed),
+            ("2026-08-08", 20, 2, AcknowledgementOutcome::Committed),
+            ("2026-08-09", 30, 1, AcknowledgementOutcome::Conflict),
+            ("2026-08-10", 40, 1, AcknowledgementOutcome::Committed),
+        ] {
+            let batch = load_next_pending_usage_batch(&connection, 3, retry, &enabled)
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.snapshots().len(), 1);
+            let snapshot = &batch.snapshots()[0];
+            assert_eq!(snapshot.ranking_day, day);
+            assert_eq!(snapshot.observed_tokens, tokens);
+            assert_eq!(snapshot.revision, revision);
+            let payload =
+                serde_json::to_value(batch.mutation_args(INSTALLATION_CREDENTIAL, retry).unwrap())
+                    .unwrap();
+            assert!(payload["profileBackfillAnchor"].is_null());
+            assert!(payload["snapshots"][0].get("cumulativeTokens").is_none());
+            let ack = acknowledgement(snapshot, outcome, revision);
+            let transaction = connection.transaction().unwrap();
+            assert_eq!(
+                apply_usage_acknowledgements(&transaction, &batch, &[ack]).unwrap(),
+                1
+            );
+            transaction.commit().unwrap();
+        }
+        assert!(
+            load_next_pending_usage_batch(&connection, 3, retry, &enabled)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn recovery_limits_ordinary_retries_to_retained_observations_from_the_same_day() {
+        let mut connection = connection();
+        let enabled = enabled_providers();
+        let state = state_with_totals(
+            total(UsageEvidenceBasis::ProviderReported, 10, NOW, None),
+            UsageTotal::Unavailable,
+        );
+        let transfer = now() - Duration::days(1);
+        let transaction = connection.transaction().unwrap();
+        activate_generation(&transaction, 2).unwrap();
+        capture_generation_baselines(&transaction, 2, &state, transfer, now()).unwrap();
+        queue_current_utc_day(&transaction, 2, &state, now(), &enabled).unwrap();
+        transaction.commit().unwrap();
+
+        let last = now() + Duration::days(USAGE_HISTORY_RETENTION_DAYS - 1);
+        let expired = last + Duration::days(1);
+        let mut batch = load_next_pending_usage_batch(&connection, 2, last, &enabled)
+            .unwrap()
+            .unwrap();
+        assert!(batch.mutation_args(INSTALLATION_CREDENTIAL, last).is_ok());
+        assert!(
+            batch
+                .mutation_args(INSTALLATION_CREDENTIAL, expired)
+                .is_err()
+        );
+        assert!(
+            load_next_pending_usage_batch(&connection, 2, expired, &enabled)
+                .unwrap()
+                .is_none()
+        );
+        batch.snapshots[0].revision = 2;
+        batch.snapshots[0].observed_at = DAY_START_MILLIS + 86_400_000;
+        assert!(batch.mutation_args(INSTALLATION_CREDENTIAL, last).is_err());
+        batch.snapshots[0].ranking_day = transfer.date().to_string();
+        batch.snapshots[0].observed_at = offset_date_time_millis(transfer).unwrap();
+        assert!(batch.mutation_args(INSTALLATION_CREDENTIAL, last).is_err());
     }
 
     #[test]

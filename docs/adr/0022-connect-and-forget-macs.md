@@ -31,8 +31,12 @@ day when pending uploads can be missing. See the [backend rules](../backend.md#s
 for cumulative account reports and activation intervals.
 
 The native indexes identify duplicate Claude messages and Codex sessions
-on the same Mac. The server receives daily aggregates. It treats local work
-after activation on different Macs as separate and overlapping account totals
-as shared. Daily totals alone cannot identify copies of individual local
-records on different Macs or prove that two account totals cover separate
-work. The app keeps provider identities and activity records on each Mac.
+on the same Mac. The server receives daily aggregates. If local summaries
+have the same count, observation time and cost, it counts them once. It
+keeps that shared count when each Mac sends more work. Other local totals
+add together. Overlapping account reports count once.
+
+Daily summaries can coincide by chance. They cannot identify each copied
+record in different summaries or prove that two account totals cover
+separate work. The app keeps provider identities and activity records on
+each Mac.

@@ -9,6 +9,7 @@ import { ConvexError } from "convex/values";
 
 import type { Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { recoveryBlocksSessions } from "./profile";
 
 export async function diagnosticDigest(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
@@ -135,11 +136,7 @@ export async function requireDiagnosticReporter(
   }
   if (profile.recoveryAttemptId) {
     const recovery = await ctx.db.get(profile.recoveryAttemptId);
-    if (
-      recovery?.status === "committed" &&
-      recovery.mode !== "add" &&
-      recovery.authFinalizedAt === undefined
-    ) {
+    if (recoveryBlocksSessions(recovery)) {
       throw new ConvexError("DIAGNOSTIC_AUTHORITY_REJECTED");
     }
   }

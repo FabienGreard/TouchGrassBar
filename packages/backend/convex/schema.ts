@@ -118,6 +118,14 @@ export default defineSchema({
 
   usageBuckets: defineTable({
     cumulativeTokens: v.optional(v.number()),
+    sharedLocalTokens: v.optional(v.number()),
+    priorLocalUsage: v.optional(
+      v.object({
+        observedAt: v.number(),
+        observedTokens: v.number(),
+        apiEquivalentCost,
+      }),
+    ),
     deviceId: v.id("devices"),
     tokenmaxxerId: v.id("tokenmaxxers"),
     provider,

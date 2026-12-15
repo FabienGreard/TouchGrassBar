@@ -317,11 +317,17 @@ impl SecretCustody for MacKeychain {
     }
 }
 
+fn visible_recovery_key(custody: &dyn SecretCustody) -> Result<Option<Secret>, ProfileError> {
+    if custody.read(SecretKind::PendingMacRecoveryKey)?.is_some() {
+        return Ok(None);
+    }
+    custody.read(SecretKind::RecoveryKey)
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn production_recovery_key_suffix(lifecycle: &DesktopLifecycle) -> Option<String> {
     lifecycle.ready_touch_grass_id()?;
-    MacKeychain
-        .read(SecretKind::RecoveryKey)
+    visible_recovery_key(&MacKeychain)
         .ok()
         .flatten()
         .map(|key| recovery_key_suffix(&key))
@@ -467,6 +473,27 @@ enum SignInOutcome {
 struct MacCredential {
     touch_grass_id: String,
     installation_credential: Secret,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct PendingMacKey<'a> {
+    touch_grass_id: &'a str,
+    revoke_generation: Option<u64>,
+    key: &'a str,
+}
+
+enum KeyReplacement {
+    None,
+    VerifyStoredKey,
+    Confirmed {
+        target: Option<u64>,
+        macs: Vec<TrustedMac>,
+    },
+    RetryRevocation {
+        target: u64,
+        key: Secret,
+        macs: Vec<TrustedMac>,
+    },
 }
 
 #[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
@@ -1222,11 +1249,18 @@ impl ProfileCoordinator {
         authorization: SettingsProfileAuthorization,
     ) -> Result<Vec<TrustedMac>, ProfileError> {
         let mac = self.settings_mac(authorization)?;
-        if let Some(macs) = self.resume_key_replacement(&mac)? {
-            return Ok(macs);
-        }
+        let verify_stored_key = match self.resume_key_replacement(&mac)? {
+            KeyReplacement::Confirmed { macs, .. }
+            | KeyReplacement::RetryRevocation { macs, .. } => return Ok(macs),
+            KeyReplacement::VerifyStoredKey => true,
+            KeyReplacement::None => false,
+        };
         let key = self.custody.read(SecretKind::RecoveryKey)?;
-        self.transport.trusted_macs(&mac, key.as_ref())
+        let macs = self.transport.trusted_macs(&mac, key.as_ref())?;
+        if verify_stored_key && macs.iter().any(|mac| mac.current && mac.has_current_key) {
+            self.custody.delete(SecretKind::PendingMacRecoveryKey)?;
+        }
+        Ok(macs)
     }
 
     pub(crate) fn replace_recovery_key(
@@ -1253,35 +1287,63 @@ impl ProfileCoordinator {
         revoke_generation: Option<u64>,
     ) -> Result<(), ProfileError> {
         let mac = self.settings_mac(authorization)?;
-        if let Some(macs) = self.resume_key_replacement(&mac)?
-            && !macs
-                .iter()
-                .any(|mac| Some(mac.generation) == revoke_generation)
-        {
-            return Ok(());
-        }
-        let key = Secret::new(generate_secret(48)?);
-        self.custody
-            .write(SecretKind::PendingMacRecoveryKey, &key)?;
+        let key = match self.resume_key_replacement(&mac)? {
+            KeyReplacement::Confirmed { target, .. } if target == revoke_generation => {
+                return Ok(());
+            }
+            KeyReplacement::RetryRevocation { target, key, .. }
+                if Some(target) == revoke_generation =>
+            {
+                key
+            }
+            _ => {
+                let key = Secret::new(generate_secret(48)?);
+                let pending = PendingMacKey {
+                    touch_grass_id: &mac.touch_grass_id,
+                    revoke_generation,
+                    key: key.expose(),
+                };
+                let encoded = serde_json::to_string(&pending)
+                    .map_err(|_| ProfileError::message("Recovery Key unavailable"))?;
+                self.custody
+                    .write(SecretKind::PendingMacRecoveryKey, &Secret::new(encoded))?;
+                key
+            }
+        };
         self.transport
             .replace_recovery_key(&mac, &key, revoke_generation)?;
         self.store_recovery_key(&key)
     }
 
     // The server can accept the replacement before this Mac receives the response.
-    fn resume_key_replacement(
-        &self,
-        mac: &MacCredential,
-    ) -> Result<Option<Vec<TrustedMac>>, ProfileError> {
-        let Some(key) = self.custody.read(SecretKind::PendingMacRecoveryKey)? else {
-            return Ok(None);
+    fn resume_key_replacement(&self, mac: &MacCredential) -> Result<KeyReplacement, ProfileError> {
+        let Some(value) = self.custody.read(SecretKind::PendingMacRecoveryKey)? else {
+            return Ok(KeyReplacement::None);
         };
+        let pending: PendingMacKey = serde_json::from_str(value.expose())
+            .map_err(|_| ProfileError::message("Recovery Key unavailable"))?;
+        if pending.touch_grass_id != mac.touch_grass_id {
+            self.custody.delete(SecretKind::PendingMacRecoveryKey)?;
+            return Ok(KeyReplacement::None);
+        }
+        let key = Secret::new(pending.key.to_owned());
         let macs = self.transport.trusted_macs(mac, Some(&key))?;
         if macs.iter().any(|mac| mac.current && mac.has_current_key) {
             self.store_recovery_key(&key)?;
-            return Ok(Some(macs));
+            return Ok(KeyReplacement::Confirmed {
+                target: pending.revoke_generation,
+                macs,
+            });
         }
-        Ok(None)
+        // A forgotten generation cannot return. Another Mac may have replaced a standalone key.
+        if let Some(target) = pending.revoke_generation
+            && macs
+                .iter()
+                .any(|mac| !mac.current && mac.generation == target)
+        {
+            return Ok(KeyReplacement::RetryRevocation { target, key, macs });
+        }
+        Ok(KeyReplacement::VerifyStoredKey)
     }
 
     fn store_recovery_key(&self, key: &Secret) -> Result<(), ProfileError> {
@@ -1299,8 +1361,7 @@ impl ProfileCoordinator {
         self.lifecycle
             .ready_touch_grass_id()
             .ok_or(ProfileError::message("Recovery Key unavailable"))?;
-        self.custody
-            .read(SecretKind::RecoveryKey)?
+        visible_recovery_key(self.custody.as_ref())?
             .ok_or(ProfileError::message("Recovery Key unavailable"))
     }
 
@@ -1899,6 +1960,7 @@ mod tests {
     }
 
     struct FakeTransport {
+        delayed_revoke_key: Mutex<Option<Secret>>,
         mac_list_failure: Mutex<Option<ProfileError>>,
         current_key: Mutex<Option<Secret>>,
         second_mac_revoked: AtomicBool,
@@ -1931,6 +1993,7 @@ mod tests {
                 })
                 .collect::<String>();
             Self {
+                delayed_revoke_key: Mutex::new(None),
                 mac_list_failure: Mutex::new(None),
                 current_key: Mutex::new(None),
                 second_mac_revoked: AtomicBool::new(false),
@@ -2094,6 +2157,17 @@ mod tests {
             key: &Secret,
             revoke_generation: Option<u64>,
         ) -> Result<(), ProfileError> {
+            if revoke_generation == Some(2) && self.fail_next.swap(false, Ordering::SeqCst) {
+                *self.delayed_revoke_key.lock().unwrap() = Some(key.clone());
+                return Err(ProfileError::message("request timed out"));
+            }
+            if let Some(first) = self.delayed_revoke_key.lock().unwrap().take() {
+                self.second_mac_revoked.store(true, Ordering::SeqCst);
+                *self.current_key.lock().unwrap() = Some(first.clone());
+                if revoke_generation == Some(2) && first.expose() == key.expose() {
+                    return Ok(());
+                }
+            }
             if let Some(generation) = revoke_generation
                 && (generation != 2 || self.second_mac_revoked.swap(true, Ordering::SeqCst))
             {
@@ -2569,6 +2643,94 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_hides_the_previous_key_until_the_mac_list_confirms_the_replacement() {
+        let fixture = ProfileFixture::new();
+        fixture.complete_bootstrap();
+        fixture.coordinator.retry_pending().unwrap();
+        fixture
+            .lifecycle
+            .request_settings_section(crate::lifecycle::SettingsSection::Profile);
+        let authorization = fixture.lifecycle.authorize_profile_settings().unwrap();
+        let previous = fixture.coordinator.recovery_key(authorization).unwrap();
+        fixture
+            .transport
+            .lose_key_response
+            .store(true, Ordering::SeqCst);
+        assert!(
+            fixture
+                .coordinator
+                .replace_recovery_key(authorization)
+                .is_err()
+        );
+        let restarted = ProfileCoordinator::new(
+            fixture.lifecycle.clone(),
+            fixture.custody.clone(),
+            fixture.transport.clone(),
+        );
+        assert!(restarted.recovery_key(authorization).is_err());
+        assert!(restarted.trusted_macs(authorization).unwrap()[0].has_current_key);
+        assert!(restarted.recovery_key(authorization).unwrap().expose() != previous.expose());
+    }
+
+    #[test]
+    fn a_later_rotation_on_another_mac_keeps_a_superseded_key_hidden() {
+        let fixture = ProfileFixture::new();
+        fixture.complete_bootstrap();
+        fixture.coordinator.retry_pending().unwrap();
+        fixture
+            .lifecycle
+            .request_settings_section(crate::lifecycle::SettingsSection::Profile);
+        let authorization = fixture.lifecycle.authorize_profile_settings().unwrap();
+        fixture
+            .transport
+            .lose_key_response
+            .store(true, Ordering::SeqCst);
+        assert!(
+            fixture
+                .coordinator
+                .replace_recovery_key(authorization)
+                .is_err()
+        );
+        let superseded = fixture
+            .transport
+            .current_key
+            .lock()
+            .unwrap()
+            .replace(Secret::new("K".repeat(48)))
+            .unwrap();
+        assert!(!fixture.coordinator.trusted_macs(authorization).unwrap()[0].has_current_key);
+        assert!(fixture.coordinator.recovery_key(authorization).is_err());
+        fixture
+            .coordinator
+            .replace_recovery_key(authorization)
+            .unwrap();
+        let current = fixture.coordinator.recovery_key(authorization).unwrap();
+        assert!(current.expose() != superseded.expose());
+    }
+
+    #[test]
+    fn revocation_reuses_the_staged_key_when_the_first_request_finishes_during_a_retry() {
+        let fixture = ProfileFixture::new();
+        fixture.complete_bootstrap();
+        fixture.coordinator.retry_pending().unwrap();
+        fixture
+            .lifecycle
+            .request_settings_section(crate::lifecycle::SettingsSection::Profile);
+        let authorization = fixture.lifecycle.authorize_profile_settings().unwrap();
+        fixture.transport.fail_next_attempt();
+        assert!(fixture.coordinator.revoke_mac(authorization, 2).is_err());
+        let restarted = ProfileCoordinator::new(
+            fixture.lifecycle.clone(),
+            fixture.custody.clone(),
+            fixture.transport.clone(),
+        );
+        restarted.revoke_mac(authorization, 2).unwrap();
+        let macs = restarted.trusted_macs(authorization).unwrap();
+        assert_eq!(macs.len(), 1);
+        assert!(macs[0].current && macs[0].has_current_key);
+    }
+
+    #[test]
     fn a_trusted_mac_can_replace_a_lost_key_and_resume_an_interrupted_revocation() {
         let fixture = ProfileFixture::new();
         fixture.complete_bootstrap();
@@ -2611,6 +2773,7 @@ mod tests {
         assert!(macs[0].current && macs[0].has_current_key);
         assert!(restarted.active_sync_credentials().unwrap().is_some());
         assert!(restarted.revoke_mac(authorization, 1).is_err());
+        assert!(restarted.trusted_macs(authorization).unwrap()[0].has_current_key);
         assert!(second.expose() == restarted.recovery_key(authorization).unwrap().expose());
         for boundary in fixture.public_boundaries() {
             fixture.assert_public_boundary_is_sanitized(&boundary);

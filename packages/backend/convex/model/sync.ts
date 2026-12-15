@@ -50,6 +50,49 @@ function segmentStart(segment: Segment) {
   return (segment.cumulativeTokens ?? segment.observedTokens) - segment.observedTokens;
 }
 
+// Exact local copies share a baseline. Keep the copy with the most
+// independent work, and remember the overlap when the next uploads diverge.
+async function distinctLocalUsage(ctx: MutationCtx, group: Segment[]) {
+  const local = group
+    .flatMap((segment) => {
+      if (segment.evidenceBasis === "locally-derived") return [segment];
+      return segment.priorLocalUsage ? [{ ...segment, ...segment.priorLocalUsage }] : [];
+    })
+    .sort((a, b) => (a.sharedLocalTokens ?? 0) - (b.sharedLocalTokens ?? 0));
+  const seen: Segment[] = [];
+  const selected: Segment[] = [];
+  for (const segment of local) {
+    if (segment.observedTokens === 0) continue;
+    const shared = segment.sharedLocalTokens ?? 0;
+    if (
+      seen.some(
+        (previous) =>
+          previous.observedAt === segment.observedAt &&
+          previous.observedTokens === segment.observedTokens &&
+          sameApiEquivalentCost(previous.apiEquivalentCost, segment.apiEquivalentCost),
+      )
+    ) {
+      if (shared !== segment.observedTokens) {
+        await ctx.db.patch(segment._id, { sharedLocalTokens: segment.observedTokens });
+      }
+      continue;
+    }
+    seen.push(segment);
+    if (shared < segment.observedTokens) {
+      selected.push(
+        shared === 0
+          ? segment
+          : {
+              ...segment,
+              observedTokens: segment.observedTokens - shared,
+              apiEquivalentCost: null,
+            },
+      );
+    }
+  }
+  return selected;
+}
+
 // A recovery starts a new interval. Macs added within an interval can see
 // the same account total. Local work uses each installation's own baseline.
 async function distinctUsage(ctx: MutationCtx, segments: Segment[]) {
@@ -68,7 +111,7 @@ async function distinctUsage(ctx: MutationCtx, segments: Segment[]) {
   const selected: Segment[] = [];
   let previousTokens = 0;
   for (const [, group] of [...groups].sort(([left], [right]) => left - right)) {
-    const local = group.filter((segment) => segment.evidenceBasis === "locally-derived");
+    const local = await distinctLocalUsage(ctx, group);
     const localTokens = local.reduce((sum, segment) => sum + segment.observedTokens, 0);
     const reports = group.filter((segment) => segment.evidenceBasis === "provider-reported");
     const fullDay = reports
@@ -105,6 +148,7 @@ async function upsertDailyUsage(
   tokenmaxxerId: GenericId<"tokenmaxxers">,
   snapshot: Pick<UsageSnapshot, "provider" | "rankingDay">,
   costUnavailable: boolean,
+  allowDecrease = false,
 ) {
   const segments = await ctx.db
     .query("usageBuckets")
@@ -133,6 +177,8 @@ async function upsertDailyUsage(
         .eq("rankingDay", snapshot.rankingDay),
     )
     .unique();
+  // A change of source cannot retract usage that other Macs already proved.
+  if (existing && dailyUsage.tokenScore < existing.observedTokens && !allowDecrease) return;
   const values = {
     apiEquivalentCost: costUnavailable ? null : dailyUsage.apiEquivalentCost,
     observedTokens: dailyUsage.tokenScore,
@@ -320,12 +366,12 @@ function validateBatch(
       ) {
         throw new Error("transfer-day evidence must be observed after Active Mac activation");
       }
-    } else if (device.generation === 1) {
+    } else if (device.generation === 1 || snapshot.rankingDay > rankingDayAt(device.createdAt)) {
       const firstRetainedDay = subtractRankingDays(today, RETAINED_USAGE_DAYS - 1);
       if (snapshot.rankingDay < firstRetainedDay || snapshot.rankingDay >= today) {
         throw new Error("historical snapshot is outside the retained UTC window");
       }
-      assertUsageSnapshot(snapshot, snapshot.rankingDay, now, true);
+      assertUsageSnapshot(snapshot, snapshot.rankingDay, now, device.generation === 1);
       profileBackfillSnapshots += 1;
       if (profileBackfillSnapshots > 60) {
         throw new Error("sync contains too many Profile backfill snapshots");
@@ -638,9 +684,32 @@ async function commitSnapshot(
     revision: snapshot.revision,
     syncedAt: Date.now(),
   };
+  const correctsTotal =
+    correctionAudit !== null &&
+    existing !== null &&
+    snapshot.observedTokens < existing.observedTokens;
   let bucketId: GenericId<"usageBuckets">;
   if (existing) {
-    await ctx.db.patch(existing._id, { ...values, cumulativeTokens: snapshot.cumulativeTokens });
+    // A provider report can cover several Macs. Keep this Mac's last
+    // verified local contribution for comparison with the combined totals.
+    const priorLocalUsage =
+      snapshot.evidenceBasis === "locally-derived" || correctsTotal
+        ? undefined
+        : existing.evidenceBasis === "locally-derived"
+          ? {
+              observedAt: existing.observedAt,
+              observedTokens: existing.observedTokens,
+              apiEquivalentCost: existing.apiEquivalentCost,
+            }
+          : existing.priorLocalUsage;
+    await ctx.db.patch(existing._id, {
+      ...values,
+      cumulativeTokens: snapshot.cumulativeTokens,
+      priorLocalUsage,
+      ...(correctsTotal && existing.sharedLocalTokens !== undefined
+        ? { sharedLocalTokens: Math.min(existing.sharedLocalTokens, snapshot.observedTokens) }
+        : {}),
+    });
     bucketId = existing._id;
   } else {
     bucketId = await ctx.db.insert("usageBuckets", {
@@ -663,7 +732,7 @@ async function commitSnapshot(
       tokenmaxxerId,
     });
   }
-  await upsertDailyUsage(ctx, tokenmaxxerId, snapshot, costUnavailable);
+  await upsertDailyUsage(ctx, tokenmaxxerId, snapshot, costUnavailable, correctsTotal);
 }
 
 export async function applyUsageSnapshots(
@@ -704,7 +773,9 @@ export async function applyUsageSnapshots(
       tokenmaxxer._id,
       device._id,
       plan,
-      device.generation > 1 && plan.snapshot.rankingDay !== today,
+      device.generation > 1 &&
+        plan.snapshot.rankingDay === rankingDayAt(device.createdAt) &&
+        plan.snapshot.rankingDay !== today,
     );
   }
   if (committed.length > 0) {

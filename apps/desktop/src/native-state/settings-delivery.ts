@@ -77,6 +77,8 @@ function createSettingsDelivery(port: SettingsPort) {
   let recoveryInFlight: Promise<boolean> | null = null;
   let macListRevision = 0;
   let changingKey = false;
+  let keyNeedsVerification = false;
+  let keyRevision = 0;
   let revealInFlight: Promise<boolean> | null = null;
   let recoveryRevision = 0;
   let saveInFlight: Promise<boolean> | null = null;
@@ -106,6 +108,16 @@ function createSettingsDelivery(port: SettingsPort) {
     }
   };
 
+  const invalidateKey = (profileMacs: readonly TrustedMac[] | null) => {
+    keyNeedsVerification = true;
+    clearRecoveryKey();
+    publish({
+      ...current,
+      profileMacs,
+      snapshot: current.snapshot && { ...current.snapshot, recoveryKeySuffix: null },
+    });
+  };
+
   const refreshMacs = async () => {
     const revision = ++macListRevision;
     if (current.snapshot?.section !== "profile" || current.snapshot.profileProvisioning !== "ready")
@@ -115,7 +127,7 @@ function createSettingsDelivery(port: SettingsPort) {
     if (revision !== macListRevision) return;
     const profileMacs = outcome.ok ? outcome.value : null;
     const thisMac = profileMacs?.find((mac) => mac.current);
-    if (thisMac && !thisMac.hasCurrentKey) clearRecoveryKey();
+    if (thisMac && !thisMac.hasCurrentKey) return invalidateKey(profileMacs);
     if (thisMac?.hasCurrentKey && !changingKey) {
       // Listing Macs can restore a key after an interrupted replacement.
       const state = await port.read();
@@ -123,7 +135,9 @@ function createSettingsDelivery(port: SettingsPort) {
       const parsed = state.ok && settingsStateSchema.safeParse(state.value);
       if (parsed && parsed.success && parsed.data.touchGrassId === current.snapshot.touchGrassId) {
         const recoveryKeySuffix = recoveryClearAvailable ? parsed.data.recoveryKeySuffix : null;
+        keyNeedsVerification = !recoveryKeySuffix;
         if (recoveryKeySuffix !== current.snapshot.recoveryKeySuffix) {
+          keyRevision += 1;
           clearRecoveryKey();
           publish({ ...current, snapshot: { ...current.snapshot, recoveryKeySuffix } });
         }
@@ -158,7 +172,8 @@ function createSettingsDelivery(port: SettingsPort) {
       ...parsed.data,
       ...(optimisticDisplayName === null ? {} : { displayName: optimisticDisplayName }),
       providers,
-      recoveryKeySuffix: recoveryClearAvailable ? parsed.data.recoveryKeySuffix : null,
+      recoveryKeySuffix:
+        recoveryClearAvailable && !keyNeedsVerification ? parsed.data.recoveryKeySuffix : null,
       section,
     };
     const previousRecoveryContext =
@@ -201,14 +216,19 @@ function createSettingsDelivery(port: SettingsPort) {
   const read = () => {
     if (recoveryInFlight !== null) return recoveryInFlight.then(() => undefined);
     if (readInFlight !== null) return readInFlight;
+    if (changingKey) return Promise.resolve();
     const observedProviderRevision = providerConfirmationRevision;
+    const observedKeyRevision = keyRevision;
     readInFlight = (async () => {
       const outcome = await port.read();
-      if (!outcome.ok) {
-        publish({ ...current, phase: "degraded", savingLaunchAtLogin: false });
-        return;
+      // A replacement may have started or finished during this read.
+      if (!changingKey && observedKeyRevision === keyRevision) {
+        if (!outcome.ok) {
+          publish({ ...current, phase: "degraded", savingLaunchAtLogin: false });
+        } else if (accept(outcome.value, false, observedProviderRevision)) {
+          void refreshMacs();
+        }
       }
-      if (accept(outcome.value, false, observedProviderRevision)) void refreshMacs();
     })().finally(() => {
       readInFlight = null;
     });
@@ -221,13 +241,23 @@ function createSettingsDelivery(port: SettingsPort) {
     changingKey = true;
     macListRevision += 1;
     clearRecoveryKey();
+    let confirmed = false;
     try {
       const outcome = await command();
-      if (!outcome.ok || !accept(outcome.value)) return false;
+      if (!outcome.ok) return false;
+      keyNeedsVerification = false;
+      confirmed = accept(outcome.value);
+      if (!confirmed) return false;
       await refreshMacs();
       return true;
     } finally {
       changingKey = false;
+      keyRevision += 1;
+      if (!confirmed) {
+        // The server can replace the key before the response reaches this Mac.
+        macListRevision += 1;
+        invalidateKey(null);
+      }
     }
   };
 
@@ -318,6 +348,7 @@ function createSettingsDelivery(port: SettingsPort) {
           return false;
         }
         macListRevision += 1;
+        keyNeedsVerification = false;
         const state = await port.read();
         if (state.ok && accept(state.value)) {
           void refreshMacs();
@@ -332,11 +363,7 @@ function createSettingsDelivery(port: SettingsPort) {
       return recoveryInFlight;
     },
     revealRecoveryKey() {
-      if (
-        !recoveryClearAvailable ||
-        changingKey ||
-        current.profileMacs?.some((mac) => mac.current && !mac.hasCurrentKey)
-      )
+      if (!recoveryClearAvailable || changingKey || keyNeedsVerification)
         return Promise.resolve(false);
       if (revealInFlight !== null) return revealInFlight;
       const revision = ++recoveryRevision;

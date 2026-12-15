@@ -84,11 +84,12 @@ export type TouchGrassPolicyPort = {
     installationCredentialDigest: string;
     replacementRecoveryKeyDigest: string;
     replacementReusesCurrentKey: boolean;
-  }) => Promise<boolean>;
+  }) => Promise<boolean | "rate-limited">;
   commitRecoveryAttempt: (args: {
     attemptDigest: string;
     authSubject: string;
     installationCredential: string;
+    passwordHash?: string;
   }) => Promise<RecoveryCommitResult | null>;
   finalizeRecoveryAuth: (args: {
     attemptDigest: string;
@@ -725,18 +726,23 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
             replacementRecoveryKeyDigest: await sha256Digest(newRecoveryKey),
             replacementReusesCurrentKey: currentRecoveryKey === newRecoveryKey,
           });
-          if (!claimed) {
+          if (claimed !== true) {
             await policy.finalizeCredentialAttempt({
-              outcome: "failure",
+              outcome: claimed === "rate-limited" ? "success" : "failure",
               reservationId,
             });
             ctx.setHeader("x-touchgrass-commit", "rejected");
+            if (claimed === "rate-limited") rejectRateLimitedCredential();
             return rejectRecoveryCredential();
           }
+          const passwordHash = replacementKeyIsCurrent
+            ? undefined
+            : await ctx.context.password.hash(newRecoveryKey);
           let committed = await policy.commitRecoveryAttempt({
             attemptDigest,
             authSubject: user.id,
             installationCredential,
+            ...(passwordHash ? { passwordHash } : {}),
           });
           if (!committed) {
             await policy.finalizeCredentialAttempt({
@@ -781,10 +787,9 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
             }
             if (authFinalizationClaimed) {
               try {
-                if (!replacementKeyIsCurrent) {
-                  const password = await ctx.context.password.hash(newRecoveryKey);
+                if (passwordHash) {
                   await ctx.context.internalAdapter.updateAccount(account.id, {
-                    password,
+                    password: passwordHash,
                   });
                 }
                 let stillOwnsFinalization = await policy.claimRecoveryAuthFinalization({

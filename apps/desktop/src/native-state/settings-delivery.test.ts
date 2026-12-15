@@ -101,19 +101,98 @@ function port(): SettingsPort & {
   };
 }
 
+const readyProfile = {
+  ...settingsState,
+  profileProvisioning: "ready",
+  touchGrassId: "TG-234567",
+  section: "profile",
+  recoveryKeySuffix: "222",
+};
+const currentMac = { current: true, activatedAt: 123, generation: 1, hasCurrentKey: true };
+const otherMac = { current: false, activatedAt: 456, generation: 2, hasCurrentKey: false };
+
+async function connectedSettings() {
+  const native = port();
+  native.read = vi.fn().mockResolvedValue({ ok: true, value: readyProfile });
+  native.listProfileMacs = vi.fn().mockResolvedValue({ ok: true, value: [currentMac, otherMac] });
+  const delivery = createSettingsDelivery(native);
+  await delivery.activate();
+  await delivery.refreshMacs();
+  return { delivery, native };
+}
+
 describe("Settings delivery", () => {
+  test("a Settings read started before a key change cannot overwrite the reconciled key", async () => {
+    const { delivery, native } = await connectedSettings();
+    let finishRead!: (value: SettingsPortOutcome<unknown>) => void;
+    native.read = vi
+      .fn()
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishRead = resolve;
+        }),
+      )
+      .mockResolvedValue({ ok: true, value: { ...readyProfile, recoveryKeySuffix: "333" } });
+    const stale = delivery.read();
+    native.replaceRecoveryKey = vi
+      .fn()
+      .mockResolvedValue({ ok: false, fault: { code: "recovery-key-unavailable" } });
+    expect(await delivery.replaceRecoveryKey()).toBe(false);
+    await delivery.refreshMacs();
+    native.revealRecoveryKey = vi.fn().mockResolvedValue({ ok: true, value: "3".repeat(48) });
+    expect(await delivery.revealRecoveryKey()).toBe(true);
+
+    finishRead({ ok: true, value: readyProfile });
+    await stale;
+    expect(delivery.getSnapshot()).toMatchObject({
+      recoveryKey: "3".repeat(48),
+      snapshot: { recoveryKeySuffix: "333" },
+    });
+  });
+
+  test.each(["replace", "forget"])(
+    "a lost %s response hides the key until the Mac list confirms it",
+    async (action) => {
+      const { delivery, native } = await connectedSettings();
+      expect(await delivery.revealRecoveryKey()).toBe(true);
+
+      const unavailable = vi.fn().mockResolvedValue({
+        ok: false,
+        fault: { code: "recovery-key-unavailable" },
+      });
+      native.replaceRecoveryKey = unavailable;
+      native.revokeProfileMac = unavailable;
+      const saved =
+        action === "replace" ? await delivery.replaceRecoveryKey() : await delivery.forgetMac(2);
+      expect(saved).toBe(false);
+      expect(delivery.getSnapshot()).toMatchObject({
+        recoveryKey: null,
+        profileMacs: null,
+        snapshot: { recoveryKeySuffix: null },
+      });
+      expect(await delivery.revealRecoveryKey()).toBe(false);
+
+      native.listProfileMacs = vi
+        .fn()
+        .mockResolvedValue({ ok: false, fault: { code: "profile-macs-unavailable" } });
+      await delivery.refreshOnFocus();
+      expect(delivery.getSnapshot().snapshot?.recoveryKeySuffix).toBeNull();
+      expect(await delivery.revealRecoveryKey()).toBe(false);
+
+      native.listProfileMacs = vi.fn().mockResolvedValue({ ok: true, value: [currentMac] });
+      native.read = vi
+        .fn()
+        .mockResolvedValue({ ok: true, value: { ...readyProfile, recoveryKeySuffix: "333" } });
+      native.revealRecoveryKey = vi.fn().mockResolvedValue({ ok: true, value: "3".repeat(48) });
+      await delivery.refreshMacs();
+      expect(delivery.getSnapshot().snapshot?.recoveryKeySuffix).toBe("333");
+      expect(await delivery.revealRecoveryKey()).toBe(true);
+      expect(delivery.getSnapshot().recoveryKey).toBe("3".repeat(48));
+    },
+  );
+
   test("a manual list refresh hides the revealed key while the server checks it", async () => {
-    const native = port();
-    const active = {
-      ...settingsState,
-      profileProvisioning: "ready",
-      touchGrassId: "TG-234567",
-      section: "profile",
-      recoveryKeySuffix: "222",
-    };
-    native.read = vi.fn().mockResolvedValue({ ok: true, value: active });
-    const delivery = createSettingsDelivery(native);
-    await delivery.activate();
+    const { delivery, native } = await connectedSettings();
     expect(await delivery.revealRecoveryKey()).toBe(true);
     native.listProfileMacs = vi.fn().mockResolvedValue({
       ok: true,
@@ -122,6 +201,7 @@ describe("Settings delivery", () => {
     const refresh = delivery.refreshMacs();
     expect(delivery.getSnapshot().recoveryKey).toBeNull();
     await refresh;
+    expect(delivery.getSnapshot().snapshot?.recoveryKeySuffix).toBeNull();
     expect(await delivery.revealRecoveryKey()).toBe(false);
   });
 

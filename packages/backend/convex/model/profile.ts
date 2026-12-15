@@ -9,7 +9,7 @@ const INITIAL_ACTIVE_MAC_GENERATION = 1;
 
 export type AuthUserReference = {
   id: string;
-  sessionId?: string;
+  sessionId: string;
 };
 
 // Limit the work in a single transaction that revokes every Mac.
@@ -31,6 +31,14 @@ function deviceSession(profile: Doc<"tokenmaxxers">, device: Doc<"devices">) {
   return device.generation === profile.authSessionGeneration ? profile.activeAuthSessionId : null;
 }
 
+export function recoveryBlocksSessions(attempt: Doc<"profileRecoveryAttempts"> | null) {
+  return (
+    attempt?.status === "committed" &&
+    attempt.mode !== "add" &&
+    attempt.authFinalizedAt === undefined
+  );
+}
+
 export async function profileSessionIsAuthorized(
   ctx: QueryCtx | MutationCtx,
   authSubject: string,
@@ -45,11 +53,7 @@ export async function profileSessionIsAuthorized(
   }
   if (tokenmaxxer.recoveryAttemptId) {
     const recoveryAttempt = await ctx.db.get(tokenmaxxer.recoveryAttemptId);
-    if (
-      recoveryAttempt?.status === "committed" &&
-      recoveryAttempt.mode !== "add" &&
-      recoveryAttempt.authFinalizedAt === undefined
-    ) {
+    if (recoveryBlocksSessions(recoveryAttempt)) {
       return false;
     }
   }
@@ -85,11 +89,7 @@ export async function tokenmaxxerForAuthUser(
     .unique();
   if (tokenmaxxer?.recoveryAttemptId) {
     const recoveryAttempt = await ctx.db.get(tokenmaxxer.recoveryAttemptId);
-    if (
-      recoveryAttempt?.status === "committed" &&
-      recoveryAttempt.mode !== "add" &&
-      recoveryAttempt.authFinalizedAt === undefined
-    ) {
+    if (recoveryBlocksSessions(recoveryAttempt)) {
       return rejectAuthority();
     }
   }
