@@ -840,7 +840,7 @@ const definitions: FixtureDefinition[] = [
     hasExplicitVersions: true,
   },
   {
-    tag: "v0.2.1",
+    tag: "v0.3.0",
     sourceCommit: "candidate",
     releaseStatus: "candidate",
     revision: "372",

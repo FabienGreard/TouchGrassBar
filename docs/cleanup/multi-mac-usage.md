@@ -44,6 +44,10 @@ integrated checkout passed all 63 fixture checks and all 66 backend sync
 tests. Native tests verified the difference between pairing and recovery
 after restart and after upgrade from the 0.2.0 database.
 
+The 0.3.0 candidate replaced the unpublished 0.2.1 fixture. All 62 published
+fixtures and the new candidate passed the upgrade and reopen test. The bytes
+of the published fixtures did not change.
+
 ## Recovery
 
 Stop the rollout if a check fails. Preserve the SQLite database, its backup,

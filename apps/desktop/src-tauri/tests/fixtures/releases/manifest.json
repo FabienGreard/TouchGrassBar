@@ -4949,9 +4949,9 @@
       }
     },
     {
-      "tag": "v0.2.1",
-      "database": "v0.2.1/touchgrassbar.sqlite3",
-      "sha256": "cf5f5d37bf4769a73a69a78d01240420dd3cd8e5b04a5433439f235ed5d491bf",
+      "tag": "v0.3.0",
+      "database": "v0.3.0/touchgrassbar.sqlite3",
+      "sha256": "0c87b4a17b4ee14e71e2ceca8ba7067763640f289fbde3d79c123efccb3370b3",
       "sourceCommit": "candidate",
       "releaseStatus": "candidate",
       "sourceSchema": {
@@ -4975,7 +4975,7 @@
         "profile": {
           "status": "ready",
           "displayName": "Fixture Tokenmaxxer",
-          "touchGrassId": "fixture-public-0-2-1"
+          "touchGrassId": "fixture-public-0-3-0"
         },
         "providerSettingsAfterUpgrade": {
           "codex": false,
