@@ -4787,9 +4787,9 @@
       }
     },
     {
-      "tag": "v0.1.2",
-      "database": "v0.1.2/touchgrassbar.sqlite3",
-      "sha256": "6a08824d3d60279e3f7b4e87761a3dd3a09d65fe1a826658a9a6e94a88bd9c8c",
+      "tag": "v0.2.0",
+      "database": "v0.2.0/touchgrassbar.sqlite3",
+      "sha256": "a9816152a614d6973ec3d95b1a7938a860d0a9f106e07ce3b73a47ddbfb86263",
       "sourceCommit": "candidate",
       "releaseStatus": "candidate",
       "sourceSchema": {
@@ -4809,11 +4809,11 @@
         "topModelUsage": true
       },
       "expectedState": {
-        "revision": "369",
+        "revision": "370",
         "profile": {
           "status": "ready",
           "displayName": "Fixture Tokenmaxxer",
-          "touchGrassId": "fixture-public-0-1-2"
+          "touchGrassId": "fixture-public-0-2-0"
         },
         "providerSettingsAfterUpgrade": {
           "codex": false,
@@ -4823,8 +4823,8 @@
           "codex": [
             {
               "day": "2026-01-01",
-              "observedTokens": 1069,
-              "pricedTokens": 869,
+              "observedTokens": 1070,
+              "pricedTokens": 870,
               "costUsd": 1.25,
               "complete": true,
               "pricingBasis": "synthetic-codex-catalog-v1",
@@ -4832,8 +4832,8 @@
             },
             {
               "day": "2026-01-02",
-              "observedTokens": 1269,
-              "pricedTokens": 969,
+              "observedTokens": 1270,
+              "pricedTokens": 970,
               "costUsd": 1.5,
               "complete": false,
               "pricingBasis": "synthetic-codex-catalog-v1",
@@ -4843,8 +4843,8 @@
           "claude": [
             {
               "day": "2026-01-01",
-              "observedTokens": 769,
-              "pricedTokens": 669,
+              "observedTokens": 770,
+              "pricedTokens": 670,
               "costUsd": 0.75,
               "complete": true,
               "pricingBasis": "synthetic-claude-catalog-v1",
@@ -4852,8 +4852,8 @@
             },
             {
               "day": "2026-01-02",
-              "observedTokens": 969,
-              "pricedTokens": 769,
+              "observedTokens": 970,
+              "pricedTokens": 770,
               "costUsd": 1,
               "complete": false,
               "pricingBasis": "synthetic-claude-catalog-v1",
@@ -4862,7 +4862,7 @@
           ]
         },
         "automaticChecksEnabledAfterUpgrade": false,
-        "lastAutomaticCheckAt": 1700000369,
+        "lastAutomaticCheckAt": 1700000370,
         "offeredVersion": "0.0.9",
         "minimumRequiredVersion": "0.0.3"
       }
