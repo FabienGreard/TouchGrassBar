@@ -1744,11 +1744,12 @@ test("the current Global Doomerboard is authenticated, current, bounded, determi
     (left, right) =>
       right.tokenScore - left.tokenScore || left.touchGrassId.localeCompare(right.touchGrassId),
   );
-  const staleRows = Array.from({ length: 205 }, (_, index) => ({
+  const staleRows = Array.from({ length: 639 }, (_, index) => ({
     displayName: `Stale Tokenmaxxer ${index}`,
     tokenScore: 1_000_000 - index,
-    touchGrassId: publicIdFor(309 - index),
+    touchGrassId: publicIdFor(105 + index),
   }));
+  const yesterday = NOW.getTime() - 24 * 60 * 60 * 1_000;
 
   async function seedRows(rows: typeof expected, computedAt: number) {
     for (let offset = 0; offset < rows.length; offset += 50) {
@@ -1782,9 +1783,30 @@ test("the current Global Doomerboard is authenticated, current, bounded, determi
       });
     }
   }
-  await seedRows(staleRows, NOW.getTime() - 24 * 60 * 60 * 1_000);
-  await seedRows(expected.slice(0, 50), NOW.getTime());
-  await seedRows(expected.slice(50), NOW.getTime());
+  const readBoard = () =>
+    authenticated.run(async (ctx) => {
+      const rows = await ctx.runQuery(api.doomerboards.currentGlobal, { rankingDay: TODAY });
+      const metrics = await ctx.meta.getTransactionMetrics();
+      return { rows, reads: metrics.documentsRead.used };
+    });
+
+  const lowScores = Array.from({ length: 60 }, (_, index) => ({
+    displayName: `Low score ${index}`,
+    tokenScore: index === 0 ? 1 : 0,
+    touchGrassId: publicIdFor(800 + index),
+  }));
+  await seedRows(lowScores, NOW.getTime());
+  const low = await readBoard();
+  expect(low.rows).toMatchObject([{ rank: 1, tokenScore: 1 }]);
+  expect(low.reads).toBeLessThan(30);
+
+  await seedRows(expected, NOW.getTime());
+  const fresh = await readBoard();
+  expect(fresh.rows).toHaveLength(50);
+  // Allow for authentication and Aggregate reads in addition to the 50 score documents.
+  expect(fresh.reads).toBeLessThan(90);
+
+  await seedRows(staleRows.slice(0, 205), yesterday);
 
   await expect(
     t.query(api.doomerboards.currentGlobal, {
@@ -1812,7 +1834,7 @@ test("the current Global Doomerboard is authenticated, current, bounded, determi
     limit: 500,
     rankingDay: TODAY,
   });
-  expect(defaultPage).toHaveLength(50);
+  expect(defaultPage).toEqual(fresh.rows);
   expect(cappedPage).toHaveLength(100);
   expect(cappedPage).toEqual(
     expected.slice(0, 100).map((row, index) => ({
@@ -1833,7 +1855,13 @@ test("the current Global Doomerboard is authenticated, current, bounded, determi
   expect(JSON.stringify(cappedPage)).not.toMatch(
     /authSubject|boardKey|computedAt|tokenmaxxerId|usageBucket|provider|path|prompt|session/,
   );
-});
+
+  // The first current score is at position 640. The next current score is outside the limit.
+  await seedRows(staleRows.slice(205), yesterday);
+  await expect(
+    authenticated.query(api.doomerboards.currentGlobal, { rankingDay: TODAY }),
+  ).resolves.toEqual(fresh.rows.slice(0, 1));
+}, 10_000);
 
 test("the device completion migration preserves pending Profile authority", async () => {
   const t = testBackend();
@@ -2507,6 +2535,43 @@ test("daily score recomputation drains every Tokenmaxxer", async () => {
     status: "complete",
   });
 }, 10_000);
+
+test("a sync between daily score pages does not count the same Profile twice", async () => {
+  const t = testBackend();
+  const credential = installationCredential("A");
+  const { authenticated } = await createProfile(t, credential, "First");
+  await t.run(async (ctx) => {
+    for (let index = 0; index < 5; index += 1) {
+      await ctx.db.insert("tokenmaxxers", {
+        activeAuthSessionId: null,
+        authSessionGeneration: 0,
+        authSubject: `other-${index}`,
+        createdAt: NOW.getTime(),
+        displayName: `Other ${index}`,
+        lastSyncedAt: NOW.getTime(),
+        publicId: publicIdFor(index),
+      });
+    }
+  });
+  await t.mutation(internal.internal.recompute.scheduleAll, {});
+  const drain = await t.run(async (ctx) => ctx.db.query("scoreRecomputeDrains").unique());
+  if (!drain) throw new Error("Score recomputation drain missing");
+  await t.mutation(internal.internal.recompute.schedulePage, {
+    cursor: null,
+    generation: drain.generation,
+  });
+  vi.setSystemTime(NOW.getTime() + 1_000);
+  await authenticated.mutation(api.sync.dailyUsage, {
+    activeMacGeneration: 1,
+    installationCredential: credential,
+    profileBackfillAnchor: null,
+    snapshots: [usageSnapshot()],
+  });
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  await expect(
+    t.run(async (ctx) => ctx.db.query("scoreRecomputeDrains").unique()),
+  ).resolves.toMatchObject({ pagesCompleted: 2, profilesCompleted: 6, status: "complete" });
+});
 
 test("the daily score watchdog resumes a stalled persisted cursor", async () => {
   const t = testBackend();

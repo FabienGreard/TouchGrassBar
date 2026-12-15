@@ -26,14 +26,16 @@ const doomerboardRow = v.object({
 });
 
 const CURRENT_GLOBAL_SCAN_LIMIT = 640;
-const canonicalKeyBounds = {
+const MAX_GLOBAL_ROWS = 100;
+const positiveScoreBounds = {
   lower: {
     inclusive: true,
     key: [-Number.MAX_SAFE_INTEGER, ""] as DoomerboardKey,
   },
   upper: {
     inclusive: true,
-    key: [0, "\uffff"] as DoomerboardKey,
+    // The first key is the negative Token Score. One is the smallest positive score.
+    key: [-1, "\uffff"] as DoomerboardKey,
   },
 };
 export function rankRows<
@@ -74,25 +76,33 @@ async function globalRows(
   requiredComputedRankingDay?: string,
 ) {
   await requireDoomerboardProfile(ctx);
-  const limit = Math.min(Math.max(Math.floor(requestedLimit ?? 50), 1), 100);
-  const scanLimit = requiredComputedRankingDay === undefined ? limit : CURRENT_GLOBAL_SCAN_LIMIT;
-  const namespace = boardKey(scope, windowDays);
-  const canonicalPage = await doomerboard.paginate(ctx, {
-    bounds: canonicalKeyBounds,
-    namespace,
+  const limit = Math.min(Math.max(Math.floor(requestedLimit ?? 50), 1), MAX_GLOBAL_ROWS);
+  if (Number.isNaN(limit)) return [];
+  const { page } = await doomerboard.paginate(ctx, {
+    bounds: positiveScoreBounds,
+    namespace: boardKey(scope, windowDays),
     order: "asc",
-    pageSize: scanLimit,
+    pageSize: requiredComputedRankingDay === undefined ? limit : CURRENT_GLOBAL_SCAN_LIMIT,
   });
-  const candidates = await Promise.all(canonicalPage.page.map((item) => ctx.db.get(item.id)));
   const rowsById = new Map<Doc<"publicUsages">["_id"], Doc<"publicUsages">>();
-  for (const row of candidates) {
-    if (
-      row !== null &&
-      (requiredComputedRankingDay === undefined ||
-        rankingDayAt(row.computedAt) === requiredComputedRankingDay)
-    ) {
-      rowsById.set(row._id, row);
+  let batchSize = limit;
+  let offset = 0;
+  while (offset < page.length && rowsById.size < limit) {
+    const batch = page.slice(offset, offset + batchSize);
+    const candidates = await Promise.all(batch.map((item) => ctx.db.get(item.id)));
+    for (const row of candidates) {
+      if (
+        row !== null &&
+        row.tokenScore > 0 &&
+        (requiredComputedRankingDay === undefined ||
+          rankingDayAt(row.computedAt) === requiredComputedRankingDay)
+      ) {
+        rowsById.set(row._id, row);
+      }
     }
+    offset += batch.length;
+    // At UTC rollover, many leading rows can still belong to the previous day.
+    batchSize = Math.max(MAX_GLOBAL_ROWS, batchSize * 2);
   }
   return rankRows([...rowsById.values()]).slice(0, limit);
 }
