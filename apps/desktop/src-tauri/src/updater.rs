@@ -94,6 +94,18 @@ impl UpdateStateV1 {
             update,
         }
     }
+
+    fn apply_update(&mut self, update: UpdateStatus, online_features_paused: bool) -> bool {
+        if matches!(update, UpdateStatus::Downloading { .. })
+            && self.update == update
+            && self.online_features_paused == online_features_paused
+        {
+            return false;
+        }
+        self.update = update;
+        self.online_features_paused = online_features_paused;
+        true
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1020,8 +1032,9 @@ impl UpdateRuntime {
 
     fn publish(&self, update: UpdateStatus, online_features_paused: bool) {
         if let Ok(mut state) = self.state.lock() {
-            state.online_features_paused = online_features_paused;
-            state.update = update;
+            if !state.apply_update(update, online_features_paused) {
+                return;
+            }
         }
         let _ = self.app.emit(UPDATE_STATE_CHANGED_EVENT, ());
     }
@@ -1201,6 +1214,41 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn download_notices_follow_visible_progress_and_state_transitions() {
+        let mut state = UpdateStateV1::new("1.2.0".into(), UpdateStatus::Idle);
+        let download = |version: &str, progress_percent| UpdateStatus::Downloading {
+            version: version.into(),
+            progress_percent,
+        };
+        let version = "1.3.0";
+        let mut notices = 0;
+        for chunk in 0..=1_000 {
+            if state.apply_update(download(version, Some((chunk / 10) as u8)), false) {
+                notices += 1;
+            }
+        }
+        assert_eq!(notices, 101);
+        assert!(state.apply_update(download(version, None), false));
+        assert!(!state.apply_update(download(version, None), false));
+        assert!(state.apply_update(download(version, None), true));
+        assert!(state.apply_update(download("1.4.0", None), true));
+        assert!(state.apply_update(
+            UpdateStatus::Failed {
+                version: Some("1.4.0".into()),
+                failure: UpdateFailure::Network
+            },
+            true
+        ));
+        assert!(state.apply_update(download("1.4.0", None), true));
+        assert!(state.apply_update(
+            UpdateStatus::Installing {
+                version: "1.4.0".into()
+            },
+            true
+        ));
+    }
 
     static TEST_ID: AtomicU64 = AtomicU64::new(0);
 
