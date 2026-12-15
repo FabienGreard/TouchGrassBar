@@ -414,11 +414,11 @@ impl SqliteLifecycleStore {
                        connected INTEGER NOT NULL CHECK (connected IN (0, 1)),
                        generation INTEGER NOT NULL CHECK (generation >= 1),
                        quota_json TEXT,
-                       failed INTEGER NOT NULL CHECK (failed IN (0, 1)),
+                       reading TEXT NOT NULL CHECK (reading IN ('complete', 'partial', 'failed')),
                        PRIMARY KEY (provider, slot)
                      ) STRICT;
-                     INSERT INTO provider_accounts (provider, slot, root, connected, generation, failed)
-                     VALUES ('codex', 1, '', 1, 1, 0), ('claude', 1, '', 1, 1, 0);
+                     INSERT INTO provider_accounts (provider, slot, root, connected, generation, reading)
+                     VALUES ('codex', 1, '', 1, 1, 'complete'), ('claude', 1, '', 1, 1, 'complete');
                      UPDATE touchgrassbar_schema_versions SET version = 6 WHERE module = 'desktop-lifecycle';
                      COMMIT;",
                 )

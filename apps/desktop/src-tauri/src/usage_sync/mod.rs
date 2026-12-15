@@ -5288,6 +5288,95 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_batch_confirms_the_claude_message_total() {
+        let mut connection = connection();
+        crate::providers::contributions::install_schema(&connection).unwrap();
+        let tx = connection.transaction().unwrap();
+        activate_generation(&tx, 2).unwrap();
+        let yesterday = now() - Duration::days(1);
+        capture_generation_baselines(
+            &tx,
+            2,
+            &crate::sanitized::unavailable_state(1),
+            yesterday,
+            yesterday,
+        )
+        .unwrap();
+        for id in 0..257 {
+            tx.execute(
+                "INSERT INTO usage_contributions(provider, day, key, tokens, account)
+                 VALUES ('claude', '2026-08-08', ?1, 1, 0)",
+                [format!("{id:064x}")],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        for expected in [None, Some(257)] {
+            let mut batch =
+                load_next_pending_usage_batch(&connection, 2, now(), &enabled_providers())
+                    .unwrap()
+                    .unwrap();
+            batch.scope_to_profile("TG-ABC234");
+            let payload =
+                serde_json::to_value(batch.mutation_args(INSTALLATION_CREDENTIAL, now()).unwrap())
+                    .unwrap();
+            assert_eq!(
+                payload["contributions"]["completedTotal"].as_u64(),
+                expected
+            );
+            let tx = connection.transaction().unwrap();
+            let count = apply_usage_acknowledgements(&tx, &batch, &[]).unwrap();
+            assert_eq!(count, if expected.is_none() { 256 } else { 1 });
+            tx.commit().unwrap();
+        }
+        assert!(
+            load_next_pending_usage_batch(&connection, 2, now(), &enabled_providers())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn recovery_never_reassigns_unscoped_work_from_the_activation_day() {
+        let mut connection = connection();
+        crate::providers::contributions::install_schema(&connection).unwrap();
+        let tx = connection.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO usage_contributions(provider, day, key, tokens, account)
+                 VALUES ('claude', '2026-08-08', ?1, 100, 0)",
+            ["a".repeat(64)],
+        )
+        .unwrap();
+        replace_profile_generation(&tx, 2).unwrap();
+        capture_generation_baselines(
+            &tx,
+            2,
+            &crate::sanitized::unavailable_state(1),
+            now(),
+            now(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(
+            load_next_pending_usage_batch(&connection, 2, now(), &enabled_providers())
+                .unwrap()
+                .is_none()
+        );
+        let next = now() + Duration::days(1);
+        connection
+            .execute(
+                "INSERT INTO usage_contributions(provider, day, key, tokens, account)
+                 VALUES ('claude', '2026-08-09', ?1, 30, 0)",
+                ["b".repeat(64)],
+            )
+            .unwrap();
+        let batch = load_next_pending_usage_batch(&connection, 2, next, &enabled_providers())
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.contributions.unwrap().ranking_day, "2026-08-09");
+    }
+
+    #[test]
     fn offline_work_survives_restart_and_a_late_acknowledgement() {
         let database = PersistentTestDatabase::new("offline-work");
         let mut connection = database.connect();

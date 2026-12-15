@@ -23,7 +23,7 @@ test.each(["codex", "claude"] as const)(
     const accounts = [1, 2].map((slot) => ({
       slot,
       connected: true,
-      failed: slot === 1,
+      reading: slot === 1 ? "failed" : "partial",
       quota: {
         provider,
         availability: "current",
@@ -44,8 +44,10 @@ test.each(["codex", "claude"] as const)(
         const { slot, connected } = payload as { slot: number; connected: boolean };
         accounts[slot - 1]!.connected = connected;
       }
-      if (command === "get_provider_accounts") return structuredClone(accounts);
-      return undefined;
+      if (command === "get_provider_accounts") {
+        return { status: "available", accounts: structuredClone(accounts), hasMore: false };
+      }
+      return command === "add_provider_account" ? "cancelled" : "saved";
     });
     render(
       <QueryClientProvider client={new QueryClient()}>
@@ -56,7 +58,9 @@ test.each(["codex", "claude"] as const)(
       </QueryClientProvider>,
     );
     fireEvent.click(screen.getByRole("button", { name: `Manage ${displayName} accounts` }));
-    await screen.findByText(/Data incomplete/);
+    await screen.findByText(/Could not read the account\./);
+    expect(screen.getByText("Some account data is unavailable.")).toBeTruthy();
+    expect(screen.queryByText("Last known quota")).toBeNull();
     expect(screen.getByText(/30%/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: `Add ${displayName} account…` }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("add_provider_account", { provider }));
@@ -74,3 +78,53 @@ test.each(["codex", "claude"] as const)(
     expect(screen.getByText(/80%/)).toBeTruthy();
   },
 );
+
+function openCodexAccounts() {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <SettingsScreen
+        providers={[{ provider: "codex", displayName: "Codex", enabled: true, state: "detected" }]}
+        section="providers"
+      />
+    </QueryClientProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Manage Codex accounts" }));
+}
+
+test("rejects account pages larger than the native limit", async () => {
+  vi.mocked(invoke).mockResolvedValue({
+    status: "available",
+    accounts: Array.from({ length: 9 }, (_, index) => ({
+      slot: index + 1,
+      connected: true,
+      reading: "complete",
+      quota: null,
+    })),
+    hasMore: false,
+  });
+  openCodexAccounts();
+  await screen.findByText("Could not read the accounts.");
+  expect(screen.queryByRole("button", { name: /Disconnect Codex account/ })).toBeNull();
+});
+
+test("uses a bounded page in both directions and keeps accounts visible after a failed change", async () => {
+  vi.mocked(invoke).mockImplementation(async (command, payload) => {
+    if (command !== "get_provider_accounts") return "unavailable";
+    const { page } = payload as { page: number };
+    return {
+      status: "available",
+      accounts: [
+        { slot: page === 0 ? 1 : 9, connected: page === 0, reading: "complete", quota: null },
+      ],
+      hasMore: page === 0,
+    };
+  });
+  openCodexAccounts();
+  fireEvent.click(await screen.findByRole("button", { name: "Next Codex accounts" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Reconnect Codex account 9" }));
+  await screen.findByRole("alert");
+  expect(screen.getByText("Disconnected")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Previous Codex accounts" }));
+  await screen.findByRole("button", { name: "Disconnect Codex account 1" });
+  expect(screen.queryByText("Disconnected")).toBeNull();
+});

@@ -12,7 +12,10 @@ The deployed flow is:
 
 `usageBuckets` stores revisions and correction evidence for each Active Mac.
 `usageContributions` stores private keys and counts for one Profile, provider
-and UTC day. `userDailyUsage` stores the two sums and the accepted total.
+and UTC day. `userDailyUsage` stores the account total, local work total,
+retired Claude tokens and accepted total. `deviceUsageSync` records the most
+recent accepted upload per Mac. A delayed upload can update this time without
+changing the current Ranking Day.
 Older rows can omit the sums until the first contribution arrives.
 
 `publicUsages` materializes each public scope and window. The
@@ -49,7 +52,10 @@ Each Active Mac sends its own Daily Usage Aggregates. It also sends up to
 256 Usage Contributions for one provider and UTC day. Each key identifies
 one account total or one piece of work within that Profile and day. Only
 the increase over a previous count changes its sum. A superseded Claude
-message keeps a zero count so older copies cannot restore it.
+message keeps a zero count so older copies cannot restore it. The last batch
+from a Mac includes its total for all Claude message keys on the day. If this
+matches the snapshot, Convex can disregard a stale copy when retired messages
+account for its excess. An incomplete batch cannot lower a snapshot on its own.
 
 Convex compares the account sum, the local work sum and the snapshot total.
 It keeps the largest value. A snapshot from a paired Mac can increase the
@@ -99,13 +105,16 @@ with unavailable API-Equivalent Cost, and recomputes the rolling scores.
 A stale zero-token carryover is complete because the server has a newer
 historical revision. Native removes it. A stale non-zero carryover rebases and
 keeps its carryover tag.
+
 Each generation-one Mac can send one sparse batch for its activation day
 and the preceding 29 UTC days. The batch includes a completion marker and
 up to 60 snapshots. An empty batch can complete setup. Later scans can add
 missing days in that window. An offline Mac can retry an upload after its
 day closes, even after 60 days. A new snapshot for a day after activation
 must have an observation time within that day. A recovered Mac still uses
-the special carryover rules on the day of recovery.
+the special carryover rules on the day of recovery. The Mac starts sending
+individual Usage Contributions on the next UTC day. This keeps work from
+before recovery out of the restored Profile.
 
 ## Usage-contract verification
 

@@ -6,6 +6,16 @@ import {
 } from "@/native-state/tauri-settings-adapter";
 
 describe("Tauri Settings adapter", () => {
+  test("handles an unavailable Mac list without exposing native errors", async () => {
+    const invoke = vi.fn(async () => ({ kind: "unavailable" }));
+    const adapter = createTauriSettingsAdapter({ invoke, listen: vi.fn() });
+    expect(await adapter.manageMacs({ kind: "list" })).toEqual({
+      ok: false,
+      fault: { code: "mac-settings-unavailable" },
+    });
+    expect(invoke).toHaveBeenCalledWith("manage_macs", { operation: { kind: "list" } });
+  });
+
   test("opens only the fixed native Login Items action and contains its failures", async () => {
     const invoke = vi.fn(async () => undefined);
     const adapter = createTauriSettingsAdapter({ invoke, listen: vi.fn() });

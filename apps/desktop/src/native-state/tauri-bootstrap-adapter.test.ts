@@ -11,6 +11,21 @@ describe("Tauri bootstrap adapter", () => {
     touchGrassId: "TG-234567",
   };
 
+  test("accepts only a confirmed Mac connection", async () => {
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce({ kind: "unavailable" })
+      .mockResolvedValueOnce({ kind: "connected", detail: "private" })
+      .mockResolvedValueOnce({ kind: "connected" });
+    const adapter = createTauriBootstrapAdapter({ invoke });
+    const credentials = { pairingCode: "A".repeat(24), touchGrassId: "TG-234567" };
+    const unavailable = { ok: false, fault: { code: "mac-connection-unavailable" } };
+    expect(await adapter.connectMac(credentials)).toEqual(unavailable);
+    expect(await adapter.connectMac(credentials)).toEqual(unavailable);
+    expect(await adapter.connectMac(credentials)).toEqual({ ok: true, value: undefined });
+    expect(invoke).toHaveBeenCalledWith("connect_mac", credentials);
+  });
+
   test("uses the closed bootstrap commands and exact completion payload", async () => {
     const bindings: TauriBootstrapBindings = {
       invoke: vi.fn(async (command) => ({ command })),

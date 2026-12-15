@@ -123,6 +123,7 @@ struct NormalizedMessage {
     frame_key: String,
     supersedes_frame_keys: Vec<String>,
     message_key: String,
+    work_key: String,
     day: Date,
     observed_at: OffsetDateTime,
     model: String,
@@ -546,7 +547,8 @@ fn parse_transcript_line_inner(_line: &[u8], _dedupe_salt: &[u8; 32]) -> Transcr
     TranscriptLineOutcome::Usage(Box::new(NormalizedMessage {
         frame_key: frame.frame_key,
         supersedes_frame_keys: frame.supersedes_frame_keys,
-        message_key: contributions::work_key("claude-response", &line.message.id),
+        message_key: dedupe_key(&line.message.id, _dedupe_salt),
+        work_key: contributions::key("claude-message", frame.day, &line.message.id),
         day: frame.day,
         observed_at: frame.observed_at,
         model: line.message.model,
@@ -1452,6 +1454,22 @@ fn ensure_index_schema(connection: &mut Connection, database_path: &Path) -> Res
     backup_usage_index_before_migration(connection, database_path, source_version)?;
     let transaction = connection.transaction().map_err(|_| ())?;
     crate::providers::contributions::install_schema(&transaction).map_err(|_| ())?;
+    // Older frames cannot provide an upload key before the parser reads
+    // them again. Preserve their salted identity and existing daily totals.
+    if source_version > 0
+        && !transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('claude_usage_messages')
+                 WHERE name='work_key')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|_| ())?
+    {
+        transaction
+            .execute_batch("ALTER TABLE claude_usage_messages ADD COLUMN work_key TEXT;")
+            .map_err(|_| ())?;
+    }
     if source_version == 7 {
         transaction
             .execute(
@@ -1503,7 +1521,8 @@ fn ensure_index_schema(connection: &mut Connection, database_path: &Path) -> Res
                has_unknown_paid_server_tool INTEGER NOT NULL,
                observed_tokens INTEGER NOT NULL,
                complete INTEGER NOT NULL,
-               parser_version INTEGER NOT NULL
+               parser_version INTEGER NOT NULL,
+               work_key TEXT
              );
              CREATE INDEX IF NOT EXISTS claude_usage_messages_by_day
                ON claude_usage_messages(day);
@@ -1885,7 +1904,7 @@ fn collect_transcript_files(
 
 #[derive(Clone)]
 struct StoredMessage {
-    work_key: String,
+    work_key: Option<String>,
     day: Date,
     observed_at: OffsetDateTime,
     model: String,
@@ -2007,14 +2026,15 @@ fn store_message(connection: &Connection, message: NormalizedMessage) -> Result<
                cache_creation_5m_input_tokens, cache_creation_1h_input_tokens,
                service_tier, inference_geo, speed, web_search_requests,
                web_fetch_requests, code_execution_requests, has_unknown_paid_server_tool,
-               observed_tokens, complete, parser_version
+               observed_tokens, complete, parser_version, work_key
              ) VALUES(
                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-               ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
+               ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
              )
              ON CONFLICT(frame_key) DO UPDATE SET
                supersedes_frame_key=NULL,
                message_key=excluded.message_key,
+               work_key=excluded.work_key,
                day=excluded.day,
                observed_at=excluded.observed_at,
                model=excluded.model,
@@ -2076,6 +2096,7 @@ fn store_message(connection: &Connection, message: NormalizedMessage) -> Result<
                 to_i64(observed_tokens)?,
                 message.complete,
                 TRANSCRIPT_PARSER_VERSION,
+                message.work_key,
             ],
         )
         .map_err(|error| {
@@ -2344,7 +2365,7 @@ fn load_active_provider_messages(
                     cache_creation_5m_input_tokens, cache_creation_1h_input_tokens,
                     service_tier, inference_geo, speed, web_search_requests,
                     web_fetch_requests, code_execution_requests, has_unknown_paid_server_tool,
-                    observed_tokens, complete
+                    observed_tokens, complete, work_key
              FROM claude_usage_messages AS message
              WHERE parser_version = ?1 AND day >= ?2 AND day <= ?3
                AND NOT EXISTS (
@@ -2366,7 +2387,7 @@ fn load_active_provider_messages(
                 Ok((
                     row.get::<_, String>(0)?,
                     StoredMessage {
-                        work_key: row.get(0)?,
+                        work_key: row.get(19)?,
                         day: parse_ranking_day(&row.get::<_, String>(1)?)
                             .map_err(|_| rusqlite::Error::InvalidQuery)?,
                         observed_at: OffsetDateTime::parse(&row.get::<_, String>(2)?, &Rfc3339)
@@ -2601,15 +2622,16 @@ fn retire_superseded_messages(
 ) -> Result<(), ()> {
     // The superseded frame can share a message with an active copy. Retire
     // the message only when no active frame still reports that work.
-    let mut statement = connection
-        .prepare(
-            "SELECT DISTINCT old.day, old.message_key
+    connection
+        .execute(
+            "INSERT INTO usage_contributions(provider, day, key, tokens, account)
+         SELECT DISTINCT 'claude', old.day, old.work_key, 0, 0
          FROM claude_usage_message_supersedes edge
          JOIN claude_usage_messages old ON old.frame_key = edge.superseded_frame_key
          JOIN claude_usage_frames replacement ON replacement.frame_key = edge.replacement_frame_key
          WHERE edge.aggregate_applied = 0 AND edge.parser_version = ?1
            AND old.parser_version = ?1 AND replacement.parser_version = ?1
-           AND old.day BETWEEN ?2 AND ?3
+           AND old.day BETWEEN ?2 AND ?3 AND old.work_key IS NOT NULL
            AND NOT EXISTS (
              SELECT 1 FROM claude_usage_messages active
              WHERE active.message_key = old.message_key AND active.parser_version = ?1
@@ -2618,33 +2640,17 @@ fn retire_superseded_messages(
                  WHERE supersedes.superseded_frame_key = active.frame_key
                    AND supersedes.parser_version = ?1
                )
-           )",
-        )
-        .map_err(|_| ())?;
-    let rows = statement
-        .query_map(
+           )
+         ON CONFLICT(provider, day, key) DO UPDATE SET tokens=0, pending=1
+         WHERE usage_contributions.tokens > 0",
             params![
                 TRANSCRIPT_PARSER_VERSION,
                 cutoff.to_string(),
                 today.to_string()
             ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
-        .map_err(|_| ())?;
-    for row in rows {
-        let (day, work_key) = row.map_err(|_| ())?;
-        let key = contributions::key("claude-message", parse_ranking_day(&day)?, &work_key);
-        connection
-            .execute(
-                "INSERT INTO usage_contributions(provider, day, key, tokens, account)
-             VALUES ('claude', ?1, ?2, 0, 0)
-             ON CONFLICT(provider, day, key) DO UPDATE SET tokens=0, pending=1
-             WHERE usage_contributions.tokens > 0",
-                params![day, key],
-            )
-            .map_err(|_| ())?;
-    }
-    Ok(())
+        .map(|_| ())
+        .map_err(|_| ())
 }
 
 fn load_pending_explicit_supersede_days(
@@ -2776,9 +2782,17 @@ fn refresh_daily_aggregates_with_catalog(
     for message in provider_messages {
         let observed_tokens = message.observed_tokens;
         let day = message.day;
-        if observed_tokens > 0 && message.work_key.len() == 64 {
-            let key = contributions::key("claude-message", day, &message.work_key);
-            contributions::record(&transaction, "claude", day, &key, observed_tokens, false)?;
+        if observed_tokens > 0
+            && let Some(key) = &message.work_key
+        {
+            contributions::record(
+                &transaction,
+                CodingProvider::Claude,
+                day,
+                key,
+                observed_tokens,
+                contributions::Source::LocalWork,
+            )?;
         }
         let observed_at = message.observed_at;
         let complete = message.complete;
@@ -5567,7 +5581,7 @@ mod tests {
     #[test]
     fn conflicting_message_copies_keep_the_larger_whole_record_as_partial() {
         let smaller = StoredMessage {
-            work_key: String::new(),
+            work_key: None,
             day: now().date() - Duration::days(1),
             observed_at: now() - Duration::days(1),
             model: "claude-sonnet-4-5-20250929".to_owned(),
@@ -5579,7 +5593,7 @@ mod tests {
             conflicting_copies: false,
         };
         let larger = StoredMessage {
-            work_key: String::new(),
+            work_key: None,
             day: now().date(),
             observed_at: now(),
             model: "claude-sonnet-4-5-20250929".to_owned(),
@@ -7094,7 +7108,7 @@ mod tests {
     #[test]
     fn pricing_keeps_conflicting_stream_copies_unpriced_in_every_order() {
         let base = StoredMessage {
-            work_key: String::new(),
+            work_key: None,
             day: now().date(),
             observed_at: now() - Duration::minutes(3),
             model: "claude-sonnet-4-5-20250929".to_owned(),
@@ -7693,6 +7707,43 @@ mod tests {
     }
 
     #[test]
+    fn claude_grouping_is_private_to_each_mac_and_upload_keys_are_scoped_to_the_day() {
+        let keys = |mac: &FixtureRoot, time: OffsetDateTime| {
+            let config = mac.config();
+            let line = transcript_line(
+                "private-message",
+                time,
+                "claude-sonnet-4-20250514",
+                usage(50, 0, 0, 0),
+            );
+            write_transcript(&config.join("projects/example/session.jsonl"), &[line]);
+            index_local_usage_at(&mac.database(), &config, &mac.probe(), now()).unwrap();
+            let db = Connection::open(mac.database()).unwrap();
+            let local: String = db
+                .query_row("SELECT message_key FROM claude_usage_messages", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let work: String = db
+                .query_row(
+                    "SELECT key FROM usage_contributions WHERE provider='claude'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (local, work)
+        };
+        let (first_local, first_work) = keys(&FixtureRoot::new(), now());
+        let (other_local, other_work) = keys(&FixtureRoot::new(), now());
+        assert_ne!(first_local, other_local);
+        assert_eq!(first_work, other_work);
+        assert_ne!(
+            first_work,
+            keys(&FixtureRoot::new(), now() - Duration::days(1)).1
+        );
+    }
+
+    #[test]
     fn both_macs_upload_one_key_and_supersession_retires_it_even_while_offline() {
         let first = FixtureRoot::new();
         let second = FixtureRoot::new();
@@ -7700,7 +7751,12 @@ mod tests {
             let config = mac.config();
             write_transcript(&config.join("projects/example/session.jsonl"), lines);
             index_local_usage_at(&mac.database(), &config, &mac.probe(), now()).unwrap();
-            contributions::pending_upload(&mac.database(), now(), now(), CodingProvider::Claude)
+            contributions::pending_upload(
+                &mac.database(),
+                now() - Duration::days(1),
+                now(),
+                CodingProvider::Claude,
+            )
         };
         let work = |id, tokens| {
             transcript_line(
@@ -7742,7 +7798,12 @@ mod tests {
         let later = now() + Duration::days(65);
         index_local_usage_at(&first.database(), &first.config(), &first.probe(), later).unwrap();
         assert_eq!(
-            contributions::pending_upload(&first.database(), now(), later, CodingProvider::Claude),
+            contributions::pending_upload(
+                &first.database(),
+                now() - Duration::days(1),
+                later,
+                CodingProvider::Claude
+            ),
             corrected
         );
     }
@@ -7781,12 +7842,17 @@ mod tests {
             usage_sync::install_usage_sync_schema(&connection).unwrap();
             let tx = connection.transaction().unwrap();
             usage_sync::activate_generation(&tx, generation).unwrap();
+            let activated_at = if generation == 1 {
+                now()
+            } else {
+                now() - Duration::days(1)
+            };
             usage_sync::capture_generation_baselines(
                 &tx,
                 generation,
                 &unavailable_state(1),
-                now(),
-                now(),
+                activated_at,
+                activated_at,
             )
             .unwrap();
             tx.commit().unwrap();

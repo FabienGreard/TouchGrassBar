@@ -33,6 +33,7 @@ use lifecycle::{
     SettingsSection, SettingsStateV5,
 };
 use menu_bar::{MenuBarDelivery, MenuBarPresentation, apply_to_tray};
+use providers::accounts::{AccountChange, AccountPage};
 use sanitized::{
     NativeCore, PANEL_ADD_TOKENMAXXER_EVENT, REVISION_NOTICE_EVENT, RefreshReceipt, RefreshSource,
     RevisionNotice, SanitizedDesktopStateV3, SanitizedProfileOutcome,
@@ -387,14 +388,13 @@ impl ProfileRuntime {
     fn with_mac_access<T>(
         &self,
         action: impl FnOnce(&profile::ProfileCoordinator) -> Result<T, profile::ProfileError>,
-    ) -> Result<T, String> {
-        let unavailable = || "Mac connection unavailable".to_owned();
+    ) -> Option<T> {
         if self.online_gate.is_paused() {
-            return Err(unavailable());
+            return None;
         }
-        let _attempt = self.admission.try_start(None).ok_or_else(unavailable)?;
-        let coordinator = self.coordinator.lock().map_err(|_| unavailable())?;
-        action(&coordinator).map_err(|_| unavailable())
+        let _attempt = self.admission.try_start(None)?;
+        let coordinator = self.coordinator.lock().ok()?;
+        action(&coordinator).ok()
     }
 
     fn recover_profile(
@@ -1235,27 +1235,29 @@ async fn connect_mac(
     profile_runtime: State<'_, ProfileRuntime>,
     touch_grass_id: String,
     pairing_code: String,
-) -> Result<(), String> {
+) -> Result<profile::MacResult, String> {
     require_onboarding(&window)?;
     let pairing_code = profile::Secret::new(pairing_code);
     let runtime = profile_runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let linked = runtime.with_mac_access(|coordinator| {
-            coordinator.connect_mac(&touch_grass_id, &pairing_code)
-        })?;
-        runtime
+        let Some(linked) = runtime
+            .with_mac_access(|coordinator| coordinator.connect_mac(&touch_grass_id, &pairing_code))
+        else {
+            return profile::MacResult::Unavailable;
+        };
+        if runtime
             .usage_sync
             .install_authority(linked.activation)
-            .map_err(str::to_owned)?;
-        runtime
-            .core
-            .set_profile_outcome(linked.profile)
-            .map_err(str::to_owned)?;
+            .and_then(|_| runtime.core.set_profile_outcome(linked.profile))
+            .is_err()
+        {
+            return profile::MacResult::Unavailable;
+        }
         runtime.usage_sync.request();
-        Ok(())
+        profile::MacResult::Connected
     })
     .await
-    .map_err(|_| "Mac connection unavailable".to_owned())?
+    .map_err(|_| "Mac connection unavailable".to_owned())
 }
 
 #[tauri::command]
@@ -1268,10 +1270,12 @@ async fn manage_macs(
     let authorization = require_profile_settings(&window, &lifecycle)?;
     let runtime = profile_runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        runtime.with_mac_access(|coordinator| coordinator.manage_macs(authorization, operation))
+        runtime
+            .with_mac_access(|coordinator| coordinator.manage_macs(authorization, operation))
+            .unwrap_or(profile::MacResult::Unavailable)
     })
     .await
-    .map_err(|_| "Mac connection unavailable".to_owned())?
+    .map_err(|_| "Mac connection unavailable".to_owned())
 }
 
 #[tauri::command]
@@ -1425,68 +1429,87 @@ fn set_launch_at_login(
     ))
 }
 
+fn account_database(window: &WebviewWindow) -> Option<std::path::PathBuf> {
+    window
+        .try_state::<database::PreparedDatabase>()
+        .map(|database| database.path().to_owned())
+}
+
 #[tauri::command]
 async fn get_provider_accounts(
     window: WebviewWindow,
-    database: State<'_, database::PreparedDatabase>,
     provider: providers::CodingProvider,
-) -> Result<Vec<providers::accounts::AccountSummary>, String> {
+    page: u32,
+) -> Result<AccountPage, String> {
     require_settings(&window)?;
-    let path = database.path().to_owned();
-    tauri::async_runtime::spawn_blocking(move || providers::accounts::list(&path, provider))
-        .await
-        .map_err(|_| "Accounts unavailable")?
-        .map_err(|_| "Accounts unavailable".to_owned())
+    let Some(path) = account_database(&window) else {
+        return Ok(AccountPage::Unavailable);
+    };
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        providers::accounts::list(&path, provider, page)
+    })
+    .await
+    .unwrap_or(AccountPage::Unavailable))
 }
 
 #[tauri::command]
 async fn add_provider_account(
     window: WebviewWindow,
-    database: State<'_, database::PreparedDatabase>,
     core: State<'_, NativeCore>,
     provider: providers::CodingProvider,
-) -> Result<(), String> {
+) -> Result<AccountChange, String> {
     require_settings(&window)?;
+    let Some(path) = account_database(&window) else {
+        return Ok(AccountChange::Unavailable);
+    };
     let (sender, receiver) = mpsc::sync_channel(1);
-    window
+    if window
         .run_on_main_thread(move || {
             let _ = sender.send(providers::accounts::choose_folder(provider));
         })
-        .map_err(|_| "Folder unavailable")?;
-    let path = database.path().to_owned();
-    let added = tauri::async_runtime::spawn_blocking(move || {
-        let selected = receiver.recv().map_err(|_| ())??;
-        providers::accounts::add(&path, provider, selected.as_deref())?;
-        Ok::<bool, ()>(selected.is_some())
+        .is_err()
+    {
+        return Ok(AccountChange::Unavailable);
+    }
+    let outcome = tauri::async_runtime::spawn_blocking(move || match receiver.recv() {
+        Ok(Ok(None)) => AccountChange::Cancelled,
+        Ok(Ok(Some(folder)))
+            if providers::accounts::add(&path, provider, Some(&folder)).is_ok() =>
+        {
+            AccountChange::Saved
+        }
+        _ => AccountChange::Unavailable,
     })
     .await
-    .map_err(|_| "Folder unavailable")?
-    .map_err(|_| "Account unavailable")?;
-    if added {
+    .unwrap_or(AccountChange::Unavailable);
+    if matches!(outcome, AccountChange::Saved) {
         let _ = core.request_provider_refresh();
     }
-    Ok(())
+    Ok(outcome)
 }
 
 #[tauri::command]
 async fn set_provider_account_connected(
     window: WebviewWindow,
-    database: State<'_, database::PreparedDatabase>,
     core: State<'_, NativeCore>,
     provider: providers::CodingProvider,
     slot: u32,
     connected: bool,
-) -> Result<(), String> {
+) -> Result<AccountChange, String> {
     require_settings(&window)?;
-    let path = database.path().to_owned();
-    tauri::async_runtime::spawn_blocking(move || {
+    let Some(path) = account_database(&window) else {
+        return Ok(AccountChange::Unavailable);
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
         providers::accounts::set_connected(&path, provider, slot, connected)
     })
-    .await
-    .map_err(|_| "Account unavailable")?
-    .map_err(|_| "Account unavailable")?;
-    let _ = core.request_provider_refresh();
-    Ok(())
+    .await;
+    if matches!(result, Ok(Ok(()))) {
+        let _ = core.request_provider_refresh();
+        Ok(AccountChange::Saved)
+    } else {
+        Ok(AccountChange::Unavailable)
+    }
 }
 
 #[tauri::command]

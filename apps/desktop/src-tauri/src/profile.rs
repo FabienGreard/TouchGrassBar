@@ -642,6 +642,8 @@ pub(crate) struct ProfileMac {
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum MacResult {
+    Connected,
+    Unavailable,
     List {
         #[schemars(length(min = 1, max = 33))]
         macs: Vec<ProfileMac>,

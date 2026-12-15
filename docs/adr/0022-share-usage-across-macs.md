@@ -19,7 +19,13 @@ Mac starts its own generation one. A Profile can have up to 32 additional Macs
 so recovery can revoke all sessions in a single transaction. An Active Mac can
 remove another Mac. Removal stops its access and preserves accepted usage.
 A saved Recovery Key still works after removal of the Mac that stored it.
-Recovery rotates the key and revokes all previous Macs.
+Recovery rotates the key and revokes all previous Macs. Only the snapshot
+after subtraction of the baseline can contribute on the day of recovery.
+The recovered Mac starts sending keyed work on the next UTC day.
+
+A new Mac cannot make a disabled provider visible until it sends its own
+settings. Thereafter a provider contributes to public scores if any Active
+Mac enables it.
 
 ## Keep accounts separate on each Mac
 
@@ -38,6 +44,11 @@ identifier and scopes the digest to the Profile, provider and UTC day. The
 request includes the digest, token count and source type. It can mark a
 superseded Claude message. Paths, credentials, provider identifiers, raw events
 and message content stay on the Mac. Public scores contain no contribution keys.
+
+Some older Codex records have no session or turn identifier. Use the UTC
+timestamp and cumulative token categories to identify matching records.
+Count matching copies once and show partial coverage. Two distinct records
+with identical times and counters can remain unresolved.
 
 For each key, keep the highest proved count. Ignore repeats and smaller copies.
 An explicit Claude replacement retires the old key, including on a later

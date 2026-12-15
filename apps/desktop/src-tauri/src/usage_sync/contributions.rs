@@ -15,6 +15,7 @@ pub(super) struct PendingContributions {
     provider: CodingProvider,
     pub(super) ranking_day: String,
     entries: Vec<Entry>,
+    completed_total: Option<u64>,
     pub(super) profile: Option<String>,
 }
 
@@ -32,6 +33,8 @@ struct Entry {
 pub(super) struct ScopedContributions<'a> {
     provider: CodingProvider,
     ranking_day: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completed_total: Option<u64>,
     entries: Vec<Entry>,
 }
 
@@ -54,14 +57,14 @@ impl PendingContributions {
             "SELECT provider, day, key, tokens, account FROM usage_contributions
              WHERE pending=1 AND day BETWEEN date(?1, ?2) AND ?3
                AND ((provider='codex' AND ?4) OR (provider='claude' AND ?5))
-             ORDER BY day DESC, provider DESC, key DESC LIMIT 256",
+             ORDER BY day DESC, provider DESC, key DESC LIMIT 257",
         )?;
         let mut rows = query.query(params![
             activation_day,
             if first_generation {
                 "-29 days"
             } else {
-                "+0 days"
+                "+1 day"
             },
             today,
             enabled.contains(&CodingProvider::Codex),
@@ -76,10 +79,14 @@ impl PendingContributions {
                 provider,
                 ranking_day: day.clone(),
                 entries: Vec::new(),
+                completed_total: None,
                 profile: None,
             });
             if batch.provider != provider || batch.ranking_day != day {
                 break;
+            }
+            if batch.entries.len() == 256 {
+                return Ok(result);
             }
             let tokens = row.get::<_, u64>(3)?;
             validate_safe_integer(tokens)?;
@@ -93,6 +100,20 @@ impl PendingContributions {
                 account: row.get(4)?,
                 superseded: (tokens == 0 && provider == CodingProvider::Claude).then_some(true),
             });
+        }
+        // The last batch can confirm that every message in a Claude snapshot
+        // has a key. An older copy then cannot undo a replacement on another Mac.
+        if let Some(batch) = &mut result
+            && batch.provider == CodingProvider::Claude
+        {
+            let total = connection.query_row(
+                "SELECT SUM(tokens) FROM usage_contributions
+                 WHERE provider='claude' AND day=?1 AND account=0",
+                [&batch.ranking_day],
+                |row| row.get::<_, u64>(0),
+            )?;
+            validate_safe_integer(total)?;
+            batch.completed_total = Some(total);
         }
         Ok(result)
     }
@@ -121,6 +142,7 @@ impl PendingContributions {
         Ok(ScopedContributions {
             provider: self.provider,
             ranking_day: &self.ranking_day,
+            completed_total: self.completed_total,
             entries,
         })
     }

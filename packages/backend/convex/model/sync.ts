@@ -49,34 +49,8 @@ async function upsertDailyUsage(
   tokenmaxxerId: GenericId<"tokenmaxxers">,
   snapshot: Pick<UsageSnapshot, "provider" | "rankingDay">,
   costUnavailable: boolean,
-  changes?: { accountDelta: number; localDelta: number },
+  changes?: NonNullable<Awaited<ReturnType<typeof mergeContributions>>>,
 ) {
-  // Recovery segments cover consecutive periods. A paired Mac can share the
-  // same history. Only its largest snapshot can raise the daily total.
-  const buckets = (linked: true | undefined) =>
-    ctx.db
-      .query("usageBuckets")
-      .withIndex("by_tokenmaxxerId_provider_rankingDay_linked_observedTokens", (q) =>
-        q
-          .eq("tokenmaxxerId", tokenmaxxerId)
-          .eq("provider", snapshot.provider)
-          .eq("rankingDay", snapshot.rankingDay)
-          .eq("linked", linked),
-      );
-  const [segments, largestCopy] = await Promise.all([
-    buckets(undefined).take(MAX_ACTIVE_MAC_SEGMENTS_PER_PROVIDER_DAY + 1),
-    buckets(true).order("desc").first(),
-  ]);
-  if (segments.length > MAX_ACTIVE_MAC_SEGMENTS_PER_PROVIDER_DAY) {
-    throw new Error("Daily Usage has too many Active Mac segments");
-  }
-  let dailyUsage = calculateScore(segments, snapshot.provider, 1, snapshot.rankingDay);
-  if (largestCopy && largestCopy.observedTokens > dailyUsage.tokenScore) {
-    dailyUsage = {
-      tokenScore: largestCopy.observedTokens,
-      apiEquivalentCost: largestCopy.apiEquivalentCost,
-    };
-  }
   const existing = await ctx.db
     .query("userDailyUsage")
     .withIndex("by_tokenmaxxer_id_and_provider_and_ranking_day", (q) =>
@@ -87,19 +61,57 @@ async function upsertDailyUsage(
     )
     .unique();
   const localTokens = (existing?.localTokens ?? 0) + (changes?.localDelta ?? 0);
+  const retiredTokens = (existing?.retiredTokens ?? 0) + (changes?.retiredDelta ?? 0);
   const accountTokens = (existing?.accountTokens ?? 0) + (changes?.accountDelta ?? 0);
   if (
     !Number.isSafeInteger(localTokens) ||
     !Number.isSafeInteger(accountTokens) ||
+    !Number.isSafeInteger(retiredTokens) ||
     localTokens < 0
   ) {
     throw new Error("Daily usage exceeds the safe integer range");
+  }
+  // Recovery segments cover consecutive periods. A paired Mac can share the
+  // same history. Only its largest snapshot can raise the daily total.
+  const buckets = (linked: true | undefined, keyed: true | undefined) =>
+    ctx.db
+      .query("usageBuckets")
+      .withIndex("by_tokenmaxxerId_provider_rankingDay_linked_keyed_observedTokens", (q) =>
+        q
+          .eq("tokenmaxxerId", tokenmaxxerId)
+          .eq("provider", snapshot.provider)
+          .eq("rankingDay", snapshot.rankingDay)
+          .eq("linked", linked)
+          .eq("keyed", keyed),
+      );
+  const [segments, largestCopy, keyedPrimary, keyedCopy] = await Promise.all([
+    buckets(undefined, undefined).take(MAX_ACTIVE_MAC_SEGMENTS_PER_PROVIDER_DAY + 1),
+    buckets(true, undefined).order("desc").first(),
+    snapshot.provider === "claude" ? buckets(undefined, true).order("desc").first() : null,
+    snapshot.provider === "claude" ? buckets(true, true).order("desc").first() : null,
+  ]);
+  if (segments.length > MAX_ACTIVE_MAC_SEGMENTS_PER_PROVIDER_DAY) {
+    throw new Error("Daily Usage has too many Active Mac segments");
+  }
+  // Only ignore a completed snapshot when retired messages cover its
+  // excess. A missing batch alone cannot lower the known total.
+  const includesRetiredWork = (bucket: Doc<"usageBuckets">) => {
+    const excess = bucket.observedTokens - localTokens;
+    return bucket.keyed && excess > 0 && excess <= retiredTokens;
+  };
+  if (keyedPrimary && !includesRetiredWork(keyedPrimary)) segments.push(keyedPrimary);
+  let dailyUsage = calculateScore(segments, snapshot.provider, 1, snapshot.rankingDay);
+  for (const copy of [largestCopy, keyedCopy]) {
+    if (copy && !includesRetiredWork(copy) && copy.observedTokens > dailyUsage.tokenScore) {
+      dailyUsage = { tokenScore: copy.observedTokens, apiEquivalentCost: copy.apiEquivalentCost };
+    }
   }
   // An account report can include any of the local work. Keep the larger
   // proved total, including snapshots from older installations.
   const observedTokens = Math.max(dailyUsage.tokenScore, localTokens, accountTokens);
   const values = {
     ...(changes ? { accountTokens, localTokens } : {}),
+    ...(retiredTokens > 0 ? { retiredTokens } : {}),
     apiEquivalentCost:
       costUnavailable || observedTokens !== dailyUsage.tokenScore
         ? null
@@ -625,7 +637,10 @@ async function commitSnapshot(
   };
   let bucketId: GenericId<"usageBuckets">;
   if (existing) {
-    await ctx.db.patch(existing._id, values);
+    await ctx.db.patch(existing._id, {
+      ...values,
+      keyed: existing.observedTokens === snapshot.observedTokens ? existing.keyed : undefined,
+    });
     bucketId = existing._id;
   } else {
     bucketId = await ctx.db.insert("usageBuckets", {
@@ -702,6 +717,12 @@ export async function applyUsageSnapshots(
   }
   if (committed.length > 0 || changes) {
     const syncedAt = Date.now();
+    const previous = await ctx.db
+      .query("deviceUsageSync")
+      .withIndex("by_deviceId", (q) => q.eq("deviceId", device._id))
+      .unique();
+    if (previous) await ctx.db.patch(previous._id, { lastSyncedAt: syncedAt });
+    else await ctx.db.insert("deviceUsageSync", { deviceId: device._id, lastSyncedAt: syncedAt });
     await ctx.db.patch(tokenmaxxer._id, { lastSyncedAt: syncedAt });
     await recomputeScores(ctx, tokenmaxxer._id, today);
   }

@@ -251,10 +251,16 @@ export const listMacs = mutation({
     const now = Date.now();
     return Promise.all(
       devices.map(async ({ createdAt, _id, linked }) => {
-        const settings = await ctx.db
-          .query("deviceProviderSettings")
-          .withIndex("by_device_id", (q) => q.eq("deviceId", _id))
-          .unique();
+        const [settings, upload] = await Promise.all([
+          ctx.db
+            .query("deviceProviderSettings")
+            .withIndex("by_device_id", (q) => q.eq("deviceId", _id))
+            .unique(),
+          ctx.db
+            .query("deviceUsageSync")
+            .withIndex("by_deviceId", (q) => q.eq("deviceId", _id))
+            .unique(),
+        ]);
         const reports = await Promise.all(
           (["codex", "claude"] as const)
             .filter((provider) => settings?.[`${provider}Enabled`] !== false)
@@ -262,25 +268,34 @@ export const listMacs = mutation({
               ctx.db
                 .query("usageBuckets")
                 .withIndex("by_device_id_and_provider_and_ranking_day", (q) =>
-                  q.eq("deviceId", _id).eq("provider", provider),
+                  q
+                    .eq("deviceId", _id)
+                    .eq("provider", provider)
+                    .eq("rankingDay", rankingDayAt(now)),
                 )
-                .order("desc")
-                .first(),
+                .unique(),
             ),
         );
-        const latest = Math.max(0, ...reports.map((report) => report?.syncedAt ?? 0));
+        const lastSyncedAt =
+          upload?.lastSyncedAt ??
+          (
+            await ctx.db
+              .query("usageBuckets")
+              .withIndex("by_deviceId_syncedAt", (q) => q.eq("deviceId", _id))
+              .order("desc")
+              .first()
+          )?.syncedAt;
         return {
           createdAt,
           current: _id === device._id,
           deviceId: _id,
-          incomplete: reports.some(
-            (report) =>
-              !report ||
-              report.coverage === "partial" ||
-              report.rankingDay !== rankingDayAt(now) ||
-              report.observedAt < now - 5 * 60_000,
-          ),
-          lastSyncedAt: latest || null,
+          incomplete:
+            (linked === true && !settings) ||
+            reports.some(
+              (report) =>
+                !report || report.coverage === "partial" || report.observedAt < now - 5 * 60_000,
+            ),
+          lastSyncedAt: lastSyncedAt ?? null,
           linked: linked ?? false,
         };
       }),

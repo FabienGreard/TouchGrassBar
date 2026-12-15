@@ -192,15 +192,18 @@ export async function recomputeScores(
   }
   const devices = await activeDevices(ctx, tokenmaxxer);
   const settings = await Promise.all(
-    devices.map((device) =>
-      ctx.db
+    devices.map(async (device) => ({
+      linked: device.linked,
+      setting: await ctx.db
         .query("deviceProviderSettings")
         .withIndex("by_device_id", (q) => q.eq("deviceId", device._id))
         .unique(),
-    ),
+    })),
   );
   const enabledProviders = new Set<string>();
-  for (const setting of settings) {
+  for (const { linked, setting } of settings) {
+    // Only the original Mac can use the default settings from older versions.
+    if (linked && !setting) continue;
     if (setting && setting.tokenmaxxerId !== tokenmaxxerId) {
       throw new Error("provider settings owner is invalid");
     }

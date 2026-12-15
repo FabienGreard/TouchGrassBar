@@ -32,6 +32,7 @@ type NativeContractExport = {
   panelAddTokenmaxxerEvent: string;
   macResultSchema: JsonSchema;
   providerAccountsSchema: JsonSchema;
+  providerAccountChangeSchema: JsonSchema;
   refreshReceiptSchema: JsonSchema;
   revisionNoticeEvent: string;
   revisionNoticeSchema: JsonSchema;
@@ -256,6 +257,7 @@ export const doomerboardViewSchema = ${render(pinContractVersion(doomerboardView
 export const sanitizedDesktopStateSchema = ${render({ ...schema, properties: { ...schema.properties, contractVersion: { const: contract.contractVersion } } })};
 export const macResultSchema = ${render(contract.macResultSchema)};
 export const providerAccountsSchema = ${render(contract.providerAccountsSchema)};
+export const providerAccountChangeSchema = ${render(contract.providerAccountChangeSchema)};
 export const refreshReceiptSchema = ${render(refreshReceiptSchema)};
 export const revisionNoticeSchema = ${render(revisionNoticeSchema)};
 export const settingsNavigationRequestSchema = ${render(settingsNavigationSchema)};

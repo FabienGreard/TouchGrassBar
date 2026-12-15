@@ -5,8 +5,6 @@ import { v } from "convex/values";
 import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { internalMutation } from "../_generated/server";
-import { recomputeScores } from "../model/scores";
-import { rankingDayAt } from "../model/values";
 import {
   activeDevices,
   installationCredentialDigest,
@@ -1092,7 +1090,6 @@ export const claimLinkedMac = internalMutation({
       usageBackfillCompletedAt: null,
     });
     await ctx.db.insert("linkedMacs", { deviceId, sessionId: null, tokenmaxxerId: profile._id });
-    await recomputeScores(ctx, profile._id, rankingDayAt(now));
     return { ...result, deviceId, activeMacActivatedAt: now };
   },
 });

@@ -1,4 +1,5 @@
 //! Private, idempotent evidence for each provider and UTC day.
+use super::CodingProvider;
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use time::Date;
@@ -21,26 +22,34 @@ pub(crate) fn install_schema(connection: &Connection) -> rusqlite::Result<()> {
 
 /// Never use a file path or a connection number as the identity of work.
 pub(super) fn key(domain: &str, day: Date, identifier: &str) -> String {
-    work_key(domain, &format!("{day}\0{identifier}"))
-}
-
-pub(super) fn work_key(domain: &str, identifier: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(b"touchgrassbar/usage/v1\0");
     hash.update(domain);
+    hash.update([0]);
+    hash.update(day.to_string());
     hash.update([0]);
     hash.update(identifier);
     format!("{:x}", hash.finalize())
 }
 
+pub(super) enum Source {
+    Account,
+    LocalWork,
+}
+
 pub(super) fn record(
     connection: &Connection,
-    provider: &str,
+    provider: CodingProvider,
     day: Date,
     key: &str,
     tokens: u64,
-    account: bool,
+    source: Source,
 ) -> Result<(), ()> {
+    let provider = match provider {
+        CodingProvider::Claude => "claude",
+        CodingProvider::Codex => "codex",
+    };
+    let account = matches!(source, Source::Account);
     connection
         .prepare_cached(
             "INSERT INTO usage_contributions(provider, day, key, tokens, account)
@@ -72,11 +81,11 @@ pub(super) fn prune_expired(
         )
         .map_err(|_| ())?;
     let earliest_eligible: Option<String> = if has_sync {
-        // The first Mac can backfill 30 days. Other Macs start at activation.
+        // Only generation one can backfill. Recovery uses a partial snapshot on its first day.
         connection
             .query_row(
                 "SELECT MIN(date(a.ranking_day,
-                 CASE WHEN a.active_generation = 1 THEN '-29 days' ELSE '+0 days' END))
+                 CASE WHEN a.active_generation = 1 THEN '-29 days' ELSE '+1 day' END))
              FROM usage_sync_generation_activations a JOIN usage_sync_generations g
              USING (active_generation) WHERE g.queue_state IN ('active', 'blocked')",
                 [],
@@ -108,8 +117,14 @@ pub(super) fn pending_upload(
     usage_sync::install_usage_sync_schema(&connection).unwrap();
     let tx = connection.transaction().unwrap();
     usage_sync::activate_generation(&tx, 2).unwrap();
-    usage_sync::capture_generation_baselines(&tx, 2, &unavailable_state(1), activated_at, now)
-        .unwrap();
+    usage_sync::capture_generation_baselines(
+        &tx,
+        2,
+        &unavailable_state(1),
+        activated_at,
+        activated_at,
+    )
+    .unwrap();
     tx.commit().unwrap();
     let Some(mut pending) = usage_sync::load_next_pending_usage_batch(
         &connection,

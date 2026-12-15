@@ -249,7 +249,7 @@ test("anonymous narrow credential accepts all failure areas and assigns profile/
     expect(
       await ctx.db
         .query("usageBuckets")
-        .withIndex("by_device_id", (q) => q.eq("deviceId", owner.deviceId))
+        .withIndex("by_deviceId_syncedAt", (q) => q.eq("deviceId", owner.deviceId))
         .take(1),
     ).toEqual([]);
   });

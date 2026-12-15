@@ -362,7 +362,14 @@ pub(crate) fn store_account_usage(
     for (day, tokens) in observation.daily_tokens.range(cutoff..=today) {
         let tokens = if let Some(id) = account_id.filter(|id| !id.is_empty()) {
             let key = contributions::key("codex-account", *day, id);
-            contributions::record(&transaction, "codex", *day, &key, *tokens, true)?;
+            contributions::record(
+                &transaction,
+                crate::providers::CodingProvider::Codex,
+                *day,
+                &key,
+                *tokens,
+                contributions::Source::Account,
+            )?;
             transaction
                 .query_row(
                     "SELECT SUM(tokens) FROM usage_contributions
@@ -3397,16 +3404,29 @@ fn process_index_line_inner(
                 pricing_mode,
             ) {
                 Ok(()) => {
-                    if delta.total > 0
-                        && let Some(source) = state.leaf_session_id.as_deref().or(pricing_turn_id)
-                    {
-                        let identity =
-                            format!("{source}\0{snapshot_timestamp_ns}\0{}", raw_current.total);
-                        output.work.push((
-                            day,
-                            contributions::key("codex-legacy", day, &identity),
-                            delta.total,
-                        ));
+                    if delta.total > 0 {
+                        let key = if let Some(source) =
+                            state.leaf_session_id.as_deref().or(pricing_turn_id)
+                        {
+                            let identity =
+                                format!("{source}\0{snapshot_timestamp_ns}\0{}", raw_current.total);
+                            contributions::key("codex-legacy", day, &identity)
+                        } else {
+                            // Equal counters at the same instant can be copies. Count one
+                            // and mark the ambiguity when they come from different files.
+                            let counters = format!(
+                                "{snapshot_timestamp_ns}\0{}:{}:{}:{}:{}:{}",
+                                raw_current.input,
+                                raw_current.cached_input,
+                                raw_current.cache_write_input,
+                                raw_current.output,
+                                raw_current.reasoning_output,
+                                raw_current.total
+                            );
+                            let digest = contributions::key("codex-unattributed", day, &counters);
+                            format!("unattributed:{digest}")
+                        };
+                        output.work.push((day, key, delta.total));
                     }
                     true
                 }
@@ -4875,7 +4895,7 @@ fn commit_file_progress(
         transaction
             .execute(
                 "INSERT INTO usage_contributions(provider, day, key, tokens, account)
-             SELECT 'codex', day, key, tokens, 0 FROM codex_usage_file_work WHERE path = ?1
+             SELECT 'codex', day, substr(key, -64), tokens, 0 FROM codex_usage_file_work WHERE path = ?1
              ON CONFLICT(provider, day, key) DO UPDATE SET tokens=excluded.tokens, pending=1
              WHERE excluded.tokens > usage_contributions.tokens",
                 [path],
@@ -5929,6 +5949,7 @@ fn index_file(
 
 #[derive(Clone, Copy)]
 struct CopiedWork {
+    unattributed: bool,
     duplicated: u64,
     file_total: u64,
 }
@@ -5941,14 +5962,14 @@ fn copied_work(connection: &Connection, cutoff: Date, today: Date) -> Result<Cop
     let mut statement = connection
         .prepare_cached(
             "WITH ranked AS (
-             SELECT w.day, w.path, w.tokens, ROW_NUMBER() OVER (
+             SELECT w.day, w.path, w.tokens, w.key, ROW_NUMBER() OVER (
                  PARTITION BY w.day, w.key ORDER BY w.tokens DESC, w.path
              ) AS occurrence
              FROM codex_usage_file_work w JOIN codex_usage_files f ON f.path = w.path
              WHERE f.parser_version = ?1 AND f.accounting_ready = 1
                AND f.usage_excluded = 0 AND w.day BETWEEN ?2 AND ?3
          )
-         SELECT r.day, r.path, SUM(r.tokens), d.observed_tokens
+         SELECT r.day, r.path, SUM(r.tokens), d.observed_tokens, MAX(r.key LIKE 'unattributed:%')
          FROM ranked r JOIN codex_usage_file_days d USING(day, path)
          WHERE r.occurrence > 1 GROUP BY r.day, r.path",
         )
@@ -5966,6 +5987,7 @@ fn copied_work(connection: &Connection, cutoff: Date, today: Date) -> Result<Cop
         result.entry(day).or_default().insert(
             row.get(1).map_err(|_| ())?,
             CopiedWork {
+                unattributed: row.get(4).map_err(|_| ())?,
                 duplicated: row.get(2).map_err(|_| ())?,
                 file_total: row.get(3).map_err(|_| ())?,
             },
@@ -6155,7 +6177,10 @@ fn read_indexed_usage(
         )
         .optional()
         .map_err(|_| ())?;
-    let mut incomplete_response_days = BTreeSet::new();
+    let mut incomplete_response_days = copies
+        .iter()
+        .filter_map(|(day, files)| files.values().any(|copy| copy.unattributed).then_some(*day))
+        .collect::<BTreeSet<_>>();
     let mut statement = connection
         .prepare(
             "SELECT response_cursor FROM codex_usage_files WHERE parser_version = ?1
@@ -6169,7 +6194,18 @@ fn read_indexed_usage(
         incomplete_response_days
             .extend(ResponseCursor::decode(&value.map_err(|_| ())?)?.incomplete_days()?);
     }
-    let mut multiple_account_days = BTreeSet::new();
+    // Disconnected folders can still contribute retained work. Equal totals
+    // alone do not prove which account owns those records.
+    let mut multiple_account_days = if crate::providers::accounts::has_additional_folders(
+        connection,
+        crate::providers::CodingProvider::Codex,
+    )
+    .map_err(|_| ())?
+    {
+        rows.keys().copied().collect()
+    } else {
+        BTreeSet::new()
+    };
     let mut accounts = connection
         .prepare_cached(
             "SELECT day FROM usage_contributions
@@ -6458,7 +6494,19 @@ fn index_local_usage_roots(
     budget: ScanBudget,
 ) -> Option<LocalUsageObservation> {
     if homes.is_empty() {
-        return None;
+        let today = utc_ranking_day(now);
+        let connection =
+            Connection::open_with_flags(database_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .ok()?;
+        return read_indexed_usage(
+            &connection,
+            today - Duration::days(TOKEN_HISTORY_RETENTION_DAYS - 1),
+            today,
+            UsageScanStatus::Unavailable,
+            false,
+            None,
+        )
+        .ok();
     }
     let _failures = failure_capture::ScanFailures::begin();
     static INDEX_PASS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -7432,8 +7480,7 @@ fn provider_usage_evidence(
                             unresolved_overlap: local.multiple_account_days.contains(day)
                                 && detail.observed_tokens > 0
                                 && account
-                                    .and_then(|account| account.daily_tokens.get(day))
-                                    .is_some_and(|tokens| *tokens != detail.observed_tokens),
+                                    .is_some_and(|account| account.daily_tokens.contains_key(day)),
                             observed_tokens: detail.observed_tokens,
                             coverage: if local.period_scan_status(*day, 1)
                                 == UsageScanStatus::Complete
@@ -7633,6 +7680,24 @@ mod tests {
         assert_eq!(total(), 170);
         accounts::set_connected(db, Codex, 3, true).unwrap();
         assert_eq!(total(), 170);
+    }
+
+    #[test]
+    fn copied_legacy_history_without_a_session_id_stays_partial_after_disconnect() {
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        fs::write(&fixture.rollout, root_rollout(100)).unwrap();
+        fs::write(fixture.root.join("sessions/copy.jsonl"), root_rollout(100)).unwrap();
+        fs::write(fixture.root.join("sessions/other.jsonl"), root_rollout(40)).unwrap();
+        let local = index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
+        assert_eq!(local.daily[&now.date()].observed_tokens, 140);
+        assert_ne!(
+            local.period_scan_status(now.date(), 1),
+            UsageScanStatus::Complete
+        );
+        let disconnected =
+            index_local_usage_roots(&fixture.database, &[], now, DEFAULT_SCAN_BUDGET).unwrap();
+        assert_eq!(disconnected.daily[&now.date()].observed_tokens, 140);
     }
 
     #[test]
@@ -8287,6 +8352,32 @@ mod tests {
             history()[&now.date()],
             UsageTotal::Current {
                 observed_tokens: 150,
+                coverage: UsageCoverage::Partial,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn one_identified_account_does_not_prove_coverage_for_two_folders() {
+        use crate::providers::{CodingProvider::Codex, accounts};
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        let db = &fixture.database;
+        crate::lifecycle::DesktopLifecycle::open(db).unwrap();
+        accounts::add(db, Codex, Some(&fixture.root)).unwrap();
+        fs::write(&fixture.rollout, root_rollout(100)).unwrap();
+        let observation = AccountUsageObservation {
+            daily_tokens: BTreeMap::from([(now.date(), 100)]),
+        };
+        store_account_usage(Some(db), Some("A"), &observation, now).unwrap();
+        index_local_usage_at(db, &fixture.root, now).unwrap();
+        let history =
+            load_daily_usage_history(&Connection::open(db).unwrap(), now, now.date(), 1).unwrap();
+        assert!(matches!(
+            history[&now.date()],
+            UsageTotal::Current {
+                observed_tokens: 100,
                 coverage: UsageCoverage::Partial,
                 ..
             }
