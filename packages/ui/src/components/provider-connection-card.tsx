@@ -3,9 +3,10 @@ import type { ComponentProps, ReactNode } from "react";
 import { cn } from "#lib/utils";
 import { ProviderMark } from "./provider-mark";
 
-type ProviderConnectionCardProps = Omit<ComponentProps<"article">, "children"> & {
+type ProviderConnectionCardProps = ComponentProps<"article"> & {
   action?: ReactNode;
-  description: ReactNode;
+  controls?: ReactNode;
+  description?: ReactNode;
   detail?: ReactNode;
   label: ReactNode;
   provider: "claude" | "codex";
@@ -15,9 +16,11 @@ type ProviderConnectionCardProps = Omit<ComponentProps<"article">, "children"> &
 
 function StatusPill({
   children,
+  className,
   tone = "ready",
 }: {
   children: ReactNode;
+  className?: string | undefined;
   tone?: "attention" | "neutral" | "ready";
 }) {
   return (
@@ -27,6 +30,7 @@ function StatusPill({
         tone === "ready" && "border-board-tab-active-border bg-action text-accent-foreground",
         tone === "attention" && "border-[#d7bd83] bg-[#fff4d9] text-[#664914]",
         tone === "neutral" && "border-sheet-line bg-[#e2e4eb] text-[#484c59] shadow-surface",
+        className,
       )}
       data-slot="status-pill"
     >
@@ -37,7 +41,9 @@ function StatusPill({
 
 function ProviderConnectionCard({
   action,
+  children,
   className,
+  controls,
   description,
   detail,
   label,
@@ -58,19 +64,36 @@ function ProviderConnectionCard({
       <span className="grid size-11 place-items-center rounded-[11px] border border-sheet-line bg-white/75">
         <ProviderMark provider={provider} size="large" />
       </span>
-      <div className="flex h-full min-w-0 flex-col">
-        <div className="flex flex-wrap items-center gap-2">
-          <strong className="text-[13px]">{label}</strong>
-          <StatusPill tone={statusTone}>{status}</StatusPill>
+      <div className="flex h-full min-w-0 flex-col justify-center">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            {controls ? (
+              <h2 className="m-0 text-[15px] font-semibold">{label}</h2>
+            ) : (
+              <strong className="text-[13px]">{label}</strong>
+            )}
+            <StatusPill tone={statusTone} className={controls ? "text-[10px]" : undefined}>
+              {status}
+            </StatusPill>
+          </div>
+          {controls}
         </div>
-        <small className="mt-1.5 block w-full text-[10px] leading-4 text-sheet-muted">
-          {description}
-        </small>
+        {description ? (
+          <small
+            className={cn(
+              "mt-1.5 block w-full text-[10px] leading-4 text-sheet-muted",
+              controls && "text-[12px] leading-5",
+            )}
+          >
+            {description}
+          </small>
+        ) : null}
         {detail}
-        {action === undefined ? null : (
+        {action == null ? null : (
           <div className="mt-auto flex items-center justify-end pt-1">{action}</div>
         )}
       </div>
+      {children ? <div className="col-span-full min-w-0">{children}</div> : null}
     </article>
   );
 }

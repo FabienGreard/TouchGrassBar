@@ -1,10 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AccountSummary, CodingProvider } from "@touchgrass/contracts";
 import { Button } from "@touchgrass/ui";
-import { useState } from "react";
+import { startTransition, useOptimistic, useState, type ComponentProps } from "react";
+
+import { CodingProviderAccessCard } from "@/components/provider-access/card";
+import { providerAccounts } from "@/native-state/tauri-provider-accounts-adapter";
 
 import { EditableAccountName } from "./editable-account-name";
-import { providerAccounts } from "@/native-state/tauri-provider-accounts-adapter";
 import { ProviderAccountSetup } from "./provider-account-setup";
 
 export type ProviderAccountsAdapter = typeof providerAccounts;
@@ -30,40 +32,125 @@ function AccountQuota({ account }: { account: AccountSummary }) {
         <span>Quota unavailable</span>
       ) : (
         quota.quotaLanes.map((lane) => (
-          <span key={lane.label}>
-            {lane.label} ·{" "}
-            {lane.remaining == null
-              ? "Unavailable"
-              : lane.unit === "percent"
-                ? `${Math.round(lane.remaining)}% left`
-                : `${lane.remaining} ${lane.unit} left`}
-            {lane.resetAt
-              ? ` · Reset ${new Date(lane.resetAt).toLocaleString(undefined, {
+          <div className="flex flex-wrap gap-x-3 tabular-nums" key={lane.label}>
+            <span className="min-w-20">{lane.label}</span>
+            <span className="min-w-16 font-medium text-sheet-ink">
+              {lane.remaining == null
+                ? "Unavailable"
+                : lane.unit === "percent"
+                  ? `${Math.round(lane.remaining)}% left`
+                  : `${lane.remaining} ${lane.unit} left`}
+            </span>
+            {lane.resetAt ? (
+              <span>
+                Reset{" "}
+                {new Date(lane.resetAt).toLocaleString(undefined, {
                   month: "short",
                   day: "numeric",
                   hour: "numeric",
                   minute: "2-digit",
-                })}`
-              : null}
-          </span>
+                })}
+              </span>
+            ) : null}
+          </div>
         ))
       )}
       {account.reading === "partial" &&
       quota?.provider === "claude" &&
       quota.quotaLanes.length === 1 ? (
-        <span>
-          {quota.quotaLanes[0]?.label === "Weekly limit" ? "5-hour limit" : "Weekly limit"}{" "}
-          unavailable
-        </span>
+        <div className="flex flex-wrap gap-x-3">
+          <span className="min-w-20">
+            {quota.quotaLanes[0]?.label === "Weekly limit" ? "5-hour limit" : "Weekly limit"}
+          </span>
+          <span>Unavailable</span>
+        </div>
       ) : null}
     </div>
   );
 }
 
+function AccountRow({
+  account,
+  busy,
+  displayName,
+  pendingName,
+  renameFailed,
+  onChange,
+  onRename,
+}: {
+  account: AccountSummary;
+  busy: boolean;
+  displayName: string;
+  pendingName: string | undefined;
+  renameFailed: boolean;
+  onChange: (action: "connect" | "copy") => void;
+  onRename: (name: string) => void;
+}) {
+  const label = pendingName ?? account.name ?? `${displayName} account ${account.slot}`;
+  const action = account.connected ? "Disconnect" : "Reconnect";
+
+  return (
+    <div
+      className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-t border-sheet-line pt-3"
+      role="group"
+      aria-label={label}
+    >
+      <div className="flex min-w-0 items-center gap-2 text-[11px]">
+        <div className="flex min-w-0 font-semibold text-sheet-ink">
+          <EditableAccountName
+            disabled={busy || pendingName !== undefined}
+            label={label}
+            onSave={onRename}
+          />
+        </div>
+        {account.slot === 1 ? <span className="shrink-0">Default</span> : null}
+      </div>
+      <Button
+        aria-label={`${action} ${label}`}
+        className="-mr-3"
+        size="settings"
+        disabled={busy}
+        onClick={() => onChange("connect")}
+        type="button"
+        variant="ghost"
+      >
+        {action}
+      </Button>
+      <div className="col-span-full grid gap-2">
+        {renameFailed ? (
+          <span role="alert">Could not save the account name. Try again.</span>
+        ) : null}
+        <AccountQuota account={account} />
+        {account.managed && account.connected ? (
+          <Button
+            aria-label={`Copy launch command for ${label}`}
+            className="justify-self-start text-[11px]"
+            type="button"
+            size="link"
+            variant="link"
+            disabled={busy}
+            onClick={() => onChange("copy")}
+          >
+            Copy launch command
+          </Button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+const noRenames: Partial<Record<number, string>> = {};
+
 function AccountList({ accountAdapter = providerAccounts, displayName, provider }: ProviderProps) {
   const [page, setPage] = useState(0);
   const [setupTrigger, setSetupTrigger] = useState<HTMLElement | null>(null);
   const [notice, setNotice] = useState("");
+  const [failedRename, setFailedRename] = useState<number | null>(null);
+  // Read the refreshed query in the same render that removes the optimistic name.
+  const [pendingNames, showName] = useOptimistic(
+    noRenames,
+    (names, { slot, name }: { slot: number; name: string }) => ({ ...names, [slot]: name }),
+  );
   const cache = useQueryClient();
   const refresh = () => cache.invalidateQueries({ queryKey: ["provider-accounts", provider] });
   const accounts = useQuery({
@@ -94,77 +181,47 @@ function AccountList({ accountAdapter = providerAccounts, displayName, provider 
     },
   });
   const current = accounts.data?.status === "available" ? accounts.data : null;
+  function rename(slot: number, name: string) {
+    setNotice("");
+    setFailedRename(null);
+    startTransition(async () => {
+      showName({ slot, name });
+      const result = await accountAdapter.rename(provider, slot, name).catch(() => "unavailable");
+      if (result === "saved") await refresh();
+      else setFailedRename(slot);
+    });
+  }
+
   function showPage(next: number) {
     change.reset();
+    setFailedRename(null);
     setPage(next);
   }
 
   return (
-    <div className="grid gap-3 px-4 pb-4 text-[11px] leading-4 text-sheet-muted">
+    <div className="grid gap-3 text-[12px] leading-[18px] text-sheet-muted">
       {accounts.data?.status === "unavailable" || accounts.isError ? (
         <span role="alert">Could not read the accounts.</span>
       ) : null}
-      {current?.accounts.map((account) => {
-        const action = account.connected ? "Disconnect" : "Reconnect";
-        const label = account.name ?? `${displayName} account ${account.slot}`;
-        return (
-          <div
-            className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-t border-sheet-line pt-3"
-            key={account.slot}
-          >
-            <div className="grid min-w-0 grid-cols-1 gap-1">
-              <div className="flex min-w-0 items-center gap-1 text-[10px]">
-                <div className="flex min-w-0 text-[11px] font-semibold text-sheet-ink">
-                  <EditableAccountName
-                    disabled={change.isPending}
-                    label={label}
-                    name={account.name ?? null}
-                    onSave={async (name) => {
-                      setNotice("");
-                      if ((await accountAdapter.rename(provider, account.slot, name)) !== "saved")
-                        return false;
-                      await refresh();
-                      return true;
-                    }}
-                  />
-                </div>
-                {account.slot === 1 ? <span className="shrink-0">· Default</span> : null}
-              </div>
-              <AccountQuota account={account} />
-              {account.managed && account.connected ? (
-                <Button
-                  aria-label={`Copy launch command for ${label}`}
-                  className="justify-self-start"
-                  type="button"
-                  size="link"
-                  variant="link"
-                  disabled={change.isPending}
-                  onClick={() => change.mutate({ action: "copy", account })}
-                >
-                  Copy launch command
-                </Button>
-              ) : null}
-            </div>
-            <Button
-              aria-label={`${action} ${label}`}
-              className="h-7 py-0 text-[11px]"
-              disabled={change.isPending}
-              onClick={() => change.mutate({ action: "connect", account })}
-              type="button"
-              variant="ghost"
-            >
-              {action}
-            </Button>
-          </div>
-        );
-      })}
+      {current?.accounts.map((account) => (
+        <AccountRow
+          key={account.slot}
+          account={account}
+          displayName={displayName}
+          busy={change.isPending}
+          pendingName={pendingNames[account.slot]}
+          renameFailed={failedRename === account.slot}
+          onChange={(action) => change.mutate({ action, account })}
+          onRename={(name) => rename(account.slot, name)}
+        />
+      ))}
       {page > 0 || current?.hasMore ? (
         <div className="flex items-center justify-between">
           <Button
             aria-label={`Previous ${displayName} accounts`}
             type="button"
             variant="ghost"
-            className="h-7 py-0 text-[11px]"
+            size="settings"
             disabled={page === 0 || change.isPending}
             onClick={() => showPage(page - 1)}
           >
@@ -175,7 +232,7 @@ function AccountList({ accountAdapter = providerAccounts, displayName, provider 
             aria-label={`Next ${displayName} accounts`}
             type="button"
             variant="ghost"
-            className="h-7 py-0 text-[11px]"
+            size="settings"
             disabled={!current?.hasMore || change.isPending}
             onClick={() => showPage(page + 1)}
           >
@@ -184,7 +241,8 @@ function AccountList({ accountAdapter = providerAccounts, displayName, provider 
         </div>
       ) : null}
       <Button
-        className="h-7 justify-self-start py-0 text-[11px]"
+        className="mt-1 justify-self-start"
+        size="settings"
         disabled={change.isPending}
         onClick={(event) => {
           change.reset();
@@ -228,20 +286,41 @@ function AccountList({ accountAdapter = providerAccounts, displayName, provider 
   );
 }
 
-export function ProviderAccounts(props: ProviderProps) {
+export function SettingsProviderCard({
+  accountAdapter,
+  ...props
+}: Omit<ComponentProps<typeof CodingProviderAccessCard>, "accountAction" | "children"> &
+  Pick<ProviderProps, "accountAdapter">) {
   const [expanded, setExpanded] = useState(false);
   return (
-    <div className="grid gap-2">
-      <Button
-        aria-expanded={expanded}
-        className="h-7 justify-self-start py-0 text-[11px]"
-        onClick={() => setExpanded(!expanded)}
-        type="button"
-        variant="ghost"
-      >
-        Manage {props.displayName} accounts
-      </Button>
-      {expanded ? <AccountList {...props} /> : null}
-    </div>
+    <CodingProviderAccessCard
+      {...props}
+      accountAction={
+        props.enabled ? (
+          <Button
+            aria-label={`Manage ${props.displayName} accounts`}
+            aria-expanded={expanded}
+            size="settings"
+            onClick={() => setExpanded(!expanded)}
+            type="button"
+            variant="ghost"
+          >
+            Manage accounts
+            <span
+              aria-hidden="true"
+              className="mb-0.5 size-1.5 rotate-45 border-r border-b group-aria-expanded/button:mt-1.5 group-aria-expanded/button:rotate-[225deg]"
+            />
+          </Button>
+        ) : null
+      }
+    >
+      {props.enabled && expanded ? (
+        <AccountList
+          accountAdapter={accountAdapter}
+          displayName={props.displayName}
+          provider={props.provider}
+        />
+      ) : null}
+    </CodingProviderAccessCard>
   );
 }

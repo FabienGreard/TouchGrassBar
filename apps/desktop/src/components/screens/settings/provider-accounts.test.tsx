@@ -2,7 +2,7 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { createPreviewAccounts } from "@/dev/preview-accounts";
@@ -42,6 +42,26 @@ async function clickAccountButton(name: string) {
   fireEvent.click(button);
 }
 
+test("each provider groups its switch and accounts under its own heading", async () => {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <PreviewSettings />
+    </QueryClientProvider>,
+  );
+  const codex = within(screen.getByRole("article", { name: "Codex" }));
+  const claude = within(screen.getByRole("article", { name: "Claude" }));
+  expect(codex.getByRole("heading", { name: "Codex", level: 2 })).toBeTruthy();
+  expect(codex.getByRole("switch", { name: /Show Codex/ })).toBeTruthy();
+  const manage = codex.getByRole("button", { name: "Manage Codex accounts" });
+  fireEvent.click(manage);
+  expect(manage.getAttribute("aria-expanded")).toBe("true");
+  await codex.findByRole("button", { name: "Rename Codex account 1" });
+  expect(claude.queryByRole("button", { name: /Rename/ })).toBeNull();
+  fireEvent.click(manage);
+  expect(manage.getAttribute("aria-expanded")).toBe("false");
+  expect(codex.queryByRole("button", { name: /Rename/ })).toBeNull();
+});
+
 test.each(["Claude", "Codex"])(
   "guides a separate %s sign-in and keeps switching in the panel",
   async (name) => {
@@ -68,7 +88,10 @@ test.each(["Claude", "Codex"])(
     fireEvent.change(await screen.findByRole("textbox", { name: "Account name" }), {
       target: { value: "Studio" },
     });
-    await clickAccountButton("Save");
+    const editor = screen.getByRole("textbox", { name: "Account name" });
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel rename" })).toBeNull();
+    fireEvent.blur(editor);
     await screen.findByText("Studio");
     await clickAccountButton("Disconnect Studio");
     await screen.findByText("Disconnected");
@@ -84,8 +107,12 @@ test("the weekly quota stays usable when Claude reports no five-hour limit", asy
     </QueryClientProvider>,
   );
   await clickAccountButton("Manage Claude accounts");
-  await screen.findByText("5-hour limit unavailable");
-  expect(screen.getByText(/^Weekly limit · 80% left · Reset /)).toBeTruthy();
+  const first = within(await screen.findByRole("group", { name: "Claude account 1" }));
+  expect(first.getByText("5-hour limit")).toBeTruthy();
+  expect(first.getByText("Unavailable")).toBeTruthy();
+  expect(first.getByText("Weekly limit")).toBeTruthy();
+  expect(first.getByText("80% left")).toBeTruthy();
+  expect(first.getByText(/^Reset /)).toBeTruthy();
   expect(screen.queryByRole("progressbar")).toBeNull();
   expect(screen.queryByText("Some account data is unavailable.")).toBeNull();
 });
@@ -205,7 +232,7 @@ test.each(["codex", "claude"] as const)(
     fireEvent.click(screen.getByRole("button", { name: `Manage ${displayName} accounts` }));
     await screen.findByText(/Could not read the account\./);
     expect(screen.queryByText("Some account data is unavailable.")).toBeNull();
-    if (provider === "claude") expect(screen.getByText("5-hour limit unavailable")).toBeTruthy();
+    if (provider === "claude") expect(screen.getByText("5-hour limit")).toBeTruthy();
     else expect(screen.getByText("Usage history may be incomplete.")).toBeTruthy();
     expect(screen.queryByText("Last known quota")).toBeNull();
     expect(screen.getByText(/30%/)).toBeTruthy();
@@ -246,6 +273,46 @@ function openCodexAccounts(accountAdapter?: ProviderAccountsAdapter) {
   );
   fireEvent.click(screen.getByRole("button", { name: "Manage Codex accounts" }));
 }
+
+test("a name changes on blur before the save finishes and rolls back if the save fails", async () => {
+  const adapter = createPreviewAccounts();
+  let finish: ((result: "unavailable") => void) | undefined;
+  const rename = vi.fn<ProviderAccountsAdapter["rename"]>(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  openCodexAccounts({ ...adapter, rename });
+  await clickAccountButton("Rename Codex account 1");
+  const editor = screen.getByRole("textbox", { name: "Account name" });
+  fireEvent.change(editor, { target: { value: "  Personal  " } });
+  fireEvent.blur(editor);
+  expect(screen.queryByRole("textbox", { name: "Account name" })).toBeNull();
+  expect(screen.getByText("Personal")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Disconnect Personal" })).toBeTruthy();
+  await waitFor(() => expect(rename).toHaveBeenCalledWith("codex", 1, "Personal"));
+  finish?.("unavailable");
+  await screen.findByRole("button", { name: "Rename Codex account 1" });
+  expect(screen.queryByText("Personal")).toBeNull();
+  const row = within(screen.getByRole("group", { name: "Codex account 1" }));
+  expect(row.getByRole("alert").textContent).toMatch(/could not save/i);
+  expect(rename).toHaveBeenCalledTimes(1);
+});
+
+test("blank and unchanged account names leave the saved name intact", async () => {
+  const adapter = createPreviewAccounts();
+  const rename = vi.fn(adapter.rename);
+  openCodexAccounts({ ...adapter, rename });
+  for (const value of ["   ", " Codex account 1 "]) {
+    await clickAccountButton("Rename Codex account 1");
+    const editor = screen.getByRole("textbox", { name: "Account name" });
+    fireEvent.change(editor, { target: { value } });
+    fireEvent.blur(editor);
+    expect(screen.getByRole("button", { name: "Rename Codex account 1" })).toBeTruthy();
+  }
+  expect(rename).not.toHaveBeenCalled();
+});
 
 test("reconnecting a sample account clears its stale quota warning", async () => {
   openCodexAccounts(createPreviewAccounts(undefined, "failed"));

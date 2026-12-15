@@ -19,6 +19,7 @@ const buttonVariants = cva(
       },
       size: {
         default: "h-auto gap-1 rounded-[8px] px-[13px] py-[7px] text-[8px] font-semibold",
+        settings: "h-7 gap-1.5 rounded-[8px] px-3 py-0 text-[11px] font-semibold",
         quiet:
           "h-5 gap-1 rounded-[6px] px-1.5 text-[8px] leading-none font-semibold [&_svg:not([class*='size-'])]:size-3",
         link: "h-auto rounded-[4px] p-0 text-[9px] leading-4 font-semibold",

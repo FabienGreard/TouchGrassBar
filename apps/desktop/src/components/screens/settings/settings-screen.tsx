@@ -11,7 +11,6 @@ import {
 import type { CodingProvider, ProfileProvisioningStatus, UpdateState } from "@touchgrass/contracts";
 import { useState } from "react";
 
-import { CodingProviderAccessCard } from "@/components/provider-access/card";
 import type { SettingsProviderAccessPresentation } from "@/components/provider-access/presentation";
 
 import { ProfileSettings, type SettingsProfile } from "./profile-settings";
@@ -21,23 +20,15 @@ import {
   type SettingsSection,
 } from "./settings-section";
 import { SettingsToggleRow } from "./settings-toggle-row";
-import { ProviderAccounts, type ProviderAccountsAdapter } from "./provider-accounts";
+import { SettingsProviderCard, type ProviderAccountsAdapter } from "./provider-accounts";
 import { UpdatesSettings } from "./updates-settings";
 
-const settingsSectionDetails: Record<SettingsSection, { description: string; label: string }> = {
-  general: {
-    description: "Startup, updates, and app information.",
-    label: "General",
-  },
-  providers: {
-    description: "Local coding-provider connections and total inclusion.",
-    label: "Providers",
-  },
-  profile: {
-    description: "Your public TouchGrass profile and recovery.",
-    label: "Profile",
-  },
+const sectionLabels: Record<SettingsSection, string> = {
+  general: "General",
+  providers: "Providers",
+  profile: "Profile",
 };
+
 type SettingsScreenProps = {
   accountAdapter?: ProviderAccountsAdapter | undefined;
   autoUpdates?: boolean | null | undefined;
@@ -124,13 +115,11 @@ function SettingsScreen({
     }
   };
 
-  const detail = settingsSectionDetails[section];
-
   return (
-    <NativeWindow className="relative h-screen min-h-0 w-screen max-w-none min-w-0 min-[680px]:grid-cols-[220px_minmax(0,1fr)]">
+    <NativeWindow className="relative h-screen min-h-0 w-screen max-w-none min-w-0 min-[680px]:grid-cols-[196px_minmax(0,1fr)]">
       <NativeWindowSidebar className="h-full min-h-0 overflow-hidden px-4 py-7">
         <Brand className="px-2" />
-        <NativeWindowNav aria-label="Settings sections" className="mt-8">
+        <NativeWindowNav aria-label="Settings sections" className="mt-8 text-[13px]">
           {settingsSections.map((item) => (
             <NativeWindowNavItem asChild key={item}>
               <button
@@ -139,86 +128,98 @@ function SettingsScreen({
                 onClick={() => selectSection(item)}
                 type="button"
               >
-                {settingsSectionDetails[item].label}
+                {sectionLabels[item]}
               </button>
             </NativeWindowNavItem>
           ))}
         </NativeWindowNav>
-        <small className="mt-auto px-2 font-mono text-[9px] text-sheet-muted">
+        <small className="mt-auto px-2 font-mono text-[11px] text-sheet-muted">
           Version {updateState?.currentVersion ?? "unavailable"}
         </small>
       </NativeWindowSidebar>
 
-      <NativeWindowContent className="h-full min-h-0 overflow-y-auto px-12 py-12">
+      <NativeWindowContent
+        key={section}
+        className="h-full min-h-0 overflow-y-auto px-6 py-7 min-[680px]:px-8"
+      >
         <div className="mx-auto max-w-[720px]">
-          <h1 className="m-0 text-[32px] tracking-[-0.045em]">{detail.label}</h1>
-          <p className="mt-2 mb-9 text-[12px] text-sheet-muted">{detail.description}</p>
+          <header className="mb-5">
+            <h1 className="m-0 text-[26px] leading-8 font-semibold tracking-[-0.035em]">
+              {sectionLabels[section]}
+            </h1>
+            {section === "providers" ? (
+              <p className="mt-1 mb-0 text-[12px] leading-5 text-sheet-muted">
+                Choose which providers count toward your usage and quota totals.
+              </p>
+            ) : null}
+          </header>
           {section === "general" ? (
             <div className="grid gap-6">
-              <div className="grid rounded-[12px] border border-sheet-row-border bg-sheet-row">
-                <SettingsToggleRow
-                  checked={!launchAtLoginRequiresApproval && (launchAtLogin ?? false)}
-                  className="border-0 bg-transparent"
-                  description={
-                    launchAtLoginRequiresApproval
-                      ? "macOS approval required."
-                      : launchAtLogin === null
-                        ? "Login startup status unavailable."
-                        : "Start quietly in the menu bar."
-                  }
-                  disabled={
-                    launchAtLogin === null ||
-                    launchAtLoginRequiresApproval ||
-                    launchAtLoginSaving ||
-                    onLaunchAtLoginChange === undefined
-                  }
-                  label="Open at login"
-                  onCheckedChange={onLaunchAtLoginChange}
-                />
-                {launchAtLoginRequiresApproval && onOpenLoginItemsSettings ? (
-                  <div className="grid px-4 pb-3">
-                    <Button
-                      aria-busy={openingLoginSettings || undefined}
-                      className="h-7 justify-self-start py-0"
-                      disabled={openingLoginSettings}
-                      onClick={async () => {
-                        setOpeningLoginSettings(true);
-                        setLoginSettingsFailed(false);
-                        try {
-                          setLoginSettingsFailed((await onOpenLoginItemsSettings()) === false);
-                        } catch {
-                          setLoginSettingsFailed(true);
-                        } finally {
-                          setOpeningLoginSettings(false);
-                        }
-                      }}
-                      type="button"
-                      variant="ghost"
-                    >
-                      <span aria-live="polite" className="inline-grid">
-                        <span
-                          aria-hidden={loginSettingsFailed ? true : undefined}
-                          className={`${loginSettingsFailed ? "invisible " : ""}col-start-1 row-start-1 flex items-center justify-center`}
-                        >
-                          Open System Settings ↗
+              <section className="grid gap-2.5">
+                <h2 className="m-0 text-[15px] font-semibold">Startup</h2>
+                <div className="grid rounded-[12px] border border-sheet-row-border bg-sheet-row">
+                  <SettingsToggleRow
+                    checked={!launchAtLoginRequiresApproval && (launchAtLogin ?? false)}
+                    className="border-0 bg-transparent"
+                    description={
+                      launchAtLoginRequiresApproval
+                        ? "macOS approval required."
+                        : launchAtLogin === null
+                          ? "Login startup status unavailable."
+                          : "Start quietly in the menu bar."
+                    }
+                    disabled={
+                      launchAtLogin === null ||
+                      launchAtLoginRequiresApproval ||
+                      launchAtLoginSaving ||
+                      onLaunchAtLoginChange === undefined
+                    }
+                    label="Open at login"
+                    onCheckedChange={onLaunchAtLoginChange}
+                  />
+                  {launchAtLoginRequiresApproval && onOpenLoginItemsSettings ? (
+                    <div className="grid px-4 pb-3">
+                      <Button
+                        aria-busy={openingLoginSettings || undefined}
+                        className="justify-self-start"
+                        size="settings"
+                        disabled={openingLoginSettings}
+                        onClick={async () => {
+                          setOpeningLoginSettings(true);
+                          setLoginSettingsFailed(false);
+                          try {
+                            setLoginSettingsFailed((await onOpenLoginItemsSettings()) === false);
+                          } catch {
+                            setLoginSettingsFailed(true);
+                          } finally {
+                            setOpeningLoginSettings(false);
+                          }
+                        }}
+                        type="button"
+                        variant="ghost"
+                      >
+                        <span aria-live="polite" className="inline-grid">
+                          <span
+                            aria-hidden={loginSettingsFailed ? true : undefined}
+                            className={`${loginSettingsFailed ? "invisible " : ""}col-start-1 row-start-1 flex items-center justify-center`}
+                          >
+                            Open System Settings ↗
+                          </span>
+                          <span
+                            aria-hidden={loginSettingsFailed ? undefined : true}
+                            className={`${loginSettingsFailed ? "" : "invisible "}col-start-1 row-start-1 flex items-center justify-center gap-1`}
+                          >
+                            Could not open. Try again
+                            <RefreshIcon aria-hidden="true" className="size-3" />
+                          </span>
                         </span>
-                        <span
-                          aria-hidden={loginSettingsFailed ? undefined : true}
-                          className={`${loginSettingsFailed ? "" : "invisible "}col-start-1 row-start-1 flex items-center justify-center gap-1`}
-                        >
-                          Could not open. Try again
-                          <RefreshIcon aria-hidden="true" className="size-3" />
-                        </span>
-                      </span>
-                    </Button>
-                  </div>
-                ) : null}
-              </div>
-              <section className="border-t border-sheet-line pt-5">
-                <h2 className="m-0 text-[14px]">Updates</h2>
-                <p className="mt-1 mb-4 text-[10px] leading-4 text-sheet-muted">
-                  Version and update checks.
-                </p>
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              </section>
+              <section className="grid gap-2.5">
+                <h2 className="m-0 text-[15px] font-semibold">Updates</h2>
                 <UpdatesSettings
                   actionPending={updateActionPending}
                   autoUpdates={autoUpdates}
@@ -234,31 +235,24 @@ function SettingsScreen({
             </div>
           ) : null}
           {section === "providers" ? (
-            <div className="grid gap-3">
+            <div className="grid gap-4">
               {providers.map((provider) => (
-                <div className="grid gap-1" key={provider.provider}>
-                  <CodingProviderAccessCard
-                    busy={busyProviders}
-                    displayName={provider.displayName}
-                    enabled={provider.enabled}
-                    onCheck={onCheckProviders}
-                    onEnabledChange={
-                      onProviderEnabledChange === undefined
-                        ? undefined
-                        : (enabled) => onProviderEnabledChange(provider.provider, enabled)
-                    }
-                    provider={provider.provider}
-                    savingEnabled={savingProviderSet.has(provider.provider)}
-                    state={provider.state}
-                  />
-                  {provider.enabled ? (
-                    <ProviderAccounts
-                      accountAdapter={accountAdapter}
-                      displayName={provider.displayName}
-                      provider={provider.provider}
-                    />
-                  ) : null}
-                </div>
+                <SettingsProviderCard
+                  key={provider.provider}
+                  accountAdapter={accountAdapter}
+                  busy={busyProviders}
+                  displayName={provider.displayName}
+                  enabled={provider.enabled}
+                  onCheck={onCheckProviders}
+                  onEnabledChange={
+                    onProviderEnabledChange === undefined
+                      ? undefined
+                      : (enabled) => onProviderEnabledChange(provider.provider, enabled)
+                  }
+                  provider={provider.provider}
+                  savingEnabled={savingProviderSet.has(provider.provider)}
+                  state={provider.state}
+                />
               ))}
             </div>
           ) : null}

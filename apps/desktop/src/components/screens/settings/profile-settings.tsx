@@ -5,7 +5,7 @@ import { useEffect, useRef } from "react";
 import { useCopyText } from "@/components/use-copy-text";
 import { RecoveryInstructions } from "@/components/recovery-instructions";
 
-import { ConnectedMacs, type ProfileAccess } from "./connected-macs";
+import { ProfileAccessSettings, type ProfileAccess } from "./connected-macs";
 import { ProfileEditor } from "./profile-editor";
 import { focusAndSelectRecoveryInput, maskRecoveryKeySuffix } from "./recovery-key-input";
 
@@ -62,7 +62,7 @@ function ProfileSettings({
   }
 
   return (
-    <div className="grid gap-3" data-slot="profile-settings">
+    <div className="grid gap-6" data-slot="profile-settings">
       {profile === null ? (
         profileProvisioning === "profile-pending" ? (
           <ProfileCard
@@ -78,8 +78,8 @@ function ProfileSettings({
           />
         ) : (
           <ProfileCard data-profile-state="unavailable">
-            <strong className="block text-[12px]">Profile unavailable</strong>
-            <small className="mt-1 block text-[9px] leading-4 text-sheet-muted">
+            <strong className="block text-[13px] font-semibold">Profile unavailable</strong>
+            <small className="mt-1 block text-[12px] leading-[18px] text-sheet-muted">
               Reopen Settings to check this Profile.
             </small>
           </ProfileCard>
@@ -92,31 +92,18 @@ function ProfileSettings({
           touchGrassId={profile.touchGrassId}
         />
       )}
-      {profile?.access ? (
-        <ConnectedMacs
-          touchGrassId={profile.touchGrassId}
-          access={profile.access}
-          key={`macs-${profile.touchGrassId}`}
-        />
-      ) : null}
-      <section
-        className="mt-1 border-t border-sheet-line pt-5"
-        data-profile-recovery-state="native-required"
-      >
-        <h2 className="m-0 text-[14px]">Recovery</h2>
-        <div className="mt-1 mb-4">
-          <RecoveryInstructions />
-        </div>
-        <div className="grid gap-3">
+      <ProfileAccessSettings key={profile?.touchGrassId} profile={profile}>
+        <RecoveryInstructions className="text-[12px] leading-[18px]" />
+        <div className="grid gap-3 rounded-[12px] border border-sheet-row-border bg-sheet-row px-4 py-3.5">
           {outdated ? (
-            <p className="m-0 text-[10px] leading-4" role="note">
+            <p className="m-0 text-[12px] leading-[18px]" role="note">
               The key on this Mac is missing or out of date. Get the current key from another
-              trusted Mac or select Replace key in Connected Macs.
+              trusted Mac or select Replace key.
             </p>
           ) : profile === null || profile.recoveryKeySuffix === null ? (
             <div data-profile-recovery-key-state="unavailable">
-              <strong className="block text-[12px]">Recovery Key unavailable</strong>
-              <small className="mt-0.5 block text-[9px] text-sheet-muted">
+              <strong className="block text-[13px] font-semibold">Recovery Key unavailable</strong>
+              <small className="mt-0.5 block text-[12px] leading-[18px] text-sheet-muted">
                 {profile === null
                   ? "Available when this Profile is ready."
                   : "Keychain status is not available."}
@@ -124,8 +111,8 @@ function ProfileSettings({
             </div>
           ) : (
             <div>
-              <strong className="block text-[12px]">Recovery Key</strong>
-              <small className="mt-0.5 block text-[9px] text-sheet-muted">
+              <strong className="block text-[13px] font-semibold">Recovery Key</strong>
+              <small className="mt-0.5 block text-[12px] leading-[18px] text-sheet-muted">
                 Stored in this Mac’s Keychain.
                 {profile.access && !profile.access.macs
                   ? " The key may have changed on another Mac."
@@ -153,7 +140,7 @@ function ProfileSettings({
                   <div className="flex min-h-7 items-center justify-end gap-1.5 px-2 pb-2">
                     <span
                       aria-live="polite"
-                      className="text-[8px] text-sheet-muted"
+                      className="text-[11px] text-sheet-muted"
                       data-copy-feedback={copyStatus}
                     >
                       {copyStatus === "copied"
@@ -167,7 +154,7 @@ function ProfileSettings({
                       data-copy-status={copyStatus}
                       disabled={recoveryKeyUnavailable}
                       onClick={() => void copyText()}
-                      size="quiet"
+                      size="settings"
                       type="button"
                       variant="ghost"
                     >
@@ -178,7 +165,7 @@ function ProfileSettings({
                       aria-label="Hide Recovery Key"
                       disabled={recoveryKeyUnavailable}
                       onClick={toggleRecoveryKey}
-                      size="quiet"
+                      size="settings"
                       type="button"
                       variant="ghost"
                     >
@@ -191,7 +178,7 @@ function ProfileSettings({
                   <Input
                     aria-label="Recovery Key"
                     autoComplete="off"
-                    className="h-12 rounded-[12px] pr-[72px] font-mono tracking-[0.06em]"
+                    className="h-10 pr-24 font-mono text-[12px] tracking-[0.06em]"
                     disabled={recoveryKeyUnavailable}
                     onFocus={(event) => event.currentTarget.select()}
                     readOnly
@@ -205,7 +192,7 @@ function ProfileSettings({
                     className="absolute top-1/2 right-2 -translate-y-1/2"
                     disabled={recoveryKeyUnavailable}
                     onClick={toggleRecoveryKey}
-                    size="quiet"
+                    size="settings"
                     type="button"
                     variant="ghost"
                   >
@@ -215,14 +202,15 @@ function ProfileSettings({
               )}
             </div>
           )}
-          <div className="flex items-center justify-between gap-6 border-t border-sheet-line pt-4">
+          <div className="flex items-center justify-between gap-4 border-t border-sheet-line pt-3">
             <span>
-              <strong className="block text-[11px]">Recover a Profile</strong>
-              <small className="mt-0.5 block text-[9px] leading-4 text-sheet-muted">
+              <strong className="block text-[13px] font-semibold">Recover a Profile</strong>
+              <small className="mt-0.5 block text-[12px] leading-[18px] text-sheet-muted">
                 Use a saved key. If you forgot the ID, try the key alone.
               </small>
             </span>
             <Button
+              size="settings"
               disabled={onStartRecovery === undefined}
               onClick={onStartRecovery}
               type="button"
@@ -231,12 +219,12 @@ function ProfileSettings({
             </Button>
           </div>
           {recoveryFailed ? (
-            <small aria-live="polite" className="block text-[9px] text-sheet-muted">
+            <small aria-live="polite" className="block text-[12px] leading-[18px] text-sheet-muted">
               Profile recovery failed. Try again.
             </small>
           ) : null}
         </div>
-      </section>
+      </ProfileAccessSettings>
     </div>
   );
 }

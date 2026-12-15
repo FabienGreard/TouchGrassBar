@@ -97,7 +97,7 @@ export function ProviderAccountSetup({
       }}
     >
       <DialogContent
-        className="max-w-[408px] p-5"
+        className="max-w-[432px] p-5"
         container={container}
         position={container ? "container" : "viewport"}
         onCloseAutoFocus={(event) => {
@@ -108,7 +108,7 @@ export function ProviderAccountSetup({
         <DialogTitle className="m-0 text-[15px] font-bold">
           {waiting ? `Waiting for ${tool}` : titles[step]}
         </DialogTitle>
-        <DialogDescription className="mt-1 mb-4 text-[11px] leading-4 text-sheet-muted">
+        <DialogDescription className="mt-1 mb-4 text-[12px] leading-[18px] text-sheet-muted">
           {waiting
             ? `Finish signing in through ${tool} in your browser. This window will close when the account is ready.`
             : descriptions[step]}
@@ -120,7 +120,7 @@ export function ProviderAccountSetup({
           }}
         >
           {!waiting ? (
-            <label className="grid gap-1 text-[11px] font-semibold">
+            <label className="grid gap-1 text-[12px] font-semibold">
               Account name
               <Input
                 autoFocus
@@ -134,7 +134,7 @@ export function ProviderAccountSetup({
             </label>
           ) : null}
           {error ? (
-            <p className="mt-3 mb-0 text-[11px]" role="alert">
+            <p className="mt-3 mb-0 text-[12px]" role="alert">
               {error}
             </p>
           ) : null}
@@ -142,7 +142,7 @@ export function ProviderAccountSetup({
             {!pending ? (
               <Button
                 type="button"
-                className="mr-auto text-[10px]"
+                className="mr-auto text-[11px]"
                 size="link"
                 variant="link"
                 onClick={() => {
@@ -153,11 +153,11 @@ export function ProviderAccountSetup({
                 {step === "folder" ? "Sign in instead" : "Connect an existing profile"}
               </Button>
             ) : null}
-            <Button type="button" variant="ghost" className="px-2 text-[10px]" onClick={close}>
+            <Button type="button" variant="ghost" size="settings" className="px-2" onClick={close}>
               {waiting ? "Cancel sign-in" : "Cancel"}
             </Button>
             {!waiting ? (
-              <Button type="submit" className="px-2.5 text-[10px]" disabled={!valid || pending}>
+              <Button type="submit" size="settings" className="px-2.5" disabled={!valid || pending}>
                 {step === "folder" ? "Choose folder…" : `Continue in ${tool}`}
               </Button>
             ) : null}

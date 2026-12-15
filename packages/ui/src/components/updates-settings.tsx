@@ -123,17 +123,17 @@ function UpdatesSettings({
   const recovery = status === "failed";
 
   return (
-    <div className="grid gap-3" data-slot="updates-settings">
+    <div className="grid gap-6" data-slot="updates-settings">
       <div
         className="overflow-hidden rounded-[12px] border border-sheet-row-border bg-sheet-row"
         data-slot="update-settings-group"
       >
         <div className="flex items-center justify-between gap-6 px-4 py-3.5">
           <span>
-            <strong className="block text-[12px]">
+            <strong className="block text-[13px] font-semibold">
               Version {state?.currentVersion ?? "unavailable"}
             </strong>
-            <small className="mt-0.5 block text-[9px] text-sheet-muted">
+            <small className="mt-0.5 block text-[12px] leading-[18px] text-sheet-muted">
               {updateSummary(state, actionPending)}
             </small>
             <span
@@ -147,7 +147,8 @@ function UpdatesSettings({
           </span>
           <Button
             aria-busy={primaryBusy || undefined}
-            className={primaryBusy ? "h-7 py-0 disabled:opacity-100" : "h-7 py-0"}
+            size="settings"
+            className="-mr-3 disabled:aria-busy:opacity-100"
             disabled={primaryAction === undefined || primaryBusy || status === "unavailable"}
             onClick={primaryAction}
             type="button"
@@ -187,18 +188,20 @@ function UpdatesSettings({
           {...(autoUpdates === null ? { description: "Not connected in this build." } : {})}
         />
       </div>
-      <div className="flex items-center justify-between gap-6 border-t border-sheet-line px-4 pt-3">
+      <div className="flex items-center justify-between gap-4 rounded-[12px] border border-sheet-row-border bg-sheet-row px-4 py-3.5">
         <span>
-          <strong className="block text-[11px]">
+          <strong className="block text-[13px] font-semibold">
             {recovery ? "Update recovery" : "Open source"}
           </strong>
-          <small className="mt-0.5 block text-[9px] text-sheet-muted">
+          <small className="mt-0.5 block text-[12px] leading-[18px] text-sheet-muted">
             {recovery
               ? "Use the latest DMG if Retry does not work."
               : "Source code, releases, and issues on GitHub."}
           </small>
         </span>
         <Button
+          size="settings"
+          className="-mr-3"
           disabled={recovery ? onOpenLatestDmg === undefined : onOpenSource === undefined}
           onClick={recovery ? onOpenLatestDmg : onOpenSource}
           type="button"
