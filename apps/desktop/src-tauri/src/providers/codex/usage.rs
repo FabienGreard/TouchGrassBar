@@ -12300,26 +12300,34 @@ mod tests {
     #[test]
     fn hourly_usage_keeps_real_times_models_costs_and_replay_is_idempotent() {
         let fixture = TempUsage::new();
-        fs::write(&fixture.rollout, root_rollout(100)).unwrap();
+        fs::write(
+            &fixture.rollout,
+            root_rollout(100)
+                .replace("2026-08-06", "2026-12-15")
+                .replace("gpt-5.6-sol", "gpt-6.3-astra"),
+        )
+        .unwrap();
         fs::write(
             fixture.root.join("sessions/second.jsonl"),
             root_rollout(200)
+                .replace("2026-08-06", "2026-12-15")
                 .replace("T10:", "T11:")
                 .replace("gpt-5.6-sol", "gpt-5.6-terra"),
         )
         .unwrap();
-        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        let now = OffsetDateTime::parse("2026-12-15T11:30:00Z", &Rfc3339).unwrap();
         index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
         let connection = Connection::open(&fixture.database).unwrap();
         let hours = load_hourly_usage(&connection, now.date()).unwrap();
         assert_eq!(hours.iter().map(|h| h.tokens).sum::<u64>(), 300);
         assert!(hours.iter().any(|h| h.hour == 10
             && h.tokens == 100
-            && h.display.as_deref() == Some("GPT 5.6 Sol")
-            && h.cost.is_some_and(|v| v > 0.0)));
+            && h.display.as_deref() == Some("GPT 6.3 Astra")
+            && h.cost.is_some_and(|v| (v - 0.00176).abs() < 1e-12)));
         assert!(hours.iter().any(|h| h.hour == 11
             && h.tokens == 200
-            && h.display.as_deref() == Some("GPT 5.6 Terra")));
+            && h.display.as_deref() == Some("GPT 5.6 Terra")
+            && h.cost.is_some_and(|v| v > 0.0)));
         assert_eq!(
             load_model_usage_history(&connection, now.date())
                 .unwrap()
@@ -13393,7 +13401,7 @@ mod tests {
     #[test]
     fn bundled_pricing_manifest_is_strict_and_validated() {
         let manifest = parse_pricing_manifest(OPENAI_STANDARD_PRICING_JSON).unwrap();
-        assert_eq!(manifest.basis, "openai-standard-2026-11-18-v1");
+        assert_eq!(manifest.basis, "openai-standard-2026-12-15-v1");
         assert!(
             catalog_entry(
                 &manifest,
@@ -14097,7 +14105,7 @@ mod tests {
     }
 
     #[test]
-    fn gpt_6_1_and_6_2_price_both_context_bands_from_launch() {
+    fn gpt_6_1_through_6_3_price_both_context_bands_from_launch() {
         // Input includes cache reads and writes; output includes reasoning.
         let usage = token_usage(400_000, 100_000, 100_000, 100_000);
         for (model, month, day, short, long) in [
@@ -14105,6 +14113,7 @@ mod tests {
             ("gpt-6.1-terra", Month::October, 26, 0.83, 1.41),
             ("gpt-6.2-astra", Month::November, 17, 6.64, 11.28),
             ("gpt-6.2-sol", Month::November, 17, 1.66, 2.82),
+            ("gpt-6.3-astra", Month::December, 11, 6.64, 11.28),
         ] {
             let launch = Date::from_calendar_date(2026, month, day).unwrap();
             for (context, standard) in [(272_000, short), (272_001, long)] {

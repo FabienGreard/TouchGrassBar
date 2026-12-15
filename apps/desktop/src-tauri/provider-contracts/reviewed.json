@@ -9,7 +9,7 @@
     "modelCatalogPath": "codex-rs/models-manager/models.json",
     "parserSourcePath": "apps/desktop/src-tauri/src/providers/codex/usage.rs",
     "pricingManifestPath": "apps/desktop/src-tauri/pricing/openai-standard.json",
-    "pricingManifestSemanticSha256": "f8ac629b0bcac36769e98cbe90305fdde5f410710bbf2daa45ca5137775d2e6b",
+    "pricingManifestSemanticSha256": "0c4b5872f30570278433181c093241812b9e0888829f3d3013fe83788f054962",
     "pricingRuleWindows": [
       {
         "id": "api-token-and-tool-pricing",
@@ -48,6 +48,25 @@
           "url": "https://developers.openai.com/api/docs/changelog.md",
           "windowSemanticSha256": "035af557249d5a481f55335d73a82b5221972e2a5c3ceb857503b75c97751bde",
           "sections": [
+            {
+              "id": "gpt-6-3-astra-launch",
+              "heading": "### Dec 11",
+              "selector": "GPT-6.3 Astra is available in the Responses API",
+              "date": "2026-12-11",
+              "semanticSha256": "83d4d43fc4a30f7833c3eeca8e8fbd41e9c2c7c5c2b4e788a8ed3bbee0a04dad",
+              "checkpoints": [
+                {
+                  "model": "gpt-6.3-astra",
+                  "periodKind": "standard",
+                  "boundary": "start"
+                },
+                {
+                  "model": "gpt-6.3-astra",
+                  "periodKind": "fast-long-context",
+                  "boundary": "start"
+                }
+              ]
+            },
             {
               "id": "gpt-6-2-astra-sol-launch",
               "heading": "### Nov 17",

@@ -46,6 +46,7 @@ const RETAINED_CODEX_PRICING_BASES: &[&str] = &[
     "openai-standard-2026-09-05-v1",
     "openai-standard-2026-09-24-v1",
     "openai-standard-2026-09-30-v1",
+    "openai-standard-2026-11-18-v1",
 ];
 const RETAINED_CLAUDE_PRICING_BASES: &[&str] = &[
     "anthropic-standard-2026-08-07-v1",

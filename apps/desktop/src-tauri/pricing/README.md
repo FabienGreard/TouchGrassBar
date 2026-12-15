@@ -29,6 +29,14 @@ local usage work.
 
 ## OpenAI rules
 
+The `2026-12-15-v1` catalog adds `gpt-6.3-astra` from its
+[December 11 launch](https://developers.openai.com/api/docs/changelog#dec-11).
+The [OpenAI price table](https://developers.openai.com/api/docs/pricing.md)
+gives the same Standard and Fast rates as GPT-6.2 Astra in both context bands.
+The [model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+confirms that the long-context rates apply to the full request above
+272,000 input tokens. The catalog uses the 30-minute cache write rate.
+
 The `2026-11-18-v1` review adds `gpt-6.2-astra` and `gpt-6.2-sol` from
 their [November 17 launch](https://learn.chatgpt.com/docs/whats-new/gpt-62-astra-sol).
 The [OpenAI price table](https://developers.openai.com/api/docs/pricing) lists
