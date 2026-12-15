@@ -363,9 +363,9 @@ function SetupCopy() {
       <h2>
         <span>Two providers.</span>
         <br />
-        <em>One menu bar.</em>
+        <em>All your Macs.</em>
       </h2>
-      <p>Codex and Claude, detected locally on your Mac.</p>
+      <p>Track Codex and Claude usage across your Macs with one Profile.</p>
     </header>
   );
 }

@@ -3,7 +3,7 @@ import type { GenericId } from "convex/values";
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { rateLimiter } from "./rateLimits";
-import { requireActiveDevice, type AuthUserReference } from "./profile";
+import { MAX_TRUSTED_MACS, requireActiveDevice, type AuthUserReference } from "./profile";
 import { calculateScore, recomputeScores } from "./scores";
 import {
   assertUsageSnapshot,
@@ -37,12 +37,68 @@ type CorrectionLineage = {
   revision: number;
 };
 
-// One initial generation plus the transfer policy limit of three per hour.
-const MAX_ACTIVE_MAC_SEGMENTS_PER_PROVIDER_DAY = 73;
+// Macs connected at midnight plus the transfer policy limit of three per hour.
+const MAX_ACTIVE_MAC_SEGMENTS_PER_PROVIDER_DAY = MAX_TRUSTED_MACS + 72;
 const MAX_TRANSFER_DAY_CARRYOVERS = 2;
 const PROVIDERS = ["codex", "claude"] as const satisfies readonly Provider[];
 const PROFILE_BACKFILL_DAYS = 30;
 const RETAINED_USAGE_DAYS = 60;
+
+type Segment = Doc<"usageBuckets">;
+
+function segmentStart(segment: Segment) {
+  return (segment.cumulativeTokens ?? segment.observedTokens) - segment.observedTokens;
+}
+
+// A recovery starts a new interval. Macs added within an interval can see
+// the same account total. Local work uses each installation's own baseline.
+async function distinctUsage(ctx: MutationCtx, segments: Segment[]) {
+  if (segments.length < 2) return segments;
+  const groups = new Map<number, Segment[]>();
+  const devices = await Promise.all(segments.map((segment) => ctx.db.get(segment.deviceId)));
+  for (const [index, segment] of segments.entries()) {
+    const device = devices[index];
+    if (!device || device.tokenmaxxerId !== segment.tokenmaxxerId)
+      throw new Error("Usage owner is invalid");
+    const generation = device.sharedGeneration ?? device.generation;
+    const group = groups.get(generation) ?? [];
+    group.push(segment);
+    groups.set(generation, group);
+  }
+  const selected: Segment[] = [];
+  let previousTokens = 0;
+  for (const [, group] of [...groups].sort(([left], [right]) => left - right)) {
+    const local = group.filter((segment) => segment.evidenceBasis === "locally-derived");
+    const localTokens = local.reduce((sum, segment) => sum + segment.observedTokens, 0);
+    const reports = group.filter((segment) => segment.evidenceBasis === "provider-reported");
+    const fullDay = reports
+      .filter((segment) => segment.cumulativeTokens === undefined)
+      .sort((a, b) => b.observedTokens - a.observedTokens)[0];
+    const useReport = fullDay && fullDay.observedTokens >= localTokens;
+    selected.push(...(useReport ? [fullDay] : local));
+    previousTokens += useReport ? fullDay.observedTokens : localTokens;
+    // Each positive activation segment covers (baseline, cumulativeTokens].
+    // Merge these intervals in order, even if a later Mac uploaded first.
+    let coveredThrough = previousTokens;
+    for (const report of reports.sort(
+      (a, b) => segmentStart(a) - segmentStart(b) || b.observedTokens - a.observedTokens,
+    )) {
+      if (report.cumulativeTokens === undefined) continue;
+      const start = segmentStart(report);
+      const additional = report.cumulativeTokens - Math.max(start, coveredThrough);
+      if (additional <= 0) continue;
+      // The segment price cannot be attributed to just the uncovered part.
+      selected.push(
+        additional === report.observedTokens
+          ? report
+          : { ...report, observedTokens: additional, apiEquivalentCost: null },
+      );
+      coveredThrough = report.cumulativeTokens;
+      previousTokens += additional;
+    }
+  }
+  return selected;
+}
 
 async function upsertDailyUsage(
   ctx: MutationCtx,
@@ -62,7 +118,12 @@ async function upsertDailyUsage(
   if (segments.length > MAX_ACTIVE_MAC_SEGMENTS_PER_PROVIDER_DAY) {
     throw new Error("Daily Usage has too many Active Mac segments");
   }
-  const dailyUsage = calculateScore(segments, snapshot.provider, 1, snapshot.rankingDay);
+  const dailyUsage = calculateScore(
+    await distinctUsage(ctx, segments),
+    snapshot.provider,
+    1,
+    snapshot.rankingDay,
+  );
   const existing = await ctx.db
     .query("userDailyUsage")
     .withIndex("by_tokenmaxxer_id_and_provider_and_ranking_day", (q) =>
@@ -93,50 +154,36 @@ async function upsertDailyUsage(
 export async function freezeTransferDayUsage(
   ctx: MutationCtx,
   tokenmaxxerId: GenericId<"tokenmaxxers">,
-  previousDeviceId: GenericId<"devices">,
+  previousDevices: Doc<"devices">[],
   newDeviceId: GenericId<"devices">,
   transferDay: string,
 ) {
-  const oldSegments = (
-    await Promise.all(
-      PROVIDERS.map((provider) =>
-        ctx.db
-          .query("usageBuckets")
-          .withIndex("by_device_id_and_provider_and_ranking_day", (query) =>
-            query
-              .eq("deviceId", previousDeviceId)
-              .eq("provider", provider)
-              .eq("rankingDay", transferDay),
-          )
-          .unique(),
-      ),
-    )
-  ).filter((segment): segment is Doc<"usageBuckets"> => segment !== null);
-  const providerSettings = await ctx.db
-    .query("deviceProviderSettings")
-    .withIndex("by_device_id", (query) => query.eq("deviceId", previousDeviceId))
-    .unique();
-  if (
-    providerSettings?.tokenmaxxerId !== undefined &&
-    providerSettings.tokenmaxxerId !== tokenmaxxerId
-  ) {
-    throw new Error("Active Mac provider settings owner is invalid");
-  }
-  const affectedProviders = new Set<Provider>(
-    providerSettings
-      ? [
-          ...(providerSettings.codexEnabled ? (["codex"] as const) : []),
-          ...(providerSettings.claudeEnabled ? (["claude"] as const) : []),
-        ]
-      : PROVIDERS,
-  );
-  for (const segment of oldSegments) {
-    if (segment.coverage !== "partial") {
-      await ctx.db.patch(segment._id, { coverage: "partial" });
-      affectedProviders.add(segment.provider);
+  const affected = new Map<Provider, GenericId<"devices">>();
+  for (const device of previousDevices) {
+    const settings = await ctx.db
+      .query("deviceProviderSettings")
+      .withIndex("by_device_id", (query) => query.eq("deviceId", device._id))
+      .unique();
+    if (
+      device.tokenmaxxerId !== tokenmaxxerId ||
+      (settings && settings.tokenmaxxerId !== tokenmaxxerId)
+    ) {
+      throw new Error("Active Mac provider settings owner is invalid");
+    }
+    for (const provider of PROVIDERS) {
+      const segment = await ctx.db
+        .query("usageBuckets")
+        .withIndex("by_device_id_and_provider_and_ranking_day", (query) =>
+          query.eq("deviceId", device._id).eq("provider", provider).eq("rankingDay", transferDay),
+        )
+        .unique();
+      if (segment && segment.coverage !== "partial")
+        await ctx.db.patch(segment._id, { coverage: "partial" });
+      if (segment || !settings || settings[`${provider}Enabled`])
+        affected.set(provider, device._id);
     }
   }
-  for (const provider of affectedProviders) {
+  for (const [provider, previousDeviceId] of affected) {
     const existingBoundary = await ctx.db
       .query("usageTransferBoundaries")
       .withIndex("by_tokenmaxxer_id_and_provider_and_ranking_day", (query) =>
@@ -156,13 +203,9 @@ export async function freezeTransferDayUsage(
         tokenmaxxerId,
       });
     }
-  }
-  for (const provider of affectedProviders) {
     await upsertDailyUsage(ctx, tokenmaxxerId, { provider, rankingDay: transferDay }, false);
   }
-  if (affectedProviders.size > 0) {
-    await recomputeScores(ctx, tokenmaxxerId, transferDay);
-  }
+  await recomputeScores(ctx, tokenmaxxerId, transferDay);
 }
 
 function assertBatchSize(snapshots: UsageSnapshot[], profileBackfillAnchor: string | null) {
@@ -216,6 +259,7 @@ function assertTransferDayCarryover(
     device.generation <= 1 ||
     snapshot.rankingDay !== rankingDayAt(device.createdAt) ||
     snapshot.rankingDay >= today ||
+    snapshot.rankingDay < subtractRankingDays(today, RETAINED_USAGE_DAYS - 1) ||
     snapshot.coverage !== "partial" ||
     snapshot.observedAt < device.createdAt
   ) {
@@ -250,6 +294,16 @@ function validateBatch(
       ? null
       : subtractRankingDays(profileBackfillAnchor, PROFILE_BACKFILL_DAYS - 1);
   for (const snapshot of snapshots) {
+    if (
+      snapshot.cumulativeTokens !== undefined &&
+      (device.generation <= 1 ||
+        snapshot.rankingDay !== rankingDayAt(device.createdAt) ||
+        snapshot.evidenceBasis !== "provider-reported" ||
+        snapshot.observedTokens <= 0 ||
+        !Number.isSafeInteger(snapshot.cumulativeTokens) ||
+        snapshot.cumulativeTokens < snapshot.observedTokens)
+    )
+      throw new Error("Invalid activation-day provider total");
     if (
       profileBackfillAnchor !== null &&
       firstProfileBackfillDay !== null &&
@@ -349,6 +403,7 @@ function sameUsageSnapshot(existing: Doc<"usageBuckets">, snapshot: UsageSnapsho
     existing.rankingDay === snapshot.rankingDay &&
     existing.revision === snapshot.revision &&
     existing.observedTokens === snapshot.observedTokens &&
+    existing.cumulativeTokens === snapshot.cumulativeTokens &&
     sameApiEquivalentCost(existing.apiEquivalentCost, snapshot.apiEquivalentCost) &&
     existing.coverage === snapshot.coverage &&
     existing.evidenceBasis === snapshot.evidenceBasis &&
@@ -574,6 +629,9 @@ async function commitSnapshot(
         }
       : {}),
     coverage: snapshot.coverage,
+    ...(snapshot.cumulativeTokens === undefined
+      ? {}
+      : { cumulativeTokens: snapshot.cumulativeTokens }),
     evidenceBasis: snapshot.evidenceBasis,
     observedAt: snapshot.observedAt,
     observedTokens: snapshot.observedTokens,
@@ -582,7 +640,7 @@ async function commitSnapshot(
   };
   let bucketId: GenericId<"usageBuckets">;
   if (existing) {
-    await ctx.db.patch(existing._id, values);
+    await ctx.db.patch(existing._id, { ...values, cumulativeTokens: snapshot.cumulativeTokens });
     bucketId = existing._id;
   } else {
     bucketId = await ctx.db.insert("usageBuckets", {

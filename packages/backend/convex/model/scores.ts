@@ -189,23 +189,25 @@ export async function recomputeScores(
   if (!tokenmaxxer) {
     throw new Error("Tokenmaxxer no longer exists");
   }
-  const activeDeviceId = tokenmaxxer.activeDeviceId;
-  const providerSettings = activeDeviceId
-    ? await ctx.db
+  const deviceIds = tokenmaxxer.activeDeviceId
+    ? [tokenmaxxer.activeDeviceId, ...(tokenmaxxer.linkedDeviceIds ?? [])]
+    : [];
+  const settings = await Promise.all(
+    deviceIds.map((deviceId) =>
+      ctx.db
         .query("deviceProviderSettings")
-        .withIndex("by_device_id", (q) => q.eq("deviceId", activeDeviceId))
-        .unique()
-    : null;
-  if (providerSettings && providerSettings.tokenmaxxerId !== tokenmaxxer._id) {
+        .withIndex("by_device_id", (q) => q.eq("deviceId", deviceId))
+        .unique(),
+    ),
+  );
+  if (settings.some((row) => row && row.tokenmaxxerId !== tokenmaxxer._id)) {
     throw new Error("provider settings owner is invalid");
   }
   const enabledProviders = new Set(
-    providerSettings
-      ? [
-          ...(providerSettings.codexEnabled ? ["codex"] : []),
-          ...(providerSettings.claudeEnabled ? ["claude"] : []),
-        ]
-      : ["codex", "claude"],
+    (["codex", "claude"] as const).filter(
+      (provider) =>
+        settings.length === 0 || settings.some((row) => !row || row[`${provider}Enabled`]),
+    ),
   );
   const fromDay = subtractRankingDays(asOfDay, MAX_DAYS_PER_PROVIDER - 1);
   const dailyRows = (

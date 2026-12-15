@@ -6,6 +6,36 @@ import {
 } from "@/native-state/tauri-settings-adapter";
 
 describe("Tauri Settings adapter", () => {
+  test("does not offer an ambiguous Mac to forget", async () => {
+    const mac = { generation: 1, activatedAt: 12345678, current: true, hasCurrentKey: true };
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce([{ ...mac, generation: 0 }])
+      .mockResolvedValueOnce([mac, { ...mac, current: false, hasCurrentKey: false }]);
+    const adapter = createTauriSettingsAdapter({ invoke, listen: vi.fn() });
+    expect((await adapter.listProfileMacs()).ok).toBe(false);
+    expect((await adapter.listProfileMacs()).ok).toBe(false);
+  });
+
+  test("accepts only safe Mac details from the profile commands", async () => {
+    const mac = { generation: 1, activatedAt: 12345678, current: true, hasCurrentKey: true };
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce([mac])
+      .mockResolvedValueOnce([{ ...mac, secret: "private" }]);
+    const adapter = createTauriSettingsAdapter({ invoke, listen: vi.fn() });
+    expect(await adapter.listProfileMacs()).toEqual({ ok: true, value: [mac] });
+    expect(invoke).toHaveBeenCalledWith("list_profile_macs", undefined);
+    expect(await adapter.listProfileMacs()).toEqual({
+      ok: false,
+      fault: { code: "profile-macs-unavailable" },
+    });
+    await adapter.revokeProfileMac(2);
+    expect(invoke).toHaveBeenCalledWith("revoke_profile_mac", { generation: 2 });
+    await adapter.replaceRecoveryKey();
+    expect(invoke).toHaveBeenCalledWith("replace_recovery_key", undefined);
+  });
+
   test("opens only the fixed native Login Items action and contains its failures", async () => {
     const invoke = vi.fn(async () => undefined);
     const adapter = createTauriSettingsAdapter({ invoke, listen: vi.fn() });
@@ -19,6 +49,7 @@ describe("Tauri Settings adapter", () => {
   });
 
   const recoveryCredentials = {
+    mode: "add" as const,
     recoveryKey: "2".repeat(48),
     touchGrassId: "TG-234567",
   };

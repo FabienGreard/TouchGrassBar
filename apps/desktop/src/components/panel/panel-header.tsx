@@ -66,7 +66,7 @@ function syncPresentation(
   }
 
   const detailLabel = {
-    "authority-rejected": "Active Mac transferred",
+    "authority-rejected": "This Mac is no longer connected",
     offline: "Synchronization is offline",
     stale: "Synchronization is delayed",
     synced: undefined,

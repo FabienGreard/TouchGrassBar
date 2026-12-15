@@ -30,6 +30,7 @@ const settingsState = {
 
 const fakeRecoveryKey = "2".repeat(48);
 const recoveryCredentials = {
+  mode: "add" as const,
   recoveryKey: fakeRecoveryKey,
   touchGrassId: "TG-234567",
 };
@@ -46,6 +47,9 @@ function port(): SettingsPort & {
   return {
     clearRecovery: () => clearRecovery(),
     hide: vi.fn(async () => ({ ok: true as const, value: undefined })),
+    listProfileMacs: vi.fn(async () => ({ ok: true as const, value: [] })),
+    replaceRecoveryKey: vi.fn(async () => ({ ok: true as const, value: settingsState })),
+    revokeProfileMac: vi.fn(async () => ({ ok: true as const, value: settingsState })),
     openLoginItemsSettings: vi.fn(async () => ({ ok: true as const, value: undefined })),
     navigate: (payload) => navigate(payload),
     read: vi.fn(async () => ({ ok: true as const, value: settingsState })),
@@ -98,6 +102,114 @@ function port(): SettingsPort & {
 }
 
 describe("Settings delivery", () => {
+  test("a manual list refresh hides the revealed key while the server checks it", async () => {
+    const native = port();
+    const active = {
+      ...settingsState,
+      profileProvisioning: "ready",
+      touchGrassId: "TG-234567",
+      section: "profile",
+      recoveryKeySuffix: "222",
+    };
+    native.read = vi.fn().mockResolvedValue({ ok: true, value: active });
+    const delivery = createSettingsDelivery(native);
+    await delivery.activate();
+    expect(await delivery.revealRecoveryKey()).toBe(true);
+    native.listProfileMacs = vi.fn().mockResolvedValue({
+      ok: true,
+      value: [{ current: true, activatedAt: 123, generation: 1, hasCurrentKey: false }],
+    });
+    const refresh = delivery.refreshMacs();
+    expect(delivery.getSnapshot().recoveryKey).toBeNull();
+    await refresh;
+    expect(await delivery.revealRecoveryKey()).toBe(false);
+  });
+
+  test("a failed refresh after native recovery cannot restore the old Profile or ask for the used key", async () => {
+    const native = port();
+    const delivery = createSettingsDelivery(native);
+    await delivery.activate();
+    native.read = vi
+      .fn()
+      .mockResolvedValue({ ok: false, fault: { code: "settings-state-unavailable" } });
+    expect(await delivery.recoverProfile(recoveryCredentials)).toBe(true);
+    expect(delivery.getSnapshot()).toMatchObject({
+      phase: "degraded",
+      recoveryFailed: false,
+      snapshot: null,
+    });
+  });
+
+  test("refreshing the Mac list picks up a key restored after an interrupted replacement", async () => {
+    const native = port();
+    const active = {
+      ...settingsState,
+      profileProvisioning: "ready",
+      touchGrassId: "TG-234567",
+      section: "profile",
+    };
+    native.read = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, value: { ...active, recoveryKeySuffix: "222" } })
+      .mockResolvedValue({ ok: true, value: { ...active, recoveryKeySuffix: "333" } });
+    native.listProfileMacs = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, fault: { code: "profile-macs-unavailable" } })
+      .mockResolvedValue({
+        ok: true,
+        value: [{ current: true, activatedAt: 123, generation: 1, hasCurrentKey: true }],
+      });
+    const delivery = createSettingsDelivery(native);
+    await delivery.activate();
+    expect(await delivery.revealRecoveryKey()).toBe(true);
+    await delivery.refreshMacs();
+    expect(delivery.getSnapshot()).toMatchObject({
+      recoveryKey: null,
+      snapshot: { recoveryKeySuffix: "333" },
+    });
+  });
+
+  test("a trusted Mac can replace a lost key and forget only another Mac", async () => {
+    const native = port();
+    const active = {
+      ...settingsState,
+      profileProvisioning: "ready",
+      touchGrassId: "TG-234567",
+      section: "profile",
+      recoveryKeySuffix: "222",
+    };
+    const current = { current: true, activatedAt: 123, generation: 1, hasCurrentKey: false };
+    const other = { current: false, activatedAt: 456, generation: 2, hasCurrentKey: false };
+    native.read = vi.fn().mockResolvedValue({ ok: true, value: active });
+    native.listProfileMacs = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, value: [current, other] })
+      .mockResolvedValueOnce({ ok: true, value: [{ ...current, hasCurrentKey: true }, other] })
+      .mockResolvedValue({ ok: true, value: [{ ...current, hasCurrentKey: true }] });
+    native.replaceRecoveryKey = vi
+      .fn()
+      .mockResolvedValue({ ok: true, value: { ...active, recoveryKeySuffix: "333" } });
+    native.revokeProfileMac = vi
+      .fn()
+      .mockResolvedValue({ ok: true, value: { ...active, recoveryKeySuffix: "444" } });
+    const delivery = createSettingsDelivery(native);
+    await delivery.activate();
+
+    expect(delivery.getSnapshot().profileMacs).toEqual([current, other]);
+    expect(await delivery.revealRecoveryKey()).toBe(false);
+    expect(await delivery.replaceRecoveryKey()).toBe(true);
+    expect(delivery.getSnapshot().snapshot?.recoveryKeySuffix).toBe("333");
+    expect(await delivery.revealRecoveryKey()).toBe(true);
+    expect(await delivery.forgetMac(1)).toBe(false);
+    expect(await delivery.forgetMac(2)).toBe(true);
+    expect(native.revokeProfileMac).toHaveBeenCalledExactlyOnceWith(2);
+    expect(delivery.getSnapshot()).toMatchObject({
+      recoveryKey: null,
+      snapshot: { recoveryKeySuffix: "444" },
+      profileMacs: [{ current: true, generation: 1 }],
+    });
+  });
+
   test("waits for a login write before reading Apple state on focus", async () => {
     const native = port();
     let finishSave!: (value: SettingsPortOutcome<unknown>) => void;

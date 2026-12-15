@@ -37,7 +37,7 @@ The native coordinator owns triggers, single-flight refresh, retries, backoff, p
 
 The native store has three separate layers. Provider-private indexes keep private provider evidence. The Sanitized Desktop State is the public read model. The usage synchronization ledger keeps device authority, generations, baselines, revisions, correction lineage, and the latest bounded outbox. The ledger does not calculate provider observations or rolling windows.
 
-The provider daily cache records an observation time for each returned bucket and records the last successful account refresh separately. A sparse refresh upserts the returned buckets and preserves other retained provider buckets. It does not refresh, delete, or set an omitted bucket to zero. An explicit zero bucket is provider evidence. A returned bucket follows the same comparison with local evidence; the cache does not claim that the bucket is final.
+The provider daily cache records an observation time for each returned bucket and records the last successful account refresh separately. A sparse refresh upserts the returned buckets and preserves other retained provider buckets. It does not refresh, delete, or set an omitted bucket to zero. A smaller bucket, including zero, cannot replace a larger retained count. The cache keeps the observation time of the larger count. If a configuration becomes unavailable, retain its identified usage and mark gaps as partial.
 
 Codex scans the retained trace window once. Later refreshes read only appended rows from a monotonic SQLite cursor. The private memo checks database identity, deleted source rows, UTC coverage, and bounded evidence. A trace failure preserves the last committed pricing evidence.
 

@@ -186,6 +186,11 @@ pub(crate) fn merge_cached_account_usage(
     daily_tokens.retain(|day, _| (cutoff..=today).contains(day));
     observed_at_by_day.retain(|day, _| (cutoff..=today).contains(day));
     for (day, tokens) in observation.daily_tokens.range(cutoff..=today) {
+        // The account report cannot establish that a smaller bucket replaces
+        // the saved scope. Keep its known count and original observation time.
+        if daily_tokens.get(day).is_some_and(|known| known > tokens) {
+            continue;
+        }
         daily_tokens.insert(*day, *tokens);
         observed_at_by_day.insert(*day, observed_at);
     }
@@ -353,7 +358,8 @@ pub(crate) fn store_cached_account_usage(
                  VALUES(?1, ?2, ?3)
                  ON CONFLICT(day) DO UPDATE SET
                    tokens = excluded.tokens,
-                   observed_at = excluded.observed_at",
+                   observed_at = excluded.observed_at
+                 WHERE excluded.tokens >= codex_account_usage_days.tokens",
                 params![day.to_string(), to_i64(*tokens)?, &observed_at],
             )
             .map_err(|error| {
@@ -1083,7 +1089,7 @@ pub(crate) struct LocalUsageObservation {
     has_excluded_usage: bool,
     latest_pending_modified_at: Option<OffsetDateTime>,
     latest_incomplete_modified_at: Option<OffsetDateTime>,
-    incomplete_response_days: BTreeSet<Date>,
+    incomplete_days: BTreeSet<Date>,
     scan_scope_known: bool,
 }
 
@@ -1116,7 +1122,7 @@ impl Default for LocalUsageObservation {
             has_excluded_usage: false,
             latest_pending_modified_at: None,
             latest_incomplete_modified_at: None,
-            incomplete_response_days: BTreeSet::new(),
+            incomplete_days: BTreeSet::new(),
             scan_scope_known: false,
         }
     }
@@ -1134,7 +1140,7 @@ impl LocalUsageObservation {
         );
         if status == UsageScanStatus::Complete
             && self
-                .incomplete_response_days
+                .incomplete_days
                 .range(period_start.date()..=today)
                 .next()
                 .is_some()
@@ -2447,7 +2453,8 @@ fn required_parent_session_ids(
     connection
         .prepare(
             "SELECT DISTINCT parent_session_id FROM codex_usage_files
-             WHERE parent_session_id IS NOT NULL AND modified_ns >= ?1",
+             WHERE parent_session_id IS NOT NULL AND modified_ns >= ?1
+               AND completion_state != 'missing'",
         )
         .map_err(|_| ())?
         .query_map([cutoff_modified_ns], |row| row.get::<_, String>(0))
@@ -2595,6 +2602,7 @@ fn rollout_work_priority(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FileCompletionState {
     Complete,
+    Missing,
     Error,
     Indexing,
     DiscardingOverlongLine,
@@ -2607,6 +2615,7 @@ impl FileCompletionState {
     fn from_stored(value: &str) -> Self {
         match value {
             "complete" => Self::Complete,
+            "missing" => Self::Missing,
             "error" => Self::Error,
             "indexing" => Self::Indexing,
             "discarding-overlong-line" => Self::DiscardingOverlongLine,
@@ -2619,6 +2628,7 @@ impl FileCompletionState {
     fn as_stored(self) -> &'static str {
         match self {
             Self::Complete => "complete",
+            Self::Missing => "missing",
             Self::Error => "error",
             Self::Indexing => "indexing",
             Self::DiscardingOverlongLine => "discarding-overlong-line",
@@ -5076,7 +5086,7 @@ fn parent_lineage_is_acyclic(
         let paths = connection
             .prepare(
                 "SELECT path FROM codex_usage_files
-                 WHERE leaf_session_id = ?1 LIMIT 2",
+                 WHERE leaf_session_id = ?1 AND completion_state != 'missing' LIMIT 2",
             )
             .map_err(|_| ())?
             .query_map([next_session_id], |row| row.get::<_, String>(0))
@@ -5103,7 +5113,7 @@ fn resolve_parent_snapshot(
                     parsed_prefix_anchor, completion_state, parser_version, schema_supported,
                     lineage_invalid, parser_error_seen, snapshot_timestamp_regressed
              FROM codex_usage_files
-             WHERE leaf_session_id = ?1 AND path != ?2 LIMIT 2",
+             WHERE leaf_session_id = ?1 AND path != ?2 AND completion_state != 'missing' LIMIT 2",
         )
         .map_err(|_| ())?
         .query_map(params![parent_session_id, child_path], |row| {
@@ -5836,6 +5846,23 @@ fn index_file(
     Ok(cursor.completion_state.is_terminal() || is_deferred)
 }
 
+// A session can appear in more than one provider home. Use one whole
+// copy per UTC day for totals, prices, models and hours. Older rollouts
+// without a session ID have no proof of overlap.
+const SELECTED_FILE_DAYS: &str = "
+    WITH ranked AS (
+        SELECT d.*, f.completion_state, ROW_NUMBER() OVER (
+            PARTITION BY d.day, f.leaf_session_id,
+                         CASE WHEN f.leaf_session_id IS NULL THEN d.path END
+            ORDER BY d.observed_tokens DESC, f.completion_state = 'missing',
+                     d.priced_tokens DESC, d.path
+        ) AS position
+        FROM codex_usage_file_days d
+        JOIN codex_usage_files f ON f.path = d.path
+        WHERE f.parser_version = ?1 AND f.accounting_ready = 1
+          AND f.usage_excluded = 0 AND d.day BETWEEN ?2 AND ?3
+    ), selected AS (SELECT * FROM ranked WHERE position = 1)";
+
 fn read_indexed_usage(
     connection: &Connection,
     cutoff: Date,
@@ -5848,18 +5875,17 @@ fn read_indexed_usage(
         i64::try_from(cutoff.midnight().assume_utc().unix_timestamp_nanos()).map_err(|_| ())?;
     let mut stored_pricing_bases = BTreeMap::<Date, Option<String>>::new();
     let mut basis_statement = connection
-        .prepare(
-            "SELECT d.day,
+        .prepare(&format!(
+            "{SELECTED_FILE_DAYS}
+             SELECT d.day,
                     CASE WHEN COUNT(*) = COUNT(d.pricing_basis)
                                   AND COUNT(DISTINCT d.pricing_basis) = 1
                          THEN MIN(d.pricing_basis) END
              FROM codex_usage_file_model_days d
-             JOIN codex_usage_files f ON f.path = d.path
-             WHERE f.parser_version = ?1 AND f.accounting_ready = 1
-               AND f.usage_excluded = 0 AND d.day >= ?2 AND d.day <= ?3
-               AND d.complete = 1 AND d.cost_usd IS NOT NULL
+             JOIN selected USING (path, day)
+             WHERE d.complete = 1 AND d.cost_usd IS NOT NULL
              GROUP BY d.day ORDER BY d.day",
-        )
+        ))
         .map_err(|_| ())?;
     for row in basis_statement
         .query_map(
@@ -5877,22 +5903,22 @@ fn read_indexed_usage(
     }
     drop(basis_statement);
     let mut statement = connection
-        .prepare(
-            "SELECT d.day, SUM(d.observed_tokens),
+        .prepare(&format!(
+            "{SELECTED_FILE_DAYS}
+             SELECT d.day, SUM(d.observed_tokens),
                     SUM(d.priced_tokens),
                     SUM(d.cost_usd),
-                    MIN(CASE WHEN f.completion_state IN ('complete', 'deferred')
+                    MIN(CASE WHEN d.completion_state IN ('complete', 'deferred', 'missing')
                                       AND d.complete = 1
                              THEN 1 ELSE 0 END),
                     MAX(d.observed_through),
-                    MAX(d.priced_observed_through)
-             FROM codex_usage_file_days d
-             JOIN codex_usage_files f ON f.path = d.path
-             WHERE f.parser_version = ?1 AND f.accounting_ready = 1
-               AND f.usage_excluded = 0 AND d.day >= ?2 AND d.day <= ?3
+                    MAX(d.priced_observed_through),
+                    MAX(d.completion_state = 'missing')
+             FROM selected d
              GROUP BY d.day ORDER BY d.day",
-        )
+        ))
         .map_err(|_| ())?;
+    let mut incomplete_days = BTreeSet::new();
     let mut rows = statement
         .query_map(
             params![
@@ -5903,6 +5929,9 @@ fn read_indexed_usage(
             |row| {
                 let day = parse_ranking_day(&row.get::<_, String>(0)?)
                     .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                if row.get::<_, bool>(7)? {
+                    incomplete_days.insert(day);
+                }
                 let observed_tokens =
                     from_i64(row.get(1)?).map_err(|_| rusqlite::Error::InvalidQuery)?;
                 let priced_tokens =
@@ -5950,7 +5979,7 @@ fn read_indexed_usage(
             .query_row(
                 "SELECT
                MAX(CASE WHEN completion_state NOT IN (
-                                'complete', 'error', 'deferred', 'deferred-error'
+                                'complete', 'error', 'deferred', 'deferred-error', 'missing'
                               )
                         THEN modified_ns END),
                MAX(CASE WHEN completion_state IN ('error', 'deferred-error')
@@ -5988,7 +6017,6 @@ fn read_indexed_usage(
         )
         .optional()
         .map_err(|_| ())?;
-    let mut incomplete_response_days = BTreeSet::new();
     let mut statement = connection
         .prepare(
             "SELECT response_cursor FROM codex_usage_files WHERE parser_version = ?1
@@ -5999,8 +6027,7 @@ fn read_indexed_usage(
         .query_map([ROLLOUT_PARSER_VERSION], |row| row.get::<_, String>(0))
         .map_err(|_| ())?
     {
-        incomplete_response_days
-            .extend(ResponseCursor::decode(&value.map_err(|_| ())?)?.incomplete_days()?);
+        incomplete_days.extend(ResponseCursor::decode(&value.map_err(|_| ())?)?.incomplete_days()?);
     }
     let top_model_usage = read_top_model_usage(connection, today)?;
     Ok(LocalUsageObservation {
@@ -6014,7 +6041,7 @@ fn read_indexed_usage(
             .chain(latest_pending_modified_hint)
             .max(),
         latest_incomplete_modified_at: parse_modified_at(latest_incomplete_modified_ns)?,
-        incomplete_response_days,
+        incomplete_days,
         scan_scope_known,
     })
 }
@@ -6025,31 +6052,34 @@ pub(crate) fn load_hourly_usage(
 ) -> Result<Vec<crate::usage_history::HourPart>, ()> {
     let manifest = pricing_manifest();
     let mut unknown_models = BTreeMap::new();
-    let mut statement = connection.prepare(
-        "SELECT d.hour,d.model,d.pricing_input_tokens,d.pricing_mode,
+    let mut statement = connection.prepare(&format!(
+        "{SELECTED_FILE_DAYS}
+         SELECT d.hour,d.model,d.pricing_input_tokens,d.pricing_mode,
                 d.input_tokens,d.cached_input_tokens,d.cache_write_input_tokens,d.output_tokens,d.reasoning_output_tokens,d.observed_tokens,d.complete,d.observed_through
-         FROM codex_usage_file_model_hours d JOIN codex_usage_files f ON f.path=d.path
-         WHERE d.day=?1 AND f.parser_version=?2 AND f.accounting_ready=1 AND f.usage_excluded=0"
-    ).map_err(|_| ())?;
+         FROM codex_usage_file_model_hours d JOIN selected USING (path, day)"
+    )).map_err(|_| ())?;
     statement
-        .query_map(params![today.to_string(), ROLLOUT_PARSER_VERSION], |row| {
-            Ok((
-                row.get::<_, u8>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-                row.get::<_, String>(3)?,
-                TokenUsage {
-                    input: row.get(4)?,
-                    cached_input: row.get(5)?,
-                    cache_write_input: row.get(6)?,
-                    output: row.get(7)?,
-                    reasoning_output: row.get(8)?,
-                    total: row.get(9)?,
-                },
-                row.get::<_, bool>(10)?,
-                row.get::<_, String>(11)?,
-            ))
-        })
+        .query_map(
+            params![ROLLOUT_PARSER_VERSION, today.to_string(), today.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, u8>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, String>(3)?,
+                    TokenUsage {
+                        input: row.get(4)?,
+                        cached_input: row.get(5)?,
+                        cache_write_input: row.get(6)?,
+                        output: row.get(7)?,
+                        reasoning_output: row.get(8)?,
+                        total: row.get(9)?,
+                    },
+                    row.get::<_, bool>(10)?,
+                    row.get::<_, String>(11)?,
+                ))
+            },
+        )
         .map_err(|_| ())?
         .map(|row| {
             let (hour, model, pricing_input, mode, usage, complete, observed_at) =
@@ -6099,12 +6129,12 @@ pub(crate) fn load_model_usage_history(
     let manifest = pricing_manifest();
     let mut unknown_models = BTreeMap::new();
     let mut statement = connection
-        .prepare(
-            "SELECT d.day, d.model, SUM(d.observed_tokens)
-         FROM codex_usage_file_model_days d JOIN codex_usage_files f ON f.path = d.path
-         WHERE f.parser_version = ?1 AND f.accounting_ready = 1 AND f.usage_excluded = 0
-           AND d.day >= ?2 AND d.day <= ?3 GROUP BY d.day, d.model",
-        )
+        .prepare(&format!(
+            "{SELECTED_FILE_DAYS}
+             SELECT d.day, d.model, SUM(d.observed_tokens)
+             FROM codex_usage_file_model_days d JOIN selected USING (path, day)
+             GROUP BY d.day, d.model",
+        ))
         .map_err(|_| ())?;
     statement
         .query_map(
@@ -6148,19 +6178,18 @@ pub(crate) fn load_model_usage_history(
 fn read_top_model_usage(connection: &Connection, today: Date) -> Result<Option<TopModelUsage>, ()> {
     let manifest = pricing_manifest();
     let mut statement = connection
-        .prepare(
-            "SELECT d.model, SUM(d.observed_tokens)
-             FROM codex_usage_file_model_days d
-             JOIN codex_usage_files f ON f.path = d.path
-             WHERE f.parser_version = ?1 AND f.accounting_ready = 1
-               AND f.usage_excluded = 0 AND d.day = ?2
+        .prepare(&format!(
+            "{SELECTED_FILE_DAYS}
+             SELECT d.model, SUM(d.observed_tokens)
+             FROM codex_usage_file_model_days d JOIN selected USING (path, day)
              GROUP BY d.model",
-        )
+        ))
         .map_err(|_| ())?;
     let entries = statement
-        .query_map(params![ROLLOUT_PARSER_VERSION, today.to_string()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })
+        .query_map(
+            params![ROLLOUT_PARSER_VERSION, today.to_string(), today.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
         .map_err(|_| ())?
         .map(|row| {
             let (model, observed_tokens) = row.map_err(|_| ())?;
@@ -6200,6 +6229,7 @@ fn load_stored_fast_turns(connection: &Connection) -> Result<BTreeMap<String, Op
 
 fn reconcile_fast_turn_evidence(
     connection: &Connection,
+    home: &Path,
     evidence: &FastTurnEvidence,
 ) -> Result<(), ()> {
     let current = connection
@@ -6221,14 +6251,17 @@ fn reconcile_fast_turn_evidence(
         .cloned()
         .collect::<BTreeSet<_>>();
     let transaction = connection.unchecked_transaction().map_err(|_| ())?;
+    // A trace can invalidate only the rollouts in its own provider home.
+    let prefix = home.join("");
     for turn_id in changed_turn_ids {
         transaction
             .execute(
                 "DELETE FROM codex_usage_files
                  WHERE path IN (
                    SELECT path FROM codex_usage_file_turns WHERE turn_id = ?1
+                     AND substr(path, 1, length(?2)) = ?2
                  )",
-                [turn_id.as_str()],
+                params![turn_id, prefix.to_string_lossy()],
             )
             .map_err(|_| ())?;
         if let Some(model) = evidence.turns.get(&turn_id) {
@@ -6294,7 +6327,7 @@ fn index_local_usage_with_budget(
         .ok()?;
     let fast_turns = match load_fast_turn_evidence(home, detail_cutoff, today) {
         Ok(fresh) => {
-            reconcile_fast_turn_evidence(&connection, &fresh)
+            reconcile_fast_turn_evidence(&connection, home, &fresh)
                 .inspect_err(|_| {
                     failure_capture::database_failure(database_path, "codex-usage-index")
                 })
@@ -6388,7 +6421,17 @@ fn index_local_usage_with_budget(
         trusted_rollout_roots.push(canonical_root);
     }
     if !found_root {
-        return None;
+        let retained = read_indexed_usage(
+            &connection,
+            cutoff,
+            today,
+            UsageScanStatus::Unavailable,
+            false,
+            None,
+        )
+        .inspect_err(|_| failure_capture::database_failure(database_path, "codex-usage-index"))
+        .ok()?;
+        return (!retained.daily.is_empty()).then_some(retained);
     }
     files.sort();
     let stored_files = load_file_summaries(&connection)
@@ -6610,7 +6653,27 @@ fn index_local_usage_with_budget(
             .ok()?;
     }
     if traversal_complete {
-        for missing in stored_files.keys().filter(|path| !present.contains(*path)) {
+        for (missing, file) in stored_files
+            .iter()
+            .filter(|(path, _)| !present.contains(*path))
+        {
+            if file.leaf_session_id.is_some()
+                && file.parser_version == ROLLOUT_PARSER_VERSION
+                && matches!(
+                    file.completion_state,
+                    FileCompletionState::Complete | FileCompletionState::Missing
+                )
+            {
+                if file.completion_state != FileCompletionState::Missing {
+                    connection.execute(
+                        "UPDATE codex_usage_files SET completion_state = 'missing' WHERE path = ?1",
+                        [missing],
+                    ).inspect_err(|error| {
+                        failure_capture::database_failure_with_error(database_path, "codex-usage-index", error)
+                    }).ok()?;
+                }
+                continue;
+            }
             reset_file(&connection, missing)
                 .inspect_err(|_| {
                     failure_capture::database_failure(database_path, "codex-usage-index")
@@ -6742,7 +6805,7 @@ fn index_local_usage_with_budget(
                COALESCE(SUM(CASE WHEN completion_state IN ('error', 'deferred-error')
                                  THEN 1 ELSE 0 END), 0),
                COALESCE(SUM(CASE WHEN completion_state NOT IN (
-                                          'complete', 'error', 'deferred', 'deferred-error'
+                                          'complete', 'error', 'deferred', 'deferred-error', 'missing'
                                         )
                                  THEN 1 ELSE 0 END), 0),
                COALESCE(SUM(CASE WHEN usage_excluded = 1 THEN 1 ELSE 0 END), 0)
@@ -6984,7 +7047,7 @@ fn render_debug_usage_report(
                COALESCE(SUM(CASE WHEN completion_state IN ('deferred', 'deferred-error')
                                  THEN 1 ELSE 0 END), 0),
                COALESCE(SUM(CASE WHEN completion_state NOT IN (
-                                          'complete', 'error', 'deferred', 'deferred-error'
+                                          'complete', 'error', 'deferred', 'deferred-error', 'missing'
                                         )
                                  THEN 1 ELSE 0 END), 0),
                COALESCE(SUM(CASE WHEN completion_state IN ('error', 'deferred-error')
@@ -7928,6 +7991,121 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_restores_complete_coverage_after_the_rollouts_return_unchanged() {
+        let first = TempUsage::new();
+        let second = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        crate::database::prepare(&first.database).unwrap();
+        fs::write(
+            &first.rollout,
+            jsonl([
+                session_meta_line("2026-08-06T10:00:00Z", "retained", None, false),
+                token_count_line("2026-08-06T10:01:00Z", 120, 120),
+            ]),
+        )
+        .unwrap();
+        let scan = |source: &TempUsage| {
+            let local = index_local_usage_at(&first.database, &source.root, now).unwrap();
+            assert_eq!(local.daily[&now.date()].observed_tokens, 120);
+            local.period_scan_status(now.date(), 1)
+        };
+        assert_eq!(scan(&first), UsageScanStatus::Complete);
+        assert_eq!(scan(&second), UsageScanStatus::Unavailable);
+        crate::database::prepare(&first.database).unwrap();
+        assert_eq!(scan(&first), UsageScanStatus::Complete);
+        fs::remove_dir(second.root.join("sessions")).unwrap();
+        assert_eq!(scan(&second), UsageScanStatus::Unavailable);
+        assert_eq!(scan(&first), UsageScanStatus::Complete);
+    }
+
+    #[test]
+    fn reconnect_counts_each_retained_session_day_once_across_provider_homes() {
+        let first = TempUsage::new();
+        let second = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T23:59:00Z", &Rfc3339).unwrap();
+        let rollout = |id, tokens| {
+            jsonl([
+                session_meta_line("2026-08-06T10:00:00Z", id, None, false),
+                json!({"timestamp":"2026-08-06T10:00:01Z","type":"turn_context","payload":{"model":"gpt-5.6-sol"}}),
+                token_count_line("2026-08-06T10:01:00Z", tokens, tokens),
+            ])
+        };
+        fs::write(&first.rollout, rollout("shared", 100)).unwrap();
+        fs::write(&second.rollout, rollout("distinct", 40)).unwrap();
+        let scan = |source: &TempUsage, at| {
+            index_local_usage_at(&first.database, &source.root, at).unwrap()
+        };
+        assert_eq!(scan(&first, now).daily[&now.date()].observed_tokens, 100);
+        let switched = scan(&second, now);
+        assert!(matches!(
+            project_usage_periods(None, Some(&switched), now).today,
+            UsageTotal::Current {
+                observed_tokens: 140,
+                coverage: UsageCoverage::Partial,
+                ..
+            }
+        ));
+        fs::copy(&first.rollout, second.root.join("sessions/copy.jsonl")).unwrap();
+        for home in [&second, &first, &second] {
+            let local = scan(home, now);
+            assert_eq!(local.daily[&now.date()].observed_tokens, 140);
+            assert_eq!(local.top_model_usage.unwrap().observed_tokens, 140);
+            let connection = Connection::open(&first.database).unwrap();
+            let hours = load_hourly_usage(&connection, now.date()).unwrap();
+            assert_eq!(hours.iter().map(|hour| hour.tokens).sum::<u64>(), 140);
+            let models = load_model_usage_history(&connection, now.date()).unwrap();
+            assert_eq!(models.iter().map(|model| model.tokens).sum::<u64>(), 140);
+        }
+        let retained = scan(&first, now + Duration::days(59));
+        assert_eq!(retained.daily[&now.date()].observed_tokens, 140);
+        let expired = scan(&second, now + Duration::days(60));
+        assert!(!expired.daily.contains_key(&now.date()));
+    }
+
+    #[test]
+    fn reconnect_keeps_the_largest_known_account_day_without_adding_overlapping_history() {
+        let fixture = TempUsage::new();
+        let before = OffsetDateTime::parse("2026-08-06T23:59:00Z", &Rfc3339).unwrap();
+        let after = before + Duration::minutes(2);
+        let refresh = |at, tokens| {
+            let observation = AccountUsageObservation {
+                daily_tokens: BTreeMap::from([(before.date(), tokens)]),
+            };
+            store_cached_account_usage(Some(&fixture.database), &observation, at).unwrap();
+        };
+        refresh(before, 340);
+        refresh(after, 120);
+        refresh(after, 120);
+        let history = || {
+            load_daily_usage_history(
+                &Connection::open(&fixture.database).unwrap(),
+                after,
+                after.date(),
+                60,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            history()[&before.date()],
+            UsageTotal::Current {
+                observed_tokens: 340,
+                coverage: UsageCoverage::Partial,
+                ref observed_at,
+                ..
+            } if observed_at == "2026-08-06T23:59:00Z"
+        ));
+        refresh(after + Duration::minutes(1), 400);
+        assert!(matches!(
+            history()[&before.date()],
+            UsageTotal::Current {
+                observed_tokens: 400,
+                coverage: UsageCoverage::Complete,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn sqlite_account_usage_cache_merges_sparse_and_empty_refreshes_by_day() {
         let fixture = TempUsage::new();
         let observed_at = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
@@ -7954,16 +8132,10 @@ mod tests {
         store_cached_account_usage(Some(&fixture.database), &sparse, sparse_observed_at).unwrap();
 
         let cached = load_cached_account_usage(Some(&fixture.database)).unwrap();
-        assert_eq!(
-            cached.observation.daily_tokens,
-            BTreeMap::from([(previous_day, 120), (observed_at.date(), 0)])
-        );
+        assert_eq!(cached.observation, observation);
         assert_eq!(
             cached.observed_at_by_day,
-            BTreeMap::from([
-                (previous_day, observed_at),
-                (observed_at.date(), sparse_observed_at),
-            ])
+            observation.observed_at_by_day(observed_at)
         );
         assert_eq!(cached.observed_at, sparse_observed_at);
 
@@ -7989,16 +8161,10 @@ mod tests {
             },
             fallback_observed_at,
         );
-        assert_eq!(
-            write_failure_fallback.observation.daily_tokens,
-            BTreeMap::from([(previous_day, 120), (observed_at.date(), 5)])
-        );
+        assert_eq!(write_failure_fallback.observation, observation);
         assert_eq!(
             write_failure_fallback.observed_at_by_day,
-            BTreeMap::from([
-                (previous_day, observed_at),
-                (observed_at.date(), fallback_observed_at),
-            ])
+            observation.observed_at_by_day(observed_at)
         );
 
         store_cached_account_usage(
@@ -10426,6 +10592,42 @@ mod tests {
 
         let second = index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
         assert_eq!(second.daily[&now.date()].observed_tokens, 200);
+    }
+
+    #[test]
+    fn reconnect_resolves_a_copied_parent_in_the_current_home_only() {
+        let first = TempUsage::new();
+        let second = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        fs::write(
+            &first.rollout,
+            parent_snapshot_rollout("parent", 1_000, 1_200),
+        )
+        .unwrap();
+        run_usage_passes(&first, now, 1);
+        fs::copy(&first.rollout, &second.rollout).unwrap();
+        fs::write(
+            second.root.join("sessions/child.jsonl"),
+            copied_child_rollout("child", "parent", 1_100),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            index_local_usage_at(&first.database, &second.root, now).unwrap();
+        }
+        let daily = load_daily_usage_history(
+            &Connection::open(&first.database).unwrap(),
+            now,
+            now.date(),
+            1,
+        )
+        .unwrap();
+        assert!(matches!(
+            daily[&now.date()],
+            UsageTotal::Current {
+                observed_tokens: 1_300,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -14444,7 +14646,7 @@ mod tests {
         let today = Date::from_calendar_date(2026, Month::August, 9).unwrap();
         let evidence = load_fast_turn_evidence(&fixture.root, cutoff, today).unwrap();
         let connection = Connection::open(&fixture.database).unwrap();
-        reconcile_fast_turn_evidence(&connection, &evidence).unwrap();
+        reconcile_fast_turn_evidence(&connection, &fixture.root, &evidence).unwrap();
 
         let retained = connection
             .prepare("SELECT path FROM codex_usage_files ORDER BY path")
@@ -14626,6 +14828,44 @@ mod tests {
                 .unwrap(),
             220_000
         );
+    }
+
+    #[test]
+    fn reconnect_keeps_priced_usage_when_another_codex_home_has_no_fast_trace() {
+        let first = TempUsage::new();
+        let second = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-09T12:00:00Z", &Rfc3339).unwrap();
+        fs::write(
+            &first.rollout,
+            turn_rollout("turn-fast", "gpt-5.6-sol", 110_000).replacen(
+                r#""cli_version""#,
+                r#""id":"source-a","cli_version""#,
+                1,
+            ),
+        )
+        .unwrap();
+        let trace = Connection::open(first.root.join("logs_2.sqlite")).unwrap();
+        trace
+            .execute_batch(
+                "CREATE TABLE logs(ts INTEGER NOT NULL, feedback_log_body TEXT NOT NULL);",
+            )
+            .unwrap();
+        trace.execute(
+            "INSERT INTO logs(ts, feedback_log_body) VALUES(?1, ?2)",
+            params![
+                now.unix_timestamp(),
+                r#"turn.id=turn-fast websocket request: {"type":"response.create","service_tier":"priority"}"#,
+            ],
+        ).unwrap();
+        drop(trace);
+        let initial = run_usage_passes(&first, now, 1);
+        let price = initial.daily[&now.date()].api_equivalent_cost_usd.unwrap();
+        for home in [&second, &first] {
+            let local = index_local_usage_at(&first.database, &home.root, now).unwrap();
+            let usage = &local.daily[&now.date()];
+            assert_eq!(usage.observed_tokens, 110_000);
+            assert_eq!(usage.api_equivalent_cost_usd, Some(price));
+        }
     }
 
     #[test]

@@ -13,6 +13,16 @@ const providers = [
 ] as const;
 
 describe("onboarding screen", () => {
+  test("explains how to keep access before creating a Profile", () => {
+    const markup = renderToStaticMarkup(<OnboardingScreen initialStep="profile" />);
+
+    expect(markup).toContain("Settings → Profile");
+    expect(markup).toContain("Save your TouchGrass ID and Recovery Key");
+    expect(markup).toContain(
+      "If you lose the key and all trusted Macs, you cannot recover this Profile.",
+    );
+  });
+
   test("shows the installed version from the onboarding snapshot", async () => {
     const delivery = createBootstrapDelivery(
       createTauriBootstrapAdapter({

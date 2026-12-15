@@ -98,13 +98,13 @@ describe("settings screen", () => {
     expect(markup).not.toContain("#TG-7K4P9D");
     expect(markup).not.toContain("Profile security");
     expect(markup).toMatch(/<h2[^>]*>Recovery<\/h2>/);
-    expect(markup).toContain("Manage recovery for this Profile.");
+    expect(markup).toContain("Save your TouchGrass ID and Recovery Key");
     expect(markup).toContain("Recovery Key unavailable");
     expect(markup).not.toContain("Stored in this Mac’s Keychain.");
     expect(markup).not.toContain("local macOS Keychain");
     expect(markup).not.toContain('type="password"');
     expect(markup).not.toContain('data-slot="masked-recovery-key"');
-    expect(markup).toContain("Recover from another Mac");
+    expect(markup).toContain("Add this Mac or recover a Profile");
     expect(markup).toMatch(
       /<button[^>]*data-variant="primary"[^>]*disabled=""[^>]*>Enter Recovery Key…<\/button>/,
     );

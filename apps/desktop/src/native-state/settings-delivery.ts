@@ -4,6 +4,7 @@ import {
   type CodingProvider,
   type SettingsSection,
   type SettingsState,
+  type TrustedMac,
 } from "@touchgrass/contracts";
 
 import type { ProfileRecoveryCredentials } from "@/components/dialogs/recovery-dialog";
@@ -13,6 +14,7 @@ type SettingsPortFaultCode =
   | "launch-at-login-unavailable"
   | "login-items-settings-unavailable"
   | "navigation-stream-unavailable"
+  | "profile-macs-unavailable"
   | "profile-recovery-unavailable"
   | "provider-setting-unavailable"
   | "recovery-clear-stream-unavailable"
@@ -27,9 +29,12 @@ type SettingsPortOutcome<Value> =
 
 type SettingsPort = {
   hide: () => Promise<SettingsPortOutcome<void>>;
+  listProfileMacs: () => Promise<SettingsPortOutcome<readonly TrustedMac[]>>;
   openLoginItemsSettings: () => Promise<SettingsPortOutcome<void>>;
   read: () => Promise<SettingsPortOutcome<unknown>>;
   recoverProfile: (credentials: ProfileRecoveryCredentials) => Promise<SettingsPortOutcome<void>>;
+  replaceRecoveryKey: () => Promise<SettingsPortOutcome<unknown>>;
+  revokeProfileMac: (generation: number) => Promise<SettingsPortOutcome<unknown>>;
   revealRecoveryKey: () => Promise<SettingsPortOutcome<string>>;
   selectSection: (section: SettingsSection) => Promise<SettingsPortOutcome<void>>;
   setLaunchAtLogin: (enabled: boolean) => Promise<SettingsPortOutcome<unknown>>;
@@ -46,6 +51,7 @@ type SettingsPort = {
 
 type SettingsDeliverySnapshot = {
   phase: "degraded" | "loading" | "ready";
+  profileMacs: readonly TrustedMac[] | null | undefined;
   recoveryFailed: boolean;
   recoveryKey: string | null;
   revealingRecoveryKey: boolean;
@@ -58,6 +64,7 @@ function createSettingsDelivery(port: SettingsPort) {
   let activationRevision = 0;
   let current: SettingsDeliverySnapshot = {
     phase: "loading",
+    profileMacs: undefined,
     recoveryFailed: false,
     recoveryKey: null,
     revealingRecoveryKey: false,
@@ -68,6 +75,8 @@ function createSettingsDelivery(port: SettingsPort) {
   let readInFlight: Promise<void> | null = null;
   let recoveryClearAvailable = false;
   let recoveryInFlight: Promise<boolean> | null = null;
+  let macListRevision = 0;
+  let changingKey = false;
   let revealInFlight: Promise<boolean> | null = null;
   let recoveryRevision = 0;
   let saveInFlight: Promise<boolean> | null = null;
@@ -95,6 +104,32 @@ function createSettingsDelivery(port: SettingsPort) {
         revealingRecoveryKey: false,
       });
     }
+  };
+
+  const refreshMacs = async () => {
+    const revision = ++macListRevision;
+    if (current.snapshot?.section !== "profile" || current.snapshot.profileProvisioning !== "ready")
+      return;
+    if (!(await sectionSelection) || revision !== macListRevision) return;
+    const outcome = await port.listProfileMacs();
+    if (revision !== macListRevision) return;
+    const profileMacs = outcome.ok ? outcome.value : null;
+    const thisMac = profileMacs?.find((mac) => mac.current);
+    if (thisMac && !thisMac.hasCurrentKey) clearRecoveryKey();
+    if (thisMac?.hasCurrentKey && !changingKey) {
+      // Listing Macs can restore a key after an interrupted replacement.
+      const state = await port.read();
+      if (revision !== macListRevision) return;
+      const parsed = state.ok && settingsStateSchema.safeParse(state.value);
+      if (parsed && parsed.success && parsed.data.touchGrassId === current.snapshot.touchGrassId) {
+        const recoveryKeySuffix = recoveryClearAvailable ? parsed.data.recoveryKeySuffix : null;
+        if (recoveryKeySuffix !== current.snapshot.recoveryKeySuffix) {
+          clearRecoveryKey();
+          publish({ ...current, snapshot: { ...current.snapshot, recoveryKeySuffix } });
+        }
+      }
+    }
+    publish({ ...current, profileMacs });
   };
 
   const accept = (
@@ -134,11 +169,14 @@ function createSettingsDelivery(port: SettingsPort) {
       snapshot.profileProvisioning === "ready"
         ? [snapshot.touchGrassId, snapshot.recoveryKeySuffix].join(":")
         : null;
-    if (current.snapshot !== null && previousRecoveryContext !== nextRecoveryContext) {
+    const profileChanged = previousRecoveryContext !== nextRecoveryContext;
+    if (current.snapshot !== null && profileChanged) {
+      macListRevision += 1;
       clearRecoveryKey();
     }
     publish({
       phase: "ready",
+      profileMacs: profileChanged ? undefined : current.profileMacs,
       recoveryFailed: current.recoveryFailed,
       recoveryKey: current.recoveryKey,
       revealingRecoveryKey: current.revealingRecoveryKey,
@@ -161,6 +199,7 @@ function createSettingsDelivery(port: SettingsPort) {
   };
 
   const read = () => {
+    if (recoveryInFlight !== null) return recoveryInFlight.then(() => undefined);
     if (readInFlight !== null) return readInFlight;
     const observedProviderRevision = providerConfirmationRevision;
     readInFlight = (async () => {
@@ -169,11 +208,27 @@ function createSettingsDelivery(port: SettingsPort) {
         publish({ ...current, phase: "degraded", savingLaunchAtLogin: false });
         return;
       }
-      accept(outcome.value, false, observedProviderRevision);
+      if (accept(outcome.value, false, observedProviderRevision)) void refreshMacs();
     })().finally(() => {
       readInFlight = null;
     });
     return readInFlight;
+  };
+
+  const changeKey = async (command: () => Promise<SettingsPortOutcome<unknown>>) => {
+    if (changingKey || recoveryInFlight !== null || current.snapshot?.section !== "profile")
+      return false;
+    changingKey = true;
+    macListRevision += 1;
+    clearRecoveryKey();
+    try {
+      const outcome = await command();
+      if (!outcome.ok || !accept(outcome.value)) return false;
+      await refreshMacs();
+      return true;
+    } finally {
+      changingKey = false;
+    }
   };
 
   const receiveNavigation = (payload: unknown) => {
@@ -182,6 +237,7 @@ function createSettingsDelivery(port: SettingsPort) {
     sectionRevision += 1;
     selectedSection = request.data.section;
     if (request.data.section !== "profile") {
+      macListRevision += 1;
       clearRecoveryKey();
     }
     sectionSelection = Promise.resolve(true);
@@ -222,12 +278,24 @@ function createSettingsDelivery(port: SettingsPort) {
         if (revision === activationRevision) {
           activationRevision += 1;
           recoveryClearAvailable = false;
+          macListRevision += 1;
           clearRecoveryKey();
         }
         stopSubscriptions();
       };
     },
     getSnapshot: () => current,
+    refreshMacs() {
+      clearRecoveryKey();
+      return refreshMacs();
+    },
+    forgetMac(generation: number) {
+      if (!current.profileMacs?.some((mac) => mac.generation === generation && !mac.current)) {
+        return Promise.resolve(false);
+      }
+      return changeKey(() => port.revokeProfileMac(generation));
+    },
+    replaceRecoveryKey: () => changeKey(port.replaceRecoveryKey),
     hide: async () => {
       clearRecoveryKey();
       await port.hide();
@@ -238,26 +306,38 @@ function createSettingsDelivery(port: SettingsPort) {
     },
     read,
     recoverProfile(credentials: ProfileRecoveryCredentials) {
+      if (changingKey) return Promise.resolve(false);
       if (recoveryInFlight !== null) return recoveryInFlight;
       clearRecoveryKey();
       publish({ ...current, recoveryFailed: false });
       recoveryInFlight = (async () => {
+        await Promise.all([readInFlight, displayNameSaveInFlight, saveInFlight]);
         const recovered = await port.recoverProfile(credentials);
         if (!recovered.ok) {
           publish({ ...current, phase: "degraded", recoveryFailed: true });
           return false;
         }
+        macListRevision += 1;
         const state = await port.read();
-        const accepted = state.ok && accept(state.value);
-        if (!accepted) publish({ ...current, recoveryFailed: true });
-        return accepted;
+        if (state.ok && accept(state.value)) {
+          void refreshMacs();
+        } else {
+          // The key was consumed. Do not display the previous Profile or ask for another attempt.
+          publish({ ...current, phase: "degraded", profileMacs: undefined, snapshot: null });
+        }
+        return true;
       })().finally(() => {
         recoveryInFlight = null;
       });
       return recoveryInFlight;
     },
     revealRecoveryKey() {
-      if (!recoveryClearAvailable) return Promise.resolve(false);
+      if (
+        !recoveryClearAvailable ||
+        changingKey ||
+        current.profileMacs?.some((mac) => mac.current && !mac.hasCurrentKey)
+      )
+        return Promise.resolve(false);
       if (revealInFlight !== null) return revealInFlight;
       const revision = ++recoveryRevision;
       publish({ ...current, revealingRecoveryKey: true });
@@ -293,6 +373,7 @@ function createSettingsDelivery(port: SettingsPort) {
         return;
       }
       publish({ ...current, snapshot: { ...current.snapshot, section } });
+      void refreshMacs();
     },
     setLaunchAtLogin(enabled: boolean) {
       if (saveInFlight !== null) return saveInFlight;

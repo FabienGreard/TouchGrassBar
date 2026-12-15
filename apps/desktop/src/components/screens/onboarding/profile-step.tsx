@@ -1,6 +1,7 @@
 import { ProfileCard } from "@touchgrass/ui";
 
 import { DisplayNameInput } from "@/components/display-name-input";
+import { RecoveryInstructions } from "@/components/recovery-instructions";
 
 function ProfileStep({
   displayName,
@@ -37,6 +38,10 @@ function ProfileStep({
           Other people can see your Display Name, TouchGrass ID, and daily scores on the
           Doomerboard. They cannot see your prompts, conversations, credentials, logs, or files.
         </small>
+      </div>
+      <div className="grid gap-1 border-t border-sheet-line px-1 pt-3">
+        <strong className="text-[11px]">After setup, open Settings → Profile</strong>
+        <RecoveryInstructions />
       </div>
     </div>
   );

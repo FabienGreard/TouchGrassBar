@@ -66,7 +66,7 @@ An Astro and Tailwind CSS static marketing and distribution site. It has no auth
 Convex owns public Tokenmaxxer Profiles, Active Mac authority, revisioned Usage Buckets, server-derived daily usage, materialized scores, My Tokenmaxxers, and Doomerboard projections. Better Auth owns generated-credential hashing and sessions.
 
 The backend rejects raw provider material. Usage synchronization accepts
-validated cumulative daily snapshots from the current Active Mac. A separate
+validated cumulative daily snapshots from each Active Mac. A separate
 submission endpoint accepts bounded Failure Reports under an enrolled
 device's report credential. Only internal support queries can read these
 reports. Convex calculates all daily totals, combined scores, ranks, and
@@ -147,7 +147,7 @@ The usage chart defaults to Combined and Today. Today uses recorded hourly bucke
 
 Codex index version 11 stores independent response checkpoints and the dates of known response gaps. Parser version 25 counts each response once, including compaction, and does not repeat previous cumulative usage when a task resumes. It records accepted hourly and daily tokens in the same transaction. A smaller account bucket cannot erase validated local usage; source selection follows ADR 0016. Replay, file replacement, and fork re-accounting replace both projections. The index removes hour detail after its UTC day ends. Claude hour detail uses the existing deduplicated messages. Both adapters use the current pricing catalog. A chart does not distribute a provider-reported daily total over hours. Missing hours become zero only after a complete scan reconciles hourly and daily tokens. When the sums differ, the UI identifies the local hourly detail. The shared chart and controls also serve the landing page; synthetic records are confined to its demo and browser fixtures.
 
-Each aggregate update and Pending Usage Snapshot upsert commits in one SQLite transaction. The outbox contains one latest cumulative revision per Active Mac generation, provider, and Ranking Day; uploads are bounded and idempotent, and acknowledged revisions alone leave the queue. Active Mac transfer permanently abandons the previous generation's pending rows without deleting local history.
+Each aggregate update and Pending Usage Snapshot upsert commits in one SQLite transaction. The outbox contains one latest cumulative revision per Active Mac generation, provider, and Ranking Day; uploads are bounded and idempotent, and acknowledged revisions alone leave the queue. Adding a Mac preserves each existing queue. The server rejects uploads from a revoked generation. See [ADR 0022](adr/0022-connect-and-forget-macs.md).
 
 SQLite and IPC schemas use explicit forward-only versions. One database coordinator inspects the complete SQLite format without a write, rejects an unknown or newer format, creates and verifies one durable backup, runs registered module migrations in a deterministic order, and checks structural and domain invariants. It issues an opaque Ready token only after every check succeeds. Native persistence, provider work, synchronization, and update checks require that token. An open or migration failure stops those operations and never deletes, resets, or partly accepts the database. Every official release keeps one sanitized database fixture. The release gate upgrades and reopens every fixture with the exact candidate code and records the result in release evidence. [ADR 0017](adr/0017-coordinate-forward-sqlite-compatibility.md) records this contract.
 

@@ -1,4 +1,4 @@
-import type { GenericId } from "convex/values";
+import type { Doc } from "../_generated/dataModel";
 
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { rejectAuthority } from "./authority";
@@ -9,7 +9,27 @@ const INITIAL_ACTIVE_MAC_GENERATION = 1;
 
 export type AuthUserReference = {
   id: string;
+  sessionId?: string;
 };
+
+// Limit the work in a single transaction that revokes every Mac.
+export const MAX_TRUSTED_MACS = 64;
+
+export async function trustedDevices(ctx: QueryCtx | MutationCtx, profile: Doc<"tokenmaxxers">) {
+  if (!profile.activeDeviceId) return [];
+  const devices = await Promise.all(
+    [profile.activeDeviceId, ...(profile.linkedDeviceIds ?? [])].map((id) => ctx.db.get(id)),
+  );
+  return devices.filter(
+    (device): device is Doc<"devices"> =>
+      !!device && device.tokenmaxxerId === profile._id && device.revokedAt === undefined,
+  );
+}
+
+function deviceSession(profile: Doc<"tokenmaxxers">, device: Doc<"devices">) {
+  if (device._id !== profile.activeDeviceId) return device.linkedSessionId;
+  return device.generation === profile.authSessionGeneration ? profile.activeAuthSessionId : null;
+}
 
 export async function profileSessionIsAuthorized(
   ctx: QueryCtx | MutationCtx,
@@ -23,20 +43,18 @@ export async function profileSessionIsAuthorized(
   if (!tokenmaxxer) {
     return true;
   }
-  if (tokenmaxxer.activeAuthSessionId !== sessionId || !tokenmaxxer.activeDeviceId) {
-    return false;
-  }
   if (tokenmaxxer.recoveryAttemptId) {
     const recoveryAttempt = await ctx.db.get(tokenmaxxer.recoveryAttemptId);
-    if (recoveryAttempt?.status === "committed" && recoveryAttempt.authFinalizedAt === undefined) {
+    if (
+      recoveryAttempt?.status === "committed" &&
+      recoveryAttempt.mode !== "add" &&
+      recoveryAttempt.authFinalizedAt === undefined
+    ) {
       return false;
     }
   }
-  const activeDevice = await ctx.db.get(tokenmaxxer.activeDeviceId);
-  return (
-    activeDevice?.tokenmaxxerId === tokenmaxxer._id &&
-    activeDevice.revokedAt === undefined &&
-    activeDevice.generation === tokenmaxxer.authSessionGeneration
+  return (await trustedDevices(ctx, tokenmaxxer)).some(
+    (device) => deviceSession(tokenmaxxer, device) === sessionId,
   );
 }
 
@@ -67,7 +85,11 @@ export async function tokenmaxxerForAuthUser(
     .unique();
   if (tokenmaxxer?.recoveryAttemptId) {
     const recoveryAttempt = await ctx.db.get(tokenmaxxer.recoveryAttemptId);
-    if (recoveryAttempt?.status === "committed" && recoveryAttempt.authFinalizedAt === undefined) {
+    if (
+      recoveryAttempt?.status === "committed" &&
+      recoveryAttempt.mode !== "add" &&
+      recoveryAttempt.authFinalizedAt === undefined
+    ) {
       return rejectAuthority();
     }
   }
@@ -113,15 +135,13 @@ export async function ensureTokenmaxxer(
 
 export async function claimActiveDevice(
   ctx: MutationCtx,
-  tokenmaxxerId: GenericId<"tokenmaxxers">,
+  tokenmaxxer: Doc<"tokenmaxxers">,
   installationCredential: string,
+  sessionId: string,
 ) {
+  const tokenmaxxerId = tokenmaxxer._id;
   const installationCredentialDigestValue =
     await installationCredentialDigest(installationCredential);
-  const tokenmaxxer = await ctx.db.get(tokenmaxxerId);
-  if (!tokenmaxxer) {
-    return rejectAuthority();
-  }
 
   if (!tokenmaxxer.activeDeviceId) {
     const deviceId = await ctx.db.insert("devices", {
@@ -132,18 +152,21 @@ export async function claimActiveDevice(
       tokenmaxxerId,
       usageBackfillCompletedAt: null,
     });
-    await ctx.db.patch(tokenmaxxerId, { activeDeviceId: deviceId });
+    await ctx.db.patch(tokenmaxxerId, {
+      activeDeviceId: deviceId,
+      activeAuthSessionId: sessionId,
+      authSessionGeneration: INITIAL_ACTIVE_MAC_GENERATION,
+    });
     const device = await ctx.db.get(deviceId);
     if (!device) return rejectAuthority();
     return device;
   }
 
-  const device = await ctx.db.get(tokenmaxxer.activeDeviceId);
-  if (!device || device.tokenmaxxerId !== tokenmaxxerId || device.revokedAt !== undefined) {
-    return rejectAuthority();
-  }
-
+  const device = (await trustedDevices(ctx, tokenmaxxer)).find(
+    (candidate) => deviceSession(tokenmaxxer, candidate) === sessionId,
+  );
   if (
+    !device ||
     !Number.isSafeInteger(device.generation) ||
     device.generation < INITIAL_ACTIVE_MAC_GENERATION ||
     device.installationCredentialDigest !== installationCredentialDigestValue
@@ -172,12 +195,12 @@ export async function requireActiveDevice(
   if (!tokenmaxxer?.activeDeviceId) {
     return rejectAuthority();
   }
-  const device = await ctx.db.get(tokenmaxxer.activeDeviceId);
+  const device = (await trustedDevices(ctx, tokenmaxxer)).find(
+    (candidate) => candidate.generation === activeMacGeneration,
+  );
   if (
     !device ||
-    device.tokenmaxxerId !== tokenmaxxer._id ||
-    device.revokedAt !== undefined ||
-    device.generation !== activeMacGeneration ||
+    deviceSession(tokenmaxxer, device) !== authUser.sessionId ||
     device.installationCredentialDigest !== installationCredentialDigestValue
   ) {
     return rejectAuthority();

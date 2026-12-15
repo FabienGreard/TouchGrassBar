@@ -14,6 +14,12 @@ Requires an Apple silicon Mac running macOS 15 or later.
 
 [![Drag TouchGrassBar into the Applications folder to install it.](https://touchgrassbar.com/og.jpg)](https://github.com/FabienGreard/TouchGrassBar/releases/latest)
 
+## Use the same Profile on your Macs
+
+Open **Settings → Profile** and save your TouchGrass ID and Recovery Key in a password manager. On another Mac, select **I have a Profile** during setup. Enter the key and select **Add this Mac**. Your Macs can now send usage to the same Doomerboard score.
+
+To disconnect a lost Mac, open **Settings → Profile → Connected Macs** on a trusted Mac and select **Forget Mac**. Save the new Recovery Key each time you add or forget a Mac. See [Profile and recovery](docs/product.md#profile-and-recovery) if you lose the key or replace all your Macs.
+
 ## Workspace
 
 - `apps/desktop` — Tauri, React, Vite, and Tailwind CSS

@@ -6,6 +6,7 @@ import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { internalMutation } from "../_generated/server";
 import { installationCredentialDigest } from "../model/profile";
+import type { MacCredential } from "./trustedMacs";
 import { TOUCH_GRASS_ID_ALPHABET, validTouchGrassId } from "../model/touchGrassId";
 
 const PREPARATION_LIFETIME_MS = 120_000;
@@ -44,12 +45,27 @@ type RecoveryCommitResult = {
   activeMacActivatedAt: number;
   activeMacGeneration: number;
   authFinalized: boolean;
+  preserveSessions: boolean;
   displayName: string;
   touchGrassId: string;
 };
 
 export type TouchGrassPolicyPort = {
+  authorizeMac: (
+    args: MacCredential & { sessionId: string; authSubject: string },
+  ) => Promise<boolean>;
+  replaceKey: (
+    args: MacCredential & { newDigest: string; passwordHash: string; revokeGeneration?: number },
+  ) => Promise<boolean>;
+  macAccess: (args: MacCredential) => Promise<{
+    authSubject: string;
+    digest: string | null;
+    macs: { generation: number; activatedAt: number; current: boolean }[];
+  } | null>;
+  findRecoveryId: (args: { digest: string }) => Promise<string | null>;
+  rememberVerifiedKey: (args: { authSubject: string; digest: string }) => Promise<boolean>;
   authorizeProfileSession: (args: {
+    digest: string;
     activeMacGeneration: number;
     authSubject: string;
     sessionId: string;
@@ -64,6 +80,7 @@ export type TouchGrassPolicyPort = {
     attemptDigest: string;
     authSubject: string;
     currentRecoveryKeyIsValid: boolean;
+    currentRecoveryKeyDigest: string;
     installationCredentialDigest: string;
     replacementRecoveryKeyDigest: string;
     replacementReusesCurrentKey: boolean;
@@ -96,6 +113,7 @@ export type TouchGrassPolicyPort = {
   limitProfilePreparation: (args: { ipKey: string }) => Promise<boolean>;
   requestIpAddress: () => Promise<string | null>;
   prepareRecoveryAttempt: (args: {
+    mode: "add" | "recover";
     attemptDigest: string;
     authSubject: string;
     touchGrassId: string;
@@ -379,10 +397,120 @@ async function failedCredentialKeys(
   return { ipKey, touchGrassIdKey };
 }
 
+async function checkMac(policy: TouchGrassPolicyPort, secret: string, body: unknown) {
+  const touchGrassId = boundedStringField(body, "touchGrassId", 9);
+  const credential = boundedStringField(body, "installationCredential", 52);
+  const keys = await failedCredentialKeys(secret, await requestIpAddress(policy), touchGrassId);
+  const reservationId = await policy.reserveCredentialAttempt(keys).catch(() => null);
+  if (!reservationId) rejectRateLimitedCredential();
+  const proof =
+    touchGrassId &&
+    validTouchGrassId(touchGrassId) &&
+    credential &&
+    INSTALLATION_CREDENTIAL_PATTERN.test(credential)
+      ? {
+          touchGrassId,
+          installationCredentialDigest: await installationCredentialDigest(credential),
+        }
+      : null;
+  const access = proof ? await policy.macAccess(proof) : null;
+  const complete = await policy.finalizeCredentialAttempt({
+    reservationId,
+    outcome: access ? "success" : "failure",
+  });
+  if (!complete) rejectRateLimitedCredential();
+  if (!proof || !access) return rejectRecoveryCredential();
+  return { proof, access };
+}
+
 export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin {
   return {
     id: "touchgrass-signup",
     endpoints: {
+      refreshMacSession: createAuthEndpoint(
+        "/touchgrass/mac/session",
+        { method: "POST" },
+        async (ctx) => {
+          const { access, proof } = await checkMac(policy, ctx.context.secret, ctx.body);
+          const session = await ctx.context.internalAdapter.createSession(access.authSubject);
+          if (
+            !(await policy.authorizeMac({
+              ...proof,
+              authSubject: access.authSubject,
+              sessionId: session.id,
+            }))
+          ) {
+            await ctx.context.internalAdapter.deleteSession(session.token);
+            return rejectRecoveryCredential();
+          }
+          return ctx.json({ token: session.token });
+        },
+      ),
+      replaceMacKey: createAuthEndpoint(
+        "/touchgrass/mac/replace-key",
+        { method: "POST" },
+        async (ctx) => {
+          const { proof } = await checkMac(policy, ctx.context.secret, ctx.body);
+          const newKey = boundedStringField(ctx.body, "newRecoveryKey", 48);
+          const generation: unknown = ctx.body.revokeGeneration;
+          if (
+            !newKey ||
+            !RECOVERY_KEY_PATTERN.test(newKey) ||
+            (generation !== undefined &&
+              (typeof generation !== "number" ||
+                !Number.isSafeInteger(generation) ||
+                generation < 1))
+          ) {
+            return rejectRecoveryCredential();
+          }
+          const ok = await policy.replaceKey({
+            ...proof,
+            newDigest: await sha256Digest(newKey),
+            passwordHash: await ctx.context.password.hash(newKey),
+            ...(generation === undefined ? {} : { revokeGeneration: generation }),
+          });
+          if (!ok) return rejectRecoveryCredential();
+          return ctx.json({ ok: true });
+        },
+      ),
+      listTrustedMacs: createAuthEndpoint(
+        "/touchgrass/mac/list",
+        { method: "POST" },
+        async (ctx) => {
+          const { access } = await checkMac(policy, ctx.context.secret, ctx.body);
+          const key = boundedStringField(ctx.body, "recoveryKey", 48);
+          const digest = key && RECOVERY_KEY_PATTERN.test(key) ? await sha256Digest(key) : null;
+          let hasCurrentKey = !!digest && access.digest === digest;
+          if (access.digest === null && digest && key) {
+            const account = recoveryCredentialAccount(
+              await ctx.context.adapter.findOne({
+                model: "account",
+                where: [
+                  { field: "userId", value: access.authSubject },
+                  { field: "providerId", value: "credential" },
+                ],
+              }),
+            );
+            if (
+              account &&
+              (await ctx.context.password.verify({ hash: account.password, password: key }))
+            ) {
+              hasCurrentKey = await policy.rememberVerifiedKey({
+                authSubject: access.authSubject,
+                digest,
+              });
+            }
+          }
+          return ctx.json({
+            macs: access.macs.map((mac) => ({
+              activatedAt: mac.activatedAt,
+              generation: mac.generation,
+              current: mac.current,
+              hasCurrentKey: mac.current && hasCurrentKey,
+            })),
+          });
+        },
+      ),
       prepareTouchGrassSignup: createAuthEndpoint(
         "/touchgrass/prepare",
         { method: "POST" },
@@ -420,11 +548,16 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
         "/touchgrass/recovery/prepare",
         { method: "POST" },
         async (ctx) => {
-          const touchGrassId = boundedStringField(ctx.body, "touchGrassId", 9);
+          const mode: unknown = ctx.body?.mode ?? "recover";
+          const requestedId = boundedStringField(ctx.body, "touchGrassId", 9);
           const recoveryKey = boundedStringField(ctx.body, "recoveryKey", 48);
           const replacementRecoveryKey = boundedStringField(ctx.body, "replacementRecoveryKey", 48);
           const attemptId = boundedStringField(ctx.body, "attemptId", 32);
           const ipAddress = await requestIpAddress(policy);
+          const touchGrassId =
+            requestedId === "" && recoveryKey && RECOVERY_KEY_PATTERN.test(recoveryKey)
+              ? await policy.findRecoveryId({ digest: await sha256Digest(recoveryKey) })
+              : requestedId;
           const keys = await failedCredentialKeys(ctx.context.secret, ipAddress, touchGrassId);
           const reservationId = await policy.reserveCredentialAttempt(keys).catch(() => null);
           if (!reservationId) rejectRateLimitedCredential();
@@ -465,6 +598,7 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
               replacementRecoveryKey,
             );
           if (
+            (mode !== "add" && mode !== "recover") ||
             (!primaryCredentialIsValid && !replacementCredentialIsValid) ||
             !user ||
             !touchGrassId ||
@@ -479,6 +613,7 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
 
           const attemptDigest = await sha256Digest(attemptId);
           const prepared = await policy.prepareRecoveryAttempt({
+            mode,
             attemptDigest,
             authSubject: user.id,
             touchGrassId,
@@ -502,7 +637,7 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
             touchGrassId,
             version: 1,
           });
-          return ctx.json({ expiresAt: prepared.expiresAt, recoveryProof });
+          return ctx.json({ expiresAt: prepared.expiresAt, recoveryProof, touchGrassId });
         },
       ),
       commitTouchGrassRecovery: createAuthEndpoint(
@@ -523,7 +658,10 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
             proof?.touchGrassId,
           );
           const reservationId = await policy.reserveCredentialAttempt(keys).catch(() => null);
-          if (!reservationId) rejectRateLimitedCredential();
+          if (!reservationId) {
+            ctx.setHeader("x-touchgrass-commit", "rejected");
+            rejectRateLimitedCredential();
+          }
 
           const validShape =
             proof !== null &&
@@ -572,6 +710,7 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
               outcome: "failure",
               reservationId,
             });
+            ctx.setHeader("x-touchgrass-commit", "rejected");
             return rejectRecoveryCredential();
           }
 
@@ -580,6 +719,7 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
             attemptDigest,
             authSubject: user.id,
             currentRecoveryKeyIsValid: currentKeyIsValid,
+            currentRecoveryKeyDigest: await sha256Digest(currentRecoveryKey),
             installationCredentialDigest:
               await installationCredentialDigest(installationCredential),
             replacementRecoveryKeyDigest: await sha256Digest(newRecoveryKey),
@@ -590,6 +730,7 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
               outcome: "failure",
               reservationId,
             });
+            ctx.setHeader("x-touchgrass-commit", "rejected");
             return rejectRecoveryCredential();
           }
           let committed = await policy.commitRecoveryAttempt({
@@ -602,6 +743,7 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
               outcome: "failure",
               reservationId,
             });
+            ctx.setHeader("x-touchgrass-commit", "rejected");
             return rejectRecoveryCredential();
           }
           let sessionCleanupPending = false;
@@ -653,6 +795,7 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
                 let deletedSessionBatches = 0;
                 while (
                   stillOwnsFinalization &&
+                  !committed.preserveSessions &&
                   deletedSessionBatches < RECOVERY_SESSION_DELETE_MAX_BATCHES
                 ) {
                   const priorSessions = await ctx.context.adapter.findMany<{
@@ -851,18 +994,22 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
             const reservationId = reservationIdFromHookContext(ctx);
             if (!reservationId) rejectRateLimitedCredential();
             const signInAuthority = signInAuthorityFromHookContext(ctx);
-            if (!isAPIError(ctx.context.returned) && signInAuthority) {
+            if (!isAPIError(ctx.context.returned)) {
               const newSession = ctx.context.newSession;
+              const digest = await sha256Digest(ctx.body.password);
               const authorized =
                 newSession &&
-                (await policy
-                  .authorizeProfileSession({
-                    activeMacGeneration: signInAuthority.generation,
-                    authSubject: newSession.user.id,
-                    sessionId: newSession.session.id,
-                    touchGrassId: signInAuthority.touchGrassId,
-                  })
-                  .catch(() => false));
+                (await (
+                  signInAuthority
+                    ? policy.authorizeProfileSession({
+                        digest,
+                        activeMacGeneration: signInAuthority.generation,
+                        authSubject: newSession.user.id,
+                        sessionId: newSession.session.id,
+                        touchGrassId: signInAuthority.touchGrassId,
+                      })
+                    : policy.rememberVerifiedKey({ authSubject: newSession.user.id, digest })
+                ).catch(() => false));
               if (!authorized) {
                 if (newSession) {
                   await ctx.context.internalAdapter

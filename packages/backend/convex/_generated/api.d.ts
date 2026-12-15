@@ -12,6 +12,7 @@ import type * as auth from "../auth.js";
 import type * as auth_credentialAttempts from "../auth/credentialAttempts.js";
 import type * as auth_profileRecovery from "../auth/profileRecovery.js";
 import type * as auth_touchgrassSignup from "../auth/touchgrassSignup.js";
+import type * as auth_trustedMacs from "../auth/trustedMacs.js";
 import type * as crons from "../crons.js";
 import type * as diagnostics from "../diagnostics.js";
 import type * as doomerboards from "../doomerboards.js";
@@ -42,6 +43,7 @@ declare const fullApi: ApiFromModules<{
   "auth/credentialAttempts": typeof auth_credentialAttempts;
   "auth/profileRecovery": typeof auth_profileRecovery;
   "auth/touchgrassSignup": typeof auth_touchgrassSignup;
+  "auth/trustedMacs": typeof auth_trustedMacs;
   crons: typeof crons;
   diagnostics: typeof diagnostics;
   doomerboards: typeof doomerboards;

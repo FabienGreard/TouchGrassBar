@@ -386,6 +386,7 @@ impl ProfileRuntime {
 
     fn recover_profile(
         &self,
+        mode: profile::RecoveryMode,
         touch_grass_id: &str,
         recovery_key: &profile::Secret,
     ) -> Result<(), String> {
@@ -405,15 +406,19 @@ impl ProfileRuntime {
                 .lock()
                 .map_err(|_| "Profile recovery unavailable".to_owned())?;
             if coordinator
-                .complete_local_recovery_if_ready(touch_grass_id)
+                .complete_local_recovery_if_ready(touch_grass_id, mode)
                 .map_err(|_| "Profile recovery unavailable".to_owned())?
             {
                 self.usage_sync.request();
                 return Ok(());
             }
-            coordinator
-                .recover_profile(touch_grass_id, recovery_key)
-                .map_err(|_| "Profile recovery unavailable".to_owned())?
+            match mode {
+                profile::RecoveryMode::Add => coordinator.add_mac(touch_grass_id, recovery_key),
+                profile::RecoveryMode::Recover => {
+                    coordinator.recover_profile(touch_grass_id, recovery_key)
+                }
+            }
+            .map_err(|_| "Profile recovery unavailable".to_owned())?
         };
         match &recovered.profile {
             SanitizedProfileOutcome::Ready { .. } => {}
@@ -438,6 +443,19 @@ impl ProfileRuntime {
         }
         self.usage_sync.request();
         Ok(())
+    }
+
+    fn manage_macs<T>(
+        &self,
+        operation: impl FnOnce(&profile::ProfileCoordinator) -> Result<T, profile::ProfileError>,
+    ) -> Result<T, String> {
+        let unavailable = || "Connected Macs unavailable".to_owned();
+        if self.online_gate.is_paused() {
+            return Err(unavailable());
+        }
+        let _attempt = self.admission.try_start(None).ok_or_else(unavailable)?;
+        let coordinator = self.coordinator.lock().map_err(|_| unavailable())?;
+        operation(&coordinator).map_err(|_| unavailable())
     }
 
     fn reveal_recovery_key(
@@ -1220,6 +1238,7 @@ async fn complete_bootstrap(
 async fn recover_profile(
     window: WebviewWindow,
     profile_runtime: State<'_, ProfileRuntime>,
+    mode: profile::RecoveryMode,
     touch_grass_id: String,
     recovery_key: String,
 ) -> Result<(), String> {
@@ -1227,7 +1246,7 @@ async fn recover_profile(
     let recovery_key = profile::Secret::new(recovery_key);
     let runtime = profile_runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        runtime.recover_profile(&touch_grass_id, &recovery_key)
+        runtime.recover_profile(mode, &touch_grass_id, &recovery_key)
     })
     .await
     .map_err(|_| "Profile recovery unavailable".to_owned())?
@@ -1403,6 +1422,66 @@ fn select_settings_section(
 }
 
 #[tauri::command]
+async fn list_profile_macs(
+    window: WebviewWindow,
+    lifecycle: State<'_, DesktopLifecycle>,
+    profile_runtime: State<'_, ProfileRuntime>,
+) -> Result<Vec<profile::TrustedMac>, String> {
+    let authorization = require_profile_settings(&window, &lifecycle)?;
+    let runtime = profile_runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.manage_macs(|coordinator| coordinator.trusted_macs(authorization))
+    })
+    .await
+    .map_err(|_| "Connected Macs unavailable".to_owned())?
+}
+
+async fn rotate_recovery_key(
+    window: WebviewWindow,
+    app: AppHandle,
+    lifecycle: State<'_, DesktopLifecycle>,
+    profile_runtime: State<'_, ProfileRuntime>,
+    forget_generation: Option<u64>,
+) -> Result<SettingsStateV5, String> {
+    let authorization = require_profile_settings(&window, &lifecycle)?;
+    let runtime = profile_runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.manage_macs(|coordinator| match forget_generation {
+            Some(generation) => coordinator.revoke_mac(authorization, generation),
+            None => coordinator.replace_recovery_key(authorization),
+        })
+    })
+    .await
+    .map_err(|_| "Recovery Key unavailable".to_owned())??;
+    Ok(settings_state_with_recovery_key_suffix(
+        &lifecycle,
+        launch_at_login_state(&app),
+        &profile_runtime,
+    ))
+}
+
+#[tauri::command]
+async fn replace_recovery_key(
+    window: WebviewWindow,
+    app: AppHandle,
+    lifecycle: State<'_, DesktopLifecycle>,
+    profile_runtime: State<'_, ProfileRuntime>,
+) -> Result<SettingsStateV5, String> {
+    rotate_recovery_key(window, app, lifecycle, profile_runtime, None).await
+}
+
+#[tauri::command]
+async fn revoke_profile_mac(
+    window: WebviewWindow,
+    app: AppHandle,
+    lifecycle: State<'_, DesktopLifecycle>,
+    profile_runtime: State<'_, ProfileRuntime>,
+    generation: u64,
+) -> Result<SettingsStateV5, String> {
+    rotate_recovery_key(window, app, lifecycle, profile_runtime, Some(generation)).await
+}
+
+#[tauri::command]
 async fn reveal_recovery_key(
     window: WebviewWindow,
     lifecycle: State<'_, DesktopLifecycle>,
@@ -1518,6 +1597,9 @@ pub fn run() {
             request_refresh,
             recover_profile,
             resize_panel,
+            list_profile_macs,
+            replace_recovery_key,
+            revoke_profile_mac,
             reveal_recovery_key,
             retry_update,
             select_settings_section,

@@ -10,7 +10,7 @@ const onboardingSteps = [
   },
   {
     actionLabel: "Continue",
-    description: "Create your public Profile on this Mac.",
+    description: "Create a Profile or select “I have a Profile” to add this Mac or recover access.",
     key: "profile",
     label: "Profile",
     title: "Set up your Profile",

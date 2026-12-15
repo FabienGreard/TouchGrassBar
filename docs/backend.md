@@ -57,16 +57,15 @@ Each request contains at most 62 snapshots and commits atomically. A committed o
 The native synchronization module also keeps one latest-only provider-setting
 outbox row for the Active Mac generation. Its authenticated mutation stores a
 monotonic enabled-provider revision before later usage delivery. Score
-recomputation excludes accepted daily rows for disabled providers. The daily
+recomputation includes a provider while any connected Mac enables it. The daily
 facts stay retained and private to this projection path. A later re-enable
 restores their valid 1-day, 7-day, and 30-day contribution without a new scan.
 A stale provider-setting acknowledgement advances the local revision floor;
 therefore, a late disable or re-enable request cannot restore an older setting.
 
-On Active Mac transfer, the old generation's accepted contribution is frozen
-and the new generation contributes only its post-transfer segment. Later writes
-from the old generation fail. Ranking Days before the transfer day are not
-rewritten. A known unsynchronized old segment makes the transfer day partial.
+Each connected Mac has a separate installation credential, session and revision sequence. Adding a Mac preserves the other sessions and their queues. Forgetting a Mac freezes its contribution. Full recovery freezes the contributions of all previous Macs. The server marks the affected transfer day as partial.
+
+For each provider and UTC day, the server groups Macs that can report the same history between recoveries. It adds local segments and compares that sum with the largest full account report. It keeps the larger count. A positive provider segment on the activation day can include `cumulativeTokens`. The server counts only the part of the interval from the baseline to the cumulative count that earlier reports did not cover. It omits the segment price if it cannot attribute the cost to the uncovered tokens. See [ADR 0022](adr/0022-connect-and-forget-macs.md) for the limits of aggregate data.
 
 Native records the server-owned activation time. It captures a sanitized
 baseline at installation only when the observation matches that time. Native
@@ -184,13 +183,11 @@ documents. This branch does not change a cloud deployment.
 
 ## Authentication boundary
 
-Every protected operation calls one shared authorization guard. The guard validates the live Better Auth session, derives the Tokenmaxxer from the Better Auth user, and never accepts a client-supplied user identifier as authority. Synchronization additionally requires the server-owned Active Mac generation and installation credential. Transfer revokes every earlier session and generation immediately.
+Protected Convex functions derive the Profile from the live Better Auth user and session. A sync request must also match the installation credential and generation for that session. The newest connected Mac uses the session fields on the Profile. Other connected Macs use their device records. The server retains the last issued generation when it forgets the newest Mac.
 
-Every Profile has a required Auth Session fence. A `null` session is denied.
-An unclaimed Profile uses generation `0` until its first Active Mac claim, and
-the first authorized sign-in replaces both fence values.
+The native client uses the installation credential to renew its session, list connected Macs, replace the Recovery Key or forget another Mac. The server checks authorization again when it commits a change. Forgetting a Mac and changing the key are one transaction. Recovery uses the signed preparation and retry protocol. Full recovery revokes all previous installations. Adding a Mac preserves them.
 
-Better Auth generated credentials and the desktop session-to-JWT exchange are wired. Active Mac transfer and recovery remain separate implementation gates. Synchronization accepts only the current claimed installation credential and server-owned generation.
+The server stores an indexed digest for the current high-entropy key. It uses a unique match to find a missing TouchGrass ID and verifies the key with Better Auth before returning the ID. An existing installation can register its verified key when the owner opens Profile Settings online. An ambiguous match requires the ID.
 
 ## Abuse policy
 
@@ -198,7 +195,7 @@ Rate limits and query caps live in one typed policy table whose boundary tests a
 
 - Synchronization accepts at most 62 snapshots per request. Its token bucket has capacity 180 and refills 60 snapshots per minute, keyed by Tokenmaxxer, Active Mac generation, and installation.
 - Failed generated-credential or recovery attempts are limited to five per 15 minutes independently by IP and TouchGrass ID, with non-enumerating responses.
-- Successful recovery or transfer is limited to three per hour per Tokenmaxxer.
+- A Profile can connect or recover a Mac three times per hour. The server checks at most 64 connected Macs when it revokes all sessions in a transaction.
 
 An automated hostile-input suite rejects oversized payloads, invalid or future Ranking Days, unsafe numbers, unauthorized decreases, malformed installation credentials, and any raw identifier or path. Rejection never partially writes or reveals whether a Tokenmaxxer exists.
 

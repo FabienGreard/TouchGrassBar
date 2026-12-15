@@ -127,14 +127,19 @@ export async function requireDiagnosticReporter(
     device.revokedAt !== undefined ||
     device.tokenmaxxerId !== reporter.tokenmaxxerId ||
     device.generation !== reporter.generation ||
-    profile.activeDeviceId !== device._id ||
-    profile.authSessionGeneration !== reporter.generation
+    (profile.activeDeviceId === device._id
+      ? profile.authSessionGeneration !== reporter.generation
+      : !profile.linkedDeviceIds?.includes(device._id))
   ) {
     throw new ConvexError("DIAGNOSTIC_AUTHORITY_REJECTED");
   }
   if (profile.recoveryAttemptId) {
     const recovery = await ctx.db.get(profile.recoveryAttemptId);
-    if (recovery?.status === "committed" && recovery.authFinalizedAt === undefined) {
+    if (
+      recovery?.status === "committed" &&
+      recovery.mode !== "add" &&
+      recovery.authFinalizedAt === undefined
+    ) {
       throw new ConvexError("DIAGNOSTIC_AUTHORITY_REJECTED");
     }
   }

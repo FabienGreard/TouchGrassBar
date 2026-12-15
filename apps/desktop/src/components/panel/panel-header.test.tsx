@@ -104,7 +104,7 @@ describe("panel sync status", () => {
   test.each([
     ["stale", "Synchronization is delayed"],
     ["offline", "Synchronization is offline"],
-    ["authority-rejected", "Active Mac transferred"],
+    ["authority-rejected", "This Mac is no longer connected"],
   ] as const)("reports the loaded %s detail outside the headline", (status, detail) => {
     const markup = renderHeader({ state: stateWithSync(status) });
 
@@ -172,7 +172,7 @@ describe("panel sync status", () => {
     const markup = renderHeader({ state });
 
     expect(markup).toContain(">Live<span");
-    expect(markup).toContain("Active Mac transferred");
+    expect(markup).toContain("This Mac is no longer connected");
     expect(markup).not.toContain("sentinel-");
   });
 });

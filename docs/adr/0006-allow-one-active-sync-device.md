@@ -1,6 +1,10 @@
-# Allow one active synchronization device
+---
+status: superseded by ADR-0022
+---
 
-Each Tokenmaxxer Profile has one Active Mac authorized to synchronize usage. Restoring the Profile on another Mac transfers write authority and invalidates the prior session, avoiding double-counting and conflict resolution while deliberately excluding concurrent multi-device use from the MVP.
+# Synchronization authority
+
+[ADR 0022](0022-connect-and-forget-macs.md) replaces the original restriction on concurrent synchronization. Each trusted Mac can synchronize the same Profile.
 
 Routine usage and Provider Enablement synchronization update the Profile's
 `lastSyncedAt`. They do not rewrite the device authority document to record

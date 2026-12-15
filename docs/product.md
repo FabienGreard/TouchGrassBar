@@ -66,19 +66,17 @@ A full provider observation is required to initialize a Quota Snapshot. A sparse
 
 Observed Usage records three independent facts: its evidence basis is provider-reported or locally derived; its coverage is complete or partial; and current-day availability is current, stale, or unavailable. A period is mixed when its selected Ranking Days use both evidence bases. Complete means the selected evidence proves its declared provider scope and supported token categories through the observation time. Any known gap makes it partial. Partial Observed Tokens still contribute their known value to Token Score, with no imputation. Missing usage is unavailable, never zero or estimated. Completed historical days remain available with their recorded coverage rather than becoming stale with age.
 
-Exactly one source owns each provider and Ranking Day. Provider-reported usage wins when it is present. Valid locally derived usage is the fallback when the provider has no bucket for that day. TouchGrassBar never sums a provider-account total with local tokens for the same day. If neither source has valid evidence, the day is unavailable.
+For each provider and UTC day, TouchGrassBar compares the account total with validated local usage. It uses the larger count. The account total wins a tie. A smaller or missing account bucket cannot erase a larger known count. If the available evidence covers only part of the day, the app marks the count as partial. If neither source has valid evidence, the day is unavailable.
 
-Claude uses its provider total when that total is available for a Ranking Day. Local Claude evidence is the fallback and supplies private cost detail.
-
-Codex uses an account daily bucket when that bucket is present. If the account response omits a Ranking Day, valid local rollout evidence supplies the locally derived fallback for that day. If the cache retains an older account bucket for an omitted day, local evidence replaces it in the display only when its count is greater and its last usage event is after the bucket's observation time. Otherwise, the saved account count remains selected. A returned account bucket takes priority again, including a lower correction or zero. An omitted bucket is not evidence of zero usage. If neither source has valid evidence, the day is unavailable. A multi-day Codex period can therefore contain provider-reported and locally derived days. Local model evidence also supplies private cost detail and can model an estimate for a provider total. Price coverage does not control token source selection. An unresolved inherited rollout makes the local fallback partial, but it does not discard proved local tokens.
+Connect your Claude and Codex accounts on each Mac. When you change provider configurations on a Mac, TouchGrassBar keeps known usage in its local cache. It uses Claude message IDs and Codex session IDs to identify copies. These IDs stay on that Mac. A provider account report alone cannot establish that two accounts have separate histories.
 
 Copied Codex history uses one trusted parent and the last safe parent snapshot at or before the fork. TouchGrassBar subtracts that snapshot per token category. Missing, ambiguous, cyclic, or unstable lineage contributes no local tokens and makes local coverage partial.
 
 Local Codex accounting uses cumulative deltas. It does not add cached-input or reasoning subsets again. The pricing tier uses the input size of each request. Claude sums input, cache-creation input, cache-read input, and output. Thinking is already included in Claude output. Claude groups message copies across main and subagent transcripts before it calculates totals. Superseded copies do not contribute. An incomplete message keeps only its proved lower bound and is partial. Unknown schemas fail closed as partial or unavailable.
 
-A Usage Snapshot may replace an earlier provider/day value only with a higher revision. Provider-reported usage that arrives after a locally derived value replaces that value, including when the provider total is lower. Other decreases require explicit stronger evidence from a parser correction; disappearing local logs never reduce a synchronized total. An accepted correction updates the daily total and its derived ranking state together. The revision and reason remain auditable, but “corrected” is not a lasting status or permanent public badge.
+A newer Usage Snapshot can correct a synchronized value only with evidence for the change. A missing file or a later account refresh cannot establish a decrease. The server updates the daily total and ranking together.
 
-Usage synchronization contains only the provider/day aggregate, evidence basis, coverage, observation time, revision, and best defensible API-equivalent cost with its pricing basis. Raw logs, provider message or session identifiers, credentials, and file paths remain on the Mac.
+Usage uploads contain daily totals, evidence basis, coverage, observation time, revision, correction information and available API-Equivalent Cost. On the day you connect a Mac, a provider report can include the cumulative daily count to identify overlap. Provider credentials, account IDs, raw activity and paths stay on the Mac.
 
 When a supported native operation fails, TouchGrassBar sends a bounded
 Failure Report for private support access. It contains defined error codes,
@@ -95,9 +93,9 @@ reports expire after 14 days. See
 
 Provider detection, Quota Snapshots, local usage history, and API-Equivalent Cost remain usable without Convex. Profile creation, synchronization, My Tokenmaxxers, and Doomerboards report an honest unavailable or stale state until connectivity returns.
 
-Offline operation is temporary local-first behavior, not a private Profile mode. Pending Daily Usage Aggregates synchronize after connectivity returns and only while the Mac remains the Profile's Active Mac.
+Offline operation is temporary local-first behavior, not a private Profile mode. Pending Daily Usage Aggregates synchronize after connectivity returns and only while the Mac remains connected to the Profile.
 
-TouchGrassBar retains 60 UTC Ranking Days of sanitized aggregate history for corrections, trends, and synchronization. Its provider-private cost-detail indexes retain only the current UTC Ranking Day and the preceding 29 days. A pricing-manifest update reprices retained details without changing Observed Tokens. Creating a Profile queues only the approved 30-day backfill. Pending Usage Snapshots are bound to the current Active Mac generation; transfer abandons the previous generation's queue without deleting its device-private history.
+TouchGrassBar retains 60 UTC Ranking Days of sanitized aggregate history for corrections, trends, and synchronization. Its provider-private cost-detail indexes retain only the current UTC Ranking Day and the preceding 29 days. A pricing-manifest update reprices retained details without changing Observed Tokens. Creating a Profile queues only the approved 30-day backfill. Each Mac keeps its own queue. Adding a Mac leaves the other queues in place. A disconnected Mac cannot upload its queue. Its local history stays on that Mac.
 
 ## Public by design
 
@@ -109,11 +107,18 @@ Public-by-design applies only to the Tokenmaxxer Profile and Daily Usage Aggrega
 
 TouchGrassBar creates a Profile without asking for an email address, social login, or user-selected password. The Tokenmaxxer receives a permanent public TouchGrass ID and a generated private Recovery Key. They may choose and later edit a non-unique public Display Name.
 
-Doomerboard rows show the Display Name and TouchGrass ID together, for example `Fabien #TG-7K4P9D`. Adding a Tokenmaxxer and Profile recovery use the permanent TouchGrass ID, never the Display Name.
+Install TouchGrassBar on each supported Mac. Use the same Profile to build up your Doomerboard score across your Macs. Provider credentials, Quota, settings and local charts stay on each Mac.
 
-The Recovery Key is stored in macOS Keychain and can restore the Profile on another Mac when paired with the TouchGrass ID. Successful recovery requires online confirmation, rotates the Recovery Key, and transfers Active Mac authority. An authenticated Active Mac may securely reveal or rotate its stored key; if the Tokenmaxxer loses both Active Mac access and the current Recovery Key, the Profile is permanently unrecoverable. TouchGrassBar provides no alternative account-recovery channel.
+1. Open **Settings → Profile**. Save the TouchGrass ID and Recovery Key in a password manager you can open on another Mac.
+2. On the new Mac, select **I have a Profile** during setup or **Enter Recovery Key** in Profile Settings. Enter the current key. If you forgot the ID, leave it blank. An older key can require the ID until you open Profile Settings online on a trusted Mac. You can also ask someone who added you to My Tokenmaxxers for your public ID.
+3. Select **Add this Mac** to keep the other Macs connected. Select **Recover Profile** to end all previous sessions. Check the effect on pending uploads before you confirm.
+4. Save the new Recovery Key from Profile Settings on this Mac. The previous key no longer works. Connect Claude and Codex locally.
 
-Only one Active Mac may synchronize a Profile at a time. Authority belongs to an opaque TouchGrassBar installation rather than a hardware fingerprint, so an update or reinstall that preserves Keychain remains the same Active Mac. Restoring elsewhere transfers synchronization authority and invalidates every previous session. Multi-device merging and device-management UI are outside the MVP.
+To disconnect one Mac, open **Settings → Profile → Connected Macs** on another trusted Mac. Check the Mac number and connection time. Select **Forget Mac** and confirm. Save the replacement key. Other trusted Macs can continue to sync.
+
+If you lose the key, select **Replace key** on a trusted Mac. If you lose all trusted Macs and the current key, you cannot recover the Profile. A public TouchGrass ID or Display Name cannot prove ownership.
+
+Recovery keeps your TouchGrass ID, Display Name, My Tokenmaxxers, Doomerboard identity and synchronized daily usage. A forgotten Mac or a Mac signed out by recovery cannot send pending uploads. Usage can be partial if the server never received those uploads.
 
 ## Explicit non-goals
 

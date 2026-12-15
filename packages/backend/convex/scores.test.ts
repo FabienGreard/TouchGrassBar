@@ -131,7 +131,12 @@ describe("materialized score updates", () => {
     const owner = await seedScores(t);
     const credential = "A".repeat(52);
     const before = await t.run(async (ctx) => {
-      const device = await claimActiveDevice(ctx, owner.tokenmaxxerId, credential);
+      const device = await claimActiveDevice(
+        ctx,
+        (await ctx.db.get(owner.tokenmaxxerId))!,
+        credential,
+        "score-session",
+      );
       await ctx.db.patch(device._id, { usageBackfillCompletedAt: Date.now() });
       return (await ctx.db.get(device._id))!;
     });
@@ -140,7 +145,7 @@ describe("materialized score updates", () => {
       expect(
         await applyUsageSnapshots(
           ctx,
-          { id: "synthetic-score-owner" },
+          { id: "synthetic-score-owner", sessionId: "score-session" },
           credential,
           1,
           [
@@ -166,9 +171,14 @@ describe("materialized score updates", () => {
     vi.advanceTimersByTime(10_000);
     await t.run(async (ctx) => {
       expect(
-        await applyProviderSettings(ctx, { id: "synthetic-score-owner" }, credential, 1, 1, [
-          "codex",
-        ]),
+        await applyProviderSettings(
+          ctx,
+          { id: "synthetic-score-owner", sessionId: "score-session" },
+          credential,
+          1,
+          1,
+          ["codex"],
+        ),
       ).toEqual({ outcome: "committed", revision: 1 });
       expect(await ctx.db.get(before._id)).toEqual(before);
       expect((await ctx.db.get(owner.tokenmaxxerId))?.lastSyncedAt).toBe(Date.now());

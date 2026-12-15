@@ -2,9 +2,15 @@ import { v } from "convex/values";
 
 import { internal } from "../_generated/api";
 import { internalMutation, internalQuery, type MutationCtx } from "../_generated/server";
-import { installationCredentialDigest, profileSessionIsAuthorized } from "../model/profile";
+import {
+  installationCredentialDigest,
+  profileSessionIsAuthorized,
+  trustedDevices,
+  MAX_TRUSTED_MACS,
+} from "../model/profile";
 import { rateLimiter } from "../model/rateLimits";
 import { freezeTransferDayUsage } from "../model/sync";
+import { saveKey, savedKey } from "./trustedMacs";
 import { rankingDayAt } from "../model/values";
 
 const RECOVERY_ATTEMPT_LIFETIME_MS = 5 * 60 * 1_000;
@@ -16,6 +22,7 @@ const recoveryCommitResult = v.object({
   activeMacActivatedAt: v.number(),
   activeMacGeneration: v.number(),
   authFinalized: v.boolean(),
+  preserveSessions: v.boolean(),
   displayName: v.string(),
   touchGrassId: v.string(),
 });
@@ -34,6 +41,7 @@ async function recoveryAttemptByDigest(ctx: MutationCtx, attemptDigest: string) 
 
 export const prepareRecoveryAttempt = internalMutation({
   args: recoveryAttemptArgs.extend({
+    mode: v.optional(v.union(v.literal("add"), v.literal("recover"))),
     touchGrassId: v.string(),
   }).fields,
   returns: v.union(v.object({ expectedGeneration: v.number(), expiresAt: v.number() }), v.null()),
@@ -53,7 +61,14 @@ export const prepareRecoveryAttempt = internalMutation({
     ) {
       return null;
     }
+    const generation = tokenmaxxer.lastIssuedGeneration ?? activeDevice.generation;
     const existing = await recoveryAttemptByDigest(ctx, args.attemptDigest);
+    if (
+      existing &&
+      ((existing.mode ?? "recover") !== (args.mode ?? "recover") ||
+        existing.tokenmaxxerId !== tokenmaxxer._id)
+    )
+      return null;
     if (tokenmaxxer.recoveryAttemptId !== undefined) {
       const activeAttempt = await ctx.db.get(tokenmaxxer.recoveryAttemptId);
       if (
@@ -80,7 +95,7 @@ export const prepareRecoveryAttempt = internalMutation({
         ((existing.status === "prepared" && existing.expiresAt <= Date.now()) ||
           (existing.status === "committing" && tokenmaxxer.recoveryAttemptId === existing._id)) &&
         existing.expectedDeviceId === activeDevice._id &&
-        existing.expectedGeneration === activeDevice.generation
+        existing.expectedGeneration === generation
       ) {
         const expiresAt = Date.now() + RECOVERY_ATTEMPT_LIFETIME_MS;
         await ctx.db.patch(existing._id, { expiresAt });
@@ -92,7 +107,7 @@ export const prepareRecoveryAttempt = internalMutation({
       if (
         existing.tokenmaxxerId !== tokenmaxxer._id ||
         existing.expectedDeviceId !== activeDevice._id ||
-        existing.expectedGeneration !== activeDevice.generation ||
+        existing.expectedGeneration !== generation ||
         existing.status !== "prepared" ||
         existing.expiresAt <= Date.now()
       ) {
@@ -104,11 +119,14 @@ export const prepareRecoveryAttempt = internalMutation({
       };
     }
 
+    if (args.mode === "add" && (tokenmaxxer.linkedDeviceIds?.length ?? 0) + 1 >= MAX_TRUSTED_MACS)
+      return null;
     const expiresAt = Date.now() + RECOVERY_ATTEMPT_LIFETIME_MS;
     const recoveryAttemptId = await ctx.db.insert("profileRecoveryAttempts", {
       attemptDigest: args.attemptDigest,
       expectedDeviceId: activeDevice._id,
-      expectedGeneration: activeDevice.generation,
+      expectedGeneration: generation,
+      mode: args.mode ?? "recover",
       expiresAt,
       status: "prepared",
       tokenmaxxerId: tokenmaxxer._id,
@@ -116,13 +134,14 @@ export const prepareRecoveryAttempt = internalMutation({
     await ctx.scheduler.runAt(expiresAt, internal.auth.profileRecovery.expireRecoveryAttempt, {
       recoveryAttemptId,
     });
-    return { expectedGeneration: activeDevice.generation, expiresAt };
+    return { expectedGeneration: generation, expiresAt };
   },
 });
 
 export const claimRecoveryAttempt = internalMutation({
   args: recoveryAttemptArgs.extend({
     currentRecoveryKeyIsValid: v.boolean(),
+    currentRecoveryKeyDigest: v.string(),
     installationCredentialDigest: v.string(),
     replacementRecoveryKeyDigest: v.string(),
     replacementReusesCurrentKey: v.boolean(),
@@ -147,6 +166,16 @@ export const claimRecoveryAttempt = internalMutation({
       );
     }
     if (!args.currentRecoveryKeyIsValid || args.replacementReusesCurrentKey) return false;
+    const key = await savedKey(ctx, args.authSubject);
+    if (key && key.digest !== args.currentRecoveryKeyDigest) return false;
+    const devices = await trustedDevices(ctx, tokenmaxxer);
+    if (
+      devices.some(
+        (device) => device.installationCredentialDigest === args.installationCredentialDigest,
+      ) ||
+      (attempt.mode === "add" && devices.length >= MAX_TRUSTED_MACS)
+    )
+      return false;
     if (
       attempt.expiresAt <= Date.now() ||
       tokenmaxxer.activeDeviceId !== attempt.expectedDeviceId
@@ -157,7 +186,7 @@ export const claimRecoveryAttempt = internalMutation({
     if (
       !activeDevice ||
       activeDevice.revokedAt !== undefined ||
-      activeDevice.generation !== attempt.expectedGeneration
+      (tokenmaxxer.lastIssuedGeneration ?? activeDevice.generation) !== attempt.expectedGeneration
     ) {
       return false;
     }
@@ -218,6 +247,7 @@ export const commitRecoveryAttempt = internalMutation({
         activeMacActivatedAt: attempt.activatedAt,
         activeMacGeneration: attempt.expectedGeneration + 1,
         authFinalized: attempt.authFinalizedAt !== undefined,
+        preserveSessions: attempt.mode === "add",
         displayName: tokenmaxxer.displayName,
         touchGrassId: tokenmaxxer.publicId,
       };
@@ -233,7 +263,7 @@ export const commitRecoveryAttempt = internalMutation({
     if (
       !oldDevice ||
       oldDevice.revokedAt !== undefined ||
-      oldDevice.generation !== attempt.expectedGeneration
+      (tokenmaxxer.lastIssuedGeneration ?? oldDevice.generation) !== attempt.expectedGeneration
     ) {
       return null;
     }
@@ -242,19 +272,40 @@ export const commitRecoveryAttempt = internalMutation({
     const newDeviceId = await ctx.db.insert("devices", {
       createdAt: activatedAt,
       generation,
+      ...(attempt.mode === "add"
+        ? { sharedGeneration: oldDevice.sharedGeneration ?? oldDevice.generation }
+        : {}),
       installationCredentialDigest: await installationCredentialDigest(args.installationCredential),
       lastSeenAt: activatedAt,
       tokenmaxxerId: tokenmaxxer._id,
       usageBackfillCompletedAt: null,
     });
-    await ctx.db.patch(oldDevice._id, { revokedAt: activatedAt });
-    const transferDay = rankingDayAt(activatedAt);
-    await freezeTransferDayUsage(ctx, tokenmaxxer._id, oldDevice._id, newDeviceId, transferDay);
+    const preserveSessions = attempt.mode === "add";
+    const devices = await trustedDevices(ctx, tokenmaxxer);
+    if (preserveSessions) {
+      await ctx.db.patch(oldDevice._id, {
+        linkedSessionId: tokenmaxxer.activeAuthSessionId ?? undefined,
+      });
+    } else {
+      for (const device of devices) {
+        await ctx.db.patch(device._id, { revokedAt: activatedAt, linkedSessionId: undefined });
+      }
+    }
     await ctx.db.patch(tokenmaxxer._id, {
+      linkedDeviceIds: preserveSessions ? devices.map((device) => device._id) : undefined,
+      lastIssuedGeneration: generation,
       activeAuthSessionId: null,
       activeDeviceId: newDeviceId,
       authSessionGeneration: generation,
     });
+    if (!preserveSessions)
+      await freezeTransferDayUsage(
+        ctx,
+        tokenmaxxer._id,
+        devices,
+        newDeviceId,
+        rankingDayAt(activatedAt),
+      );
     await ctx.db.patch(attempt._id, {
       activatedAt,
       committedAt: activatedAt,
@@ -265,6 +316,7 @@ export const commitRecoveryAttempt = internalMutation({
       activeMacActivatedAt: activatedAt,
       activeMacGeneration: generation,
       authFinalized: false,
+      preserveSessions,
       displayName: tokenmaxxer.displayName,
       touchGrassId: tokenmaxxer.publicId,
     };
@@ -313,6 +365,8 @@ export const finalizeRecoveryAuth = internalMutation({
       return false;
     }
     if (attempt.authFinalizedAt === undefined) {
+      if (!attempt.replacementRecoveryKeyDigest) return false;
+      await saveKey(ctx, args.authSubject, attempt.replacementRecoveryKeyDigest);
       await ctx.db.patch(attempt._id, {
         authFinalizationClaim: undefined,
         authFinalizationLeaseExpiresAt: undefined,
@@ -361,6 +415,7 @@ export const recoveryAuthPending = internalQuery({
 
 export const authorizeProfileSession = internalMutation({
   args: {
+    digest: v.string(),
     activeMacGeneration: v.number(),
     authSubject: v.string(),
     sessionId: v.string(),
@@ -389,6 +444,9 @@ export const authorizeProfileSession = internalMutation({
     ) {
       return false;
     }
+    const key = await savedKey(ctx, args.authSubject);
+    if (key && key.digest !== args.digest) return false;
+    if (!key) await saveKey(ctx, args.authSubject, args.digest);
     await ctx.db.patch(tokenmaxxer._id, {
       activeAuthSessionId: args.sessionId,
       authSessionGeneration: args.activeMacGeneration,

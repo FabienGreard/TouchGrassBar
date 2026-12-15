@@ -79,11 +79,11 @@ A summary of Observed Usage for one Coding Provider, one Tokenmaxxer, and one Ra
 _Avoid_: Raw usage, usage log
 
 **Usage Snapshot**:
-A cumulative Daily Usage Aggregate sent by the Active Mac with a monotonically increasing revision. Equal or older revisions are ignored. A higher revision may correct a synchronized Ranking Day, but a decrease requires an explicit provider replacement or parser correction; a missing local record never subtracts usage. A later account fetch alone does not prove a correction. A larger validated Codex local total can replace a delayed account total at the same observation time. A completed parser replay can explicitly correct an earlier local count. “Corrected” describes the audited change, not a lasting public status.
+A cumulative Daily Usage Aggregate sent by an Active Mac with a monotonically increasing revision. Equal or older revisions are ignored. A higher revision may correct a synchronized Ranking Day, but a decrease requires an explicit provider replacement or parser correction; a missing local record never subtracts usage. A later account fetch alone does not prove a correction. A larger validated Codex local total can replace a delayed account total at the same observation time. A completed parser replay can explicitly correct an earlier local count. “Corrected” describes the audited change, not a lasting public status.
 _Avoid_: Token increment, usage event, raw observation
 
 **Pending Usage Snapshot**:
-The latest Usage Snapshot awaiting acceptance for one Active Mac generation, Coding Provider, and Ranking Day. It may retry only under that generation and is abandoned after Active Mac transfer.
+The latest Usage Snapshot awaiting acceptance for one Active Mac generation, Coding Provider, and Ranking Day. It may retry only under that generation and cannot sync after the server revokes that Mac.
 _Avoid_: Upload event, transferable history, token increment
 
 **Board Key**:
@@ -120,7 +120,7 @@ A person whose AI coding activity is tracked by TouchGrassBar and whose Daily Us
 _Avoid_: Participant, friend, employee, developer, user
 
 **Profile**:
-A Tokenmaxxer's public representation: their editable Display Name paired with their permanent TouchGrass ID. Recovery and Mac transfer preserve the same Profile.
+A Tokenmaxxer's public representation: their editable Display Name paired with their permanent TouchGrass ID. Adding or forgetting a Mac and recovering access preserve the same Profile.
 _Avoid_: Identity, account
 
 **TouchGrass ID**:
@@ -132,15 +132,15 @@ A Tokenmaxxer's editable, non-unique public label. It is shown with the TouchGra
 _Avoid_: Username, handle, account name
 
 **Recovery Key**:
-A Tokenmaxxer's generated private credential used with their TouchGrass ID to restore their Profile on another Mac. Successful recovery replaces it with a new key; without both access to the Active Mac and the current key, the Profile is unrecoverable.
+A generated private credential that proves ownership of a Profile. Adding a Mac, forgetting a Mac and recovery each replace the key. An Active Mac can replace a lost key. Without a trusted Mac or the current key, the owner cannot recover the Profile.
 _Avoid_: Private ID, password, recovery code
 
 **Active Mac**:
-The single TouchGrassBar installation currently authorized to synchronize a Tokenmaxxer's usage. Restoring the Profile elsewhere transfers that authority; an Active Mac is not identified by a hardware fingerprint.
-_Avoid_: Primary device, linked device
+A TouchGrassBar installation authorized to synchronize a Tokenmaxxer's usage. Several Macs can contribute to one Profile. The app calls these trusted installations **Connected Macs**. Each uses a separate installation credential in Keychain.
+_Avoid_: Primary device, hardware fingerprint
 
 **Active Mac Generation**:
-The current epoch of an Active Mac's synchronization authority. Recovery advances it, and authority or Pending Usage Snapshots from an earlier generation cannot be reused.
+A number the server assigns to a Mac when it connects. Each generation has its own session and Pending Usage Snapshots. Forgetting a Mac revokes its generation. Recovery revokes all previous generations. The server never reuses a generation.
 _Avoid_: Device version, session version
 
 **My Tokenmaxxers**:

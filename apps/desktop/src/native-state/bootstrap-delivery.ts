@@ -105,16 +105,21 @@ function createBootstrapDelivery(port: BootstrapPort) {
       submissionInFlight = (async () => {
         const recovered = await port.recoverProfile(credentials);
         if (!recovered.ok) {
-          publish({ ...current, phase: "degraded", submitting: false });
+          publish({ ...current, submitting: false });
           return false;
         }
+        // Native recovery has committed. A failed refresh must not prompt for the consumed key.
         const state = await port.read();
-        if (!state.ok || !accept(state.value)) return false;
-        if (current.snapshot?.profileProvisioning !== "ready") return false;
+        if (
+          !state.ok ||
+          !accept(state.value) ||
+          current.snapshot?.profileProvisioning !== "ready"
+        ) {
+          publish({ phase: "degraded", snapshot: null, submitting: false });
+        }
         const hidden = await port.hide();
         if (!hidden.ok) {
           publish({ ...current, phase: "degraded", submitting: false });
-          return false;
         }
         return true;
       })().finally(() => {

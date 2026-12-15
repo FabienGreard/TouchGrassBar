@@ -1,50 +1,115 @@
 // @vitest-environment happy-dom
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { Window } from "happy-dom";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { RecoveryDialog } from "./recovery-dialog";
 
 afterEach(cleanup);
 
-test("the branded recovery dialog sends the exact trimmed credentials", async () => {
-  expect(typeof Window).toBe("function");
+const key = "R".repeat(48);
+
+function reviewAccess() {
+  fireEvent.change(screen.getByLabelText("Recovery Key"), { target: { value: `  ${key}  ` } });
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+}
+
+test("a saved key can add a Mac without an ID or signing out trusted Macs", async () => {
   const onOpenChange = vi.fn();
   const onRecover = vi.fn().mockResolvedValue(true);
   render(<RecoveryDialog onOpenChange={onOpenChange} onRecover={onRecover} open />);
 
-  expect(screen.getByRole("heading", { name: "Recover from another Mac" })).toBeDefined();
-  fireEvent.change(screen.getByLabelText("TouchGrass ID"), {
-    target: { value: "  tg-abc234  " },
+  expect(document.activeElement).toBe(screen.getByLabelText("Recovery Key"));
+  expect(screen.getByLabelText("Recovery Key").getAttribute("type")).toBe("password");
+  expect(screen.getByText(/If you forgot your TouchGrass ID/)).toBeDefined();
+  expect(screen.getByText(/older key may require/)).toBeDefined();
+  reviewAccess();
+  expect(onRecover).not.toHaveBeenCalled();
+  expect(screen.getByRole("radio", { name: "Add this Mac" })).toBe(document.activeElement);
+  expect(screen.getByText(/Other trusted Macs stay connected/)).toBeDefined();
+  fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
+
+  await waitFor(() => {
+    expect(onRecover).toHaveBeenCalledWith({ mode: "add", recoveryKey: key, touchGrassId: "" });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
   });
-  fireEvent.change(screen.getByLabelText(/Recovery Key/), {
-    target: { value: `  ${"R".repeat(48)}  ` },
+});
+
+test("recovery requires explicit confirmation after the session and usage warnings", async () => {
+  const onOpenChange = vi.fn();
+  const onRecover = vi.fn().mockResolvedValue(true);
+  render(
+    <RecoveryDialog currentId="TG-234567" onOpenChange={onOpenChange} onRecover={onRecover} open />,
+  );
+
+  fireEvent.change(screen.getByLabelText(/TouchGrass ID/), {
+    target: { value: "  #tg-abc234  " },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Recover on this Mac" }));
+  reviewAccess();
+  fireEvent.click(screen.getByRole("radio", { name: "Recover Profile" }));
+  const confirm = screen.getByRole("button", { name: "Recover Profile" });
+  const description = document.getElementById(confirm.getAttribute("aria-describedby") ?? "");
+  expect(description?.textContent).toContain("All other Macs will sign out");
+  expect(description?.textContent).toContain("pending uploads");
+  expect(description?.textContent).toContain("partial");
+  expect(description?.textContent).toContain("new Recovery Key");
+  expect(description?.textContent).toContain("Save the key for TG-234567");
+  expect(onRecover).not.toHaveBeenCalled();
+  fireEvent.click(confirm);
 
   await waitFor(() => {
     expect(onRecover).toHaveBeenCalledWith({
-      recoveryKey: "R".repeat(48),
+      mode: "recover",
+      recoveryKey: key,
       touchGrassId: "TG-ABC234",
     });
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 });
 
-test("missing credentials reach the generic recovery failure path", async () => {
-  const onRecover = vi.fn().mockResolvedValue(false);
+test("public information alone cannot start a request", () => {
+  const onRecover = vi.fn();
   render(<RecoveryDialog onOpenChange={vi.fn()} onRecover={onRecover} open />);
+  fireEvent.change(screen.getByLabelText(/TouchGrass ID/), { target: { value: "TG-234567" } });
+  const proceed = screen.getByRole("button", { name: "Continue" });
+  expect(proceed.hasAttribute("disabled")).toBe(true);
+  expect(screen.getByText(/Without a trusted Mac or the current key/)).toBeDefined();
+  expect(onRecover).not.toHaveBeenCalled();
+});
 
-  fireEvent.click(screen.getByRole("button", { name: "Recover on this Mac" }));
+test("Back returns keyboard focus to the masked key without submitting", () => {
+  const onRecover = vi.fn();
+  render(<RecoveryDialog onOpenChange={vi.fn()} onRecover={onRecover} open />);
+  reviewAccess();
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  expect(screen.getByLabelText("Recovery Key")).toBe(document.activeElement);
+  expect(onRecover).not.toHaveBeenCalled();
+});
+
+test("failure announces a generic error without displaying private details", async () => {
+  const onRecover = vi.fn().mockRejectedValue(new Error("private native detail"));
+  render(<RecoveryDialog onOpenChange={vi.fn()} onRecover={onRecover} open />);
+  reviewAccess();
+  fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
 
   await waitFor(() => {
-    expect(onRecover).toHaveBeenCalledWith({
-      recoveryKey: "",
-      touchGrassId: "",
-    });
-    expect(screen.getByRole("status").textContent).toContain("Profile recovery unavailable");
+    expect(screen.getByRole("alert").textContent).toContain("Check the key");
+    expect(screen.getByLabelText("Recovery Key")).toBe(document.activeElement);
   });
+  expect(document.body.textContent).not.toContain("private native detail");
+  expect(document.body.textContent).not.toContain(key);
+});
+
+test("Escape cancels the review and clears credentials", async () => {
+  const onOpenChange = vi.fn();
+  const onRecover = vi.fn();
+  render(<RecoveryDialog onOpenChange={onOpenChange} onRecover={onRecover} open />);
+  reviewAccess();
+  fireEvent.keyDown(document, { key: "Escape" });
+
+  await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  expect(onRecover).not.toHaveBeenCalled();
+  expect((screen.getByLabelText("Recovery Key") as HTMLInputElement).value).toBe("");
 });
 
 test("the dialog cannot be dismissed while recovery is running", async () => {
@@ -57,7 +122,8 @@ test("the dialog cannot be dismissed while recovery is running", async () => {
       }),
   );
   render(<RecoveryDialog onOpenChange={onOpenChange} onRecover={onRecover} open />);
-  fireEvent.click(screen.getByRole("button", { name: "Recover on this Mac" }));
+  reviewAccess();
+  fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
   await waitFor(() => expect(onRecover).toHaveBeenCalledOnce());
 
   fireEvent.keyDown(document, { key: "Escape" });

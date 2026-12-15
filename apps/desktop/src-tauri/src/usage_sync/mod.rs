@@ -221,6 +221,10 @@ pub(crate) struct UsageSyncSnapshot {
     /// UTC Unix time in milliseconds.
     pub(crate) observed_at: u64,
     pub(crate) observed_tokens: u64,
+    // Reconstruct the account total at delivery. The outbox stores only
+    // the segment so existing pending snapshots can retry after an upgrade.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    cumulative_tokens: Option<u64>,
     pub(crate) api_equivalent_cost: Option<SyncApiEquivalentCost>,
     pub(crate) correction_reason: Option<CorrectionReason>,
     pub(crate) correction_revision: Option<u64>,
@@ -240,6 +244,7 @@ impl UsageSyncSnapshot {
             coverage: aggregate.coverage,
             observed_at: aggregate.observed_at,
             observed_tokens: aggregate.observed_tokens,
+            cumulative_tokens: None,
             api_equivalent_cost: aggregate.api_equivalent_cost,
             correction_reason: aggregate.correction_reason,
             correction_revision,
@@ -1490,6 +1495,39 @@ enum GenerationSegment {
     Queue(DailyUsageAggregate),
 }
 
+fn load_generation_baseline(
+    connection: &Connection,
+    generation: u64,
+    provider: CodingProvider,
+    ranking_day: &str,
+) -> Result<Option<DailyUsageAggregate>, UsageSyncError> {
+    let json = connection
+        .query_row(
+            "SELECT aggregate_json FROM usage_sync_generation_baselines
+             WHERE active_generation = ?1 AND provider = ?2 AND ranking_day = ?3",
+            params![
+                to_database_integer(generation)?,
+                provider_database_value(provider),
+                ranking_day
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(json) = json else { return Ok(None) };
+    if json.len() > MAX_LOCAL_VALUE_BYTES {
+        return Err(UsageSyncError::STORAGE_UNAVAILABLE);
+    }
+    let baseline: DailyUsageAggregate =
+        serde_json::from_str(&json).map_err(|_| UsageSyncError::STORAGE_UNAVAILABLE)?;
+    baseline
+        .validate()
+        .map_err(|_| UsageSyncError::STORAGE_UNAVAILABLE)?;
+    if baseline.provider != provider || baseline.ranking_day != ranking_day {
+        return Err(UsageSyncError::STORAGE_UNAVAILABLE);
+    }
+    Ok(Some(baseline))
+}
+
 fn generation_segment(
     transaction: &Transaction<'_>,
     active_mac_generation: u64,
@@ -1518,16 +1556,13 @@ fn generation_segment(
     if aggregate.ranking_day != activation_day {
         return Ok(GenerationSegment::Queue(aggregate));
     }
-    let baseline_json = transaction
-        .query_row(
-            "SELECT aggregate_json
-             FROM usage_sync_generation_baselines
-             WHERE active_generation = ?1 AND provider = ?2 AND ranking_day = ?3",
-            params![generation, provider, aggregate.ranking_day],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    let Some(baseline_json) = baseline_json else {
+    let Some(baseline) = load_generation_baseline(
+        transaction,
+        active_mac_generation,
+        aggregate.provider,
+        &aggregate.ranking_day,
+    )?
+    else {
         if aggregate.observed_at < activated_at {
             return Ok(GenerationSegment::BaselineOnly);
         }
@@ -1548,17 +1583,6 @@ fn generation_segment(
         aggregate.validate()?;
         return Ok(GenerationSegment::Queue(aggregate));
     };
-    if baseline_json.len() > MAX_LOCAL_VALUE_BYTES {
-        return Err(UsageSyncError::STORAGE_UNAVAILABLE);
-    }
-    let baseline: DailyUsageAggregate =
-        serde_json::from_str(&baseline_json).map_err(|_| UsageSyncError::STORAGE_UNAVAILABLE)?;
-    baseline
-        .validate()
-        .map_err(|_| UsageSyncError::STORAGE_UNAVAILABLE)?;
-    if baseline.provider != aggregate.provider || baseline.ranking_day != aggregate.ranking_day {
-        return Err(UsageSyncError::STORAGE_UNAVAILABLE);
-    }
     if aggregate.observed_at < baseline.observed_at {
         return Ok(GenerationSegment::BaselineOnly);
     }
@@ -2841,7 +2865,7 @@ fn load_pending_usage_batch_for_day(
         if snapshot_json.len() > MAX_LOCAL_VALUE_BYTES {
             return Err(UsageSyncError::STORAGE_UNAVAILABLE);
         }
-        let snapshot: UsageSyncSnapshot = serde_json::from_str(&snapshot_json)
+        let mut snapshot: UsageSyncSnapshot = serde_json::from_str(&snapshot_json)
             .map_err(|_| UsageSyncError::STORAGE_UNAVAILABLE)?;
         snapshot
             .validate()
@@ -2861,6 +2885,22 @@ fn load_pending_usage_batch_for_day(
                 != correction_revision
         {
             return Err(UsageSyncError::STORAGE_UNAVAILABLE);
+        }
+        // A whole account report can include usage already synchronized by
+        // another Mac. Keep the local history and zero markers out of this field.
+        if active_mac_generation > 1
+            && snapshot.evidence_basis == SyncEvidenceBasis::ProviderReported
+            && snapshot.observed_tokens > 0
+            && let Some(baseline) = load_generation_baseline(
+                connection,
+                active_mac_generation,
+                snapshot.provider,
+                &ranking_day,
+            )?
+        {
+            let cumulative = baseline.observed_tokens + snapshot.observed_tokens;
+            validate_safe_integer(cumulative)?;
+            snapshot.cumulative_tokens = Some(cumulative);
         }
         snapshots.push(snapshot);
     }
@@ -6801,6 +6841,50 @@ mod tests {
     }
 
     #[test]
+    fn recovery_sends_the_account_total_only_with_a_positive_provider_segment() {
+        let database = PersistentTestDatabase::new("recovered-account");
+        let mut connection = database.connect();
+        let enabled = enabled_providers();
+        let initial = state_with_totals(
+            total(UsageEvidenceBasis::LocallyDerived, 20, NOW, None),
+            total(UsageEvidenceBasis::LocallyDerived, 90, NOW, None),
+        );
+        let later = now() + Duration::seconds(1);
+        let timestamp = later.format(&Rfc3339).unwrap();
+        let reconnected = state_with_totals(
+            total(UsageEvidenceBasis::ProviderReported, 140, &timestamp, None),
+            total(UsageEvidenceBasis::LocallyDerived, 100, &timestamp, None),
+        );
+        let transaction = connection.transaction().unwrap();
+        activate_generation(&transaction, 2).unwrap();
+        capture_generation_baselines(&transaction, 2, &initial, now(), now()).unwrap();
+        queue_current_utc_day(&transaction, 2, &reconnected, later, &enabled).unwrap();
+        transaction.commit().unwrap();
+        drop(connection);
+        for _ in 0..2 {
+            let batch = load_next_pending_usage_batch(&database.connect(), 2, later, &enabled)
+                .unwrap()
+                .unwrap();
+            let payload =
+                serde_json::to_value(batch.mutation_args(INSTALLATION_CREDENTIAL, later).unwrap())
+                    .unwrap();
+            let snapshots = payload["snapshots"].as_array().unwrap();
+            let codex = snapshots
+                .iter()
+                .find(|row| row["provider"] == "codex")
+                .unwrap();
+            assert_eq!(codex["observedTokens"], 120);
+            assert_eq!(codex["cumulativeTokens"], 140);
+            let claude = snapshots
+                .iter()
+                .find(|row| row["provider"] == "claude")
+                .unwrap();
+            assert_eq!(claude["observedTokens"], 10);
+            assert!(claude.get("cumulativeTokens").is_none());
+        }
+    }
+
+    #[test]
     fn partial_activation_baseline_without_growth_retries_zero_after_restart() {
         let database = PersistentTestDatabase::new("partial-baseline-zero-rollover");
         let mut connection = database.connect();
@@ -6849,9 +6933,13 @@ mod tests {
             pending.transfer_day_carryover.as_ref().unwrap().kind,
             TransferDayCarryoverKind::PendingSegment
         );
-        pending
-            .mutation_args(INSTALLATION_CREDENTIAL, next_day)
-            .unwrap();
+        let payload = serde_json::to_value(
+            pending
+                .mutation_args(INSTALLATION_CREDENTIAL, next_day)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(payload["snapshots"][0].get("cumulativeTokens").is_none());
 
         let committed = acknowledgement(
             &pending.snapshots()[0],

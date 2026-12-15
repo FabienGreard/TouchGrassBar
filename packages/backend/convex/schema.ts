@@ -14,6 +14,14 @@ import {
 } from "./model/values";
 
 export default defineSchema({
+  recoveryKeys: defineTable({
+    authSubject: v.string(),
+    digest: v.string(),
+    revokedGeneration: v.optional(v.number()),
+  })
+    .index("by_authSubject", ["authSubject"])
+    .index("by_digest", ["digest"]),
+
   signupProofs: defineTable({
     expiresAt: v.number(),
     nonceDigest: v.string(),
@@ -29,6 +37,8 @@ export default defineSchema({
     .index("by_touch_grass_id_key_and_expires_at", ["touchGrassIdKey", "expiresAt"]),
 
   tokenmaxxers: defineTable({
+    linkedDeviceIds: v.optional(v.array(v.id("devices"))),
+    lastIssuedGeneration: v.optional(v.number()),
     activeDeviceId: v.optional(v.id("devices")),
     activeAuthSessionId: v.union(v.string(), v.null()),
     authSessionGeneration: v.number(),
@@ -44,6 +54,8 @@ export default defineSchema({
     .index("by_last_synced_at", ["lastSyncedAt"]),
 
   devices: defineTable({
+    linkedSessionId: v.optional(v.string()),
+    sharedGeneration: v.optional(v.number()),
     tokenmaxxerId: v.id("tokenmaxxers"),
     installationCredentialDigest: v.string(),
     generation: v.number(),
@@ -85,6 +97,7 @@ export default defineSchema({
     .index("by_expiresAt", ["expiresAt"]),
 
   profileRecoveryAttempts: defineTable({
+    mode: v.optional(v.union(v.literal("add"), v.literal("recover"))),
     activatedAt: v.optional(v.number()),
     attemptDigest: v.string(),
     authFinalizationClaim: v.optional(v.string()),
@@ -104,6 +117,7 @@ export default defineSchema({
     .index("by_tokenmaxxer_id", ["tokenmaxxerId"]),
 
   usageBuckets: defineTable({
+    cumulativeTokens: v.optional(v.number()),
     deviceId: v.id("devices"),
     tokenmaxxerId: v.id("tokenmaxxers"),
     provider,

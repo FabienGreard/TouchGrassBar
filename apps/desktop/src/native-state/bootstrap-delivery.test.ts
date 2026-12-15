@@ -16,6 +16,7 @@ const bootstrapState = {
 } as const;
 
 const recoveryCredentials = {
+  mode: "add" as const,
   recoveryKey: "2".repeat(48),
   touchGrassId: "TG-234567",
 };
@@ -41,6 +42,30 @@ function port(): BootstrapPort {
 }
 
 describe("bootstrap delivery", () => {
+  test("invalid proof leaves the original setup available after cancel", async () => {
+    const native = port();
+    const delivery = createBootstrapDelivery(native);
+    await delivery.read();
+    const previous = delivery.getSnapshot();
+    native.recoverProfile = vi
+      .fn()
+      .mockResolvedValue({ ok: false, fault: { code: "profile-recovery-unavailable" } });
+    expect(await delivery.recoverProfile(recoveryCredentials)).toBe(false);
+    expect(delivery.getSnapshot()).toEqual(previous);
+    expect(native.hide).not.toHaveBeenCalled();
+  });
+
+  test("a failed refresh after native recovery never asks for the used key again", async () => {
+    const native = port();
+    native.read = vi
+      .fn()
+      .mockResolvedValue({ ok: false, fault: { code: "bootstrap-state-unavailable" } });
+    const delivery = createBootstrapDelivery(native);
+    expect(await delivery.recoverProfile(recoveryCredentials)).toBe(true);
+    expect(delivery.getSnapshot()).toMatchObject({ phase: "degraded", submitting: false });
+    expect(native.hide).toHaveBeenCalledOnce();
+  });
+
   test("keeps onboarding visible while Profile creation is Pending", async () => {
     const native = port();
     const delivery = createBootstrapDelivery(native);

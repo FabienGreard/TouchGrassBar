@@ -7,6 +7,7 @@ import {
 
 describe("Tauri bootstrap adapter", () => {
   const recoveryCredentials = {
+    mode: "add" as const,
     recoveryKey: "2".repeat(48),
     touchGrassId: "TG-234567",
   };

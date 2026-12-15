@@ -1,6 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { SETTINGS_NAVIGATION_EVENT, SETTINGS_RECOVERY_CLEAR_EVENT } from "@touchgrass/contracts";
+import {
+  SETTINGS_NAVIGATION_EVENT,
+  SETTINGS_RECOVERY_CLEAR_EVENT,
+  trustedMacSchema,
+} from "@touchgrass/contracts";
 
 import type {
   SettingsPort,
@@ -20,6 +24,8 @@ const defaultBindings: TauriSettingsBindings = {
 
 const recoveryKeyPattern = /^[23456789ABCDEFGHJKMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz]{48}$/;
 
+const trustedMacsSchema = trustedMacSchema.array();
+
 async function closedInvoke(
   bindings: TauriSettingsBindings,
   command: string,
@@ -37,6 +43,24 @@ function createTauriSettingsAdapter(
   bindings: TauriSettingsBindings = defaultBindings,
 ): SettingsPort {
   return {
+    listProfileMacs: async () => {
+      const outcome = await closedInvoke(bindings, "list_profile_macs", "profile-macs-unavailable");
+      if (!outcome.ok) return outcome;
+      const parsed = trustedMacsSchema.safeParse(outcome.value);
+      if (
+        !parsed.success ||
+        parsed.data.some((mac) => mac.generation < 1 || (mac.hasCurrentKey && !mac.current)) ||
+        parsed.data.filter((mac) => mac.current).length !== 1 ||
+        new Set(parsed.data.map((mac) => mac.generation)).size !== parsed.data.length
+      ) {
+        return { fault: { code: "profile-macs-unavailable" }, ok: false };
+      }
+      return { ok: true, value: parsed.data };
+    },
+    replaceRecoveryKey: () =>
+      closedInvoke(bindings, "replace_recovery_key", "recovery-key-unavailable"),
+    revokeProfileMac: (generation) =>
+      closedInvoke(bindings, "revoke_profile_mac", "profile-macs-unavailable", { generation }),
     openLoginItemsSettings: async () => {
       const outcome = await closedInvoke(
         bindings,
@@ -56,6 +80,7 @@ function createTauriSettingsAdapter(
         "recover_profile",
         "profile-recovery-unavailable",
         {
+          mode: credentials.mode,
           recoveryKey: credentials.recoveryKey,
           touchGrassId: credentials.touchGrassId,
         },

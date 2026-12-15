@@ -39,6 +39,7 @@ type NativeContractExport = {
   settingsRecoveryClearEvent: string;
   settingsStateSchema: JsonSchema;
   stateSchema: JsonSchema;
+  trustedMacSchema: JsonSchema;
   updateContractVersion: number;
   updateStateChangedEvent: string;
   updateStateSchema: JsonSchema;
@@ -254,6 +255,7 @@ export const refreshReceiptSchema = ${render(refreshReceiptSchema)};
 export const revisionNoticeSchema = ${render(revisionNoticeSchema)};
 export const settingsNavigationRequestSchema = ${render(settingsNavigationSchema)};
 export const settingsStateSchema = ${render({ ...settingsStateSchema, properties: { ...settingsStateSchema.properties, contractVersion: { const: contract.settingsContractVersion } } })};
+export const trustedMacSchema = ${render(contract.trustedMacSchema)};
 export const updateStateSchema = ${render({ ...updateStateSchema, properties: { ...updateStateSchema.properties, contractVersion: { const: contract.updateContractVersion } } })};
 
 ${ordered.map((name) => `export type ${name} = z.infer<typeof ${schemaName(name)}>;`).join("\n")}
@@ -265,6 +267,7 @@ export type RefreshReceipt = z.infer<typeof refreshReceiptSchema>;
 export type RevisionNotice = z.infer<typeof revisionNoticeSchema>;
 export type SettingsNavigationRequest = z.infer<typeof settingsNavigationRequestSchema>;
 export type SettingsState = z.infer<typeof settingsStateSchema>;
+export type TrustedMac = z.infer<typeof trustedMacSchema>;
 export type UpdateState = z.infer<typeof updateStateSchema>;
 `;
 

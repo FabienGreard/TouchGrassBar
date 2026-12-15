@@ -35,6 +35,12 @@ function touchGrassPolicy(
   const action = () => actionContext(ctx);
 
   return {
+    authorizeMac: (args) => action().runMutation(internal.auth.trustedMacs.authorizeMac, args),
+    replaceKey: (args) => action().runMutation(internal.auth.trustedMacs.replaceKey, args),
+    macAccess: (args) => action().runQuery(internal.auth.trustedMacs.macAccess, args),
+    findRecoveryId: (args) => action().runQuery(internal.auth.trustedMacs.findRecoveryId, args),
+    rememberVerifiedKey: (args) =>
+      action().runMutation(internal.auth.trustedMacs.rememberVerifiedKey, args),
     claimRecoveryAuthFinalization: (args) =>
       action().runMutation(internal.auth.profileRecovery.claimRecoveryAuthFinalization, args),
     authorizeProfileSession: (args) =>

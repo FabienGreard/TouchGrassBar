@@ -178,10 +178,20 @@ fn select_usage_day(
     if let Some((observed_tokens, observed_at)) = provider
         && local.is_none_or(|local| local.observed_tokens <= observed_tokens)
     {
+        // A later refresh can omit this day or report a smaller account scope.
+        // A bucket observed before midnight then leaves a gap for that day.
+        let incomplete = observed_at.to_offset(UtcOffset::UTC).date() == day
+            && evidence
+                .provider_observed_at
+                .is_some_and(|latest| latest > observed_at);
         return Some(SelectedUsageDay {
             observed_tokens,
             evidence_basis: UsageEvidenceBasis::ProviderReported,
-            coverage: UsageCoverage::Complete,
+            coverage: if incomplete {
+                UsageCoverage::Partial
+            } else {
+                UsageCoverage::Complete
+            },
             observed_at,
         });
     }

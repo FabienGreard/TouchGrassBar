@@ -60,11 +60,12 @@ export const ensureProfile = mutation({
       cleanDisplayName(args.displayName),
       touchGrassId,
     );
-    const activeDevice = await claimActiveDevice(ctx, tokenmaxxer._id, args.installationCredential);
-    await ctx.db.patch(tokenmaxxer._id, {
-      activeAuthSessionId: authUser.sessionId,
-      authSessionGeneration: activeDevice.generation,
-    });
+    const activeDevice = await claimActiveDevice(
+      ctx,
+      tokenmaxxer,
+      args.installationCredential,
+      authUser.sessionId,
+    );
     if (!Number.isSafeInteger(activeDevice.createdAt) || activeDevice.createdAt < 0) {
       return rejectAuthority();
     }

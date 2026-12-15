@@ -46,6 +46,7 @@ function createTauriBootstrapAdapter(
         "recover_profile",
         "profile-recovery-unavailable",
         {
+          mode: credentials.mode,
           recoveryKey: credentials.recoveryKey,
           touchGrassId: credentials.touchGrassId,
         },

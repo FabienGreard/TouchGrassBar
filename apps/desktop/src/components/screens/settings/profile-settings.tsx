@@ -3,11 +3,14 @@ import type { ProfileProvisioningStatus } from "@touchgrass/contracts";
 import { useEffect, useRef } from "react";
 
 import { useCopyText } from "@/components/use-copy-text";
+import { RecoveryInstructions } from "@/components/recovery-instructions";
 
+import { ConnectedMacs, type ProfileAccess } from "./connected-macs";
 import { ProfileEditor } from "./profile-editor";
 import { focusAndSelectRecoveryInput, maskRecoveryKeySuffix } from "./recovery-key-input";
 
 type SettingsProfile = {
+  access?: ProfileAccess;
   displayName: string;
   recoveryKeySuffix: string | null;
   touchGrassId: string;
@@ -40,6 +43,7 @@ function ProfileSettings({
   const pendingInitial = pendingName.slice(0, 1).toUpperCase();
   const recoveryInput = useRef<HTMLTextAreaElement>(null);
   const recoveryKeyVisible = recoveryKey !== null;
+  const outdated = profile?.access?.macs?.some((mac) => mac.current && !mac.hasCurrentKey);
   const { copyStatus, copyText } = useCopyText(recoveryKey ?? "");
   const recoveryKeyUnavailable =
     revealingRecoveryKey ||
@@ -78,13 +82,14 @@ function ProfileSettings({
           <ProfileCard data-profile-state="unavailable">
             <strong className="block text-[12px]">Profile unavailable</strong>
             <small className="mt-1 block text-[9px] leading-4 text-sheet-muted">
-              Profile state is not connected in this build.
+              Reopen Settings to check this Profile.
             </small>
           </ProfileCard>
         )
       ) : (
         <ProfileEditor
           displayName={profile.displayName}
+          key={profile.touchGrassId}
           onDisplayNameChange={onDisplayNameChange}
           touchGrassId={profile.touchGrassId}
         />
@@ -94,11 +99,16 @@ function ProfileSettings({
         data-profile-recovery-state="native-required"
       >
         <h2 className="m-0 text-[14px]">Recovery</h2>
-        <p className="mt-1 mb-4 text-[10px] leading-4 text-sheet-muted">
-          Manage recovery for this Profile.
-        </p>
+        <div className="mt-1 mb-4">
+          <RecoveryInstructions />
+        </div>
         <div className="grid gap-3">
-          {profile === null || profile.recoveryKeySuffix === null ? (
+          {outdated ? (
+            <p className="m-0 text-[10px] leading-4" role="note">
+              The key on this Mac is missing or out of date. Get the current key from another
+              trusted Mac or select Replace key below.
+            </p>
+          ) : profile === null || profile.recoveryKeySuffix === null ? (
             <div data-profile-recovery-key-state="unavailable">
               <strong className="block text-[12px]">Recovery Key unavailable</strong>
               <small className="mt-0.5 block text-[9px] text-sheet-muted">
@@ -112,6 +122,9 @@ function ProfileSettings({
               <strong className="block text-[12px]">Recovery Key</strong>
               <small className="mt-0.5 block text-[9px] text-sheet-muted">
                 Stored in this Mac’s Keychain.
+                {profile.access && !profile.access.macs
+                  ? " The key may have changed on another Mac."
+                  : ""}
               </small>
               {recoveryKeyVisible ? (
                 <div
@@ -199,9 +212,9 @@ function ProfileSettings({
           )}
           <div className="flex items-center justify-between gap-6 border-t border-sheet-line pt-4">
             <span>
-              <strong className="block text-[11px]">Recover from another Mac</strong>
+              <strong className="block text-[11px]">Add this Mac or recover a Profile</strong>
               <small className="mt-0.5 block text-[9px] leading-4 text-sheet-muted">
-                Enter the Recovery Key stored on your other Mac to restore its Profile here.
+                Use a saved key. If you forgot the ID, try the key alone.
               </small>
             </span>
             <Button
@@ -212,9 +225,14 @@ function ProfileSettings({
               Enter Recovery Key…
             </Button>
           </div>
-          <small aria-live="polite" className="block text-[9px] text-sheet-muted">
-            {recoveryFailed ? "Profile recovery failed. Try again." : ""}
-          </small>
+          {recoveryFailed ? (
+            <small aria-live="polite" className="block text-[9px] text-sheet-muted">
+              Profile recovery failed. Try again.
+            </small>
+          ) : null}
+          {profile?.access ? (
+            <ConnectedMacs access={profile.access} key={profile.touchGrassId} />
+          ) : null}
         </div>
       </section>
     </div>

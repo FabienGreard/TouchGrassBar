@@ -83,7 +83,7 @@ describe("production landing contract", () => {
       "PROMPT ENJOYER",
       "nora",
       "Friends",
-      "Codex and Claude, detected locally on your Mac.",
+      "Track Codex and Claude usage across your Macs with one Profile.",
       "Vibe code alone.",
       "Tokenmaxx together.",
       "Add your friends.",

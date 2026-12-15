@@ -65,6 +65,7 @@ export const refreshReceiptSchema = z.object({ accepted: z.boolean() }).strict()
 export const revisionNoticeSchema = z.object({ revision: z.string().regex(/^[1-9]\d*$/) }).strict();
 export const settingsNavigationRequestSchema = z.object({ section: settingsSectionSchema }).strict();
 export const settingsStateSchema = z.object({ contractVersion: z.literal(5), section: settingsSectionSchema, launchAtLogin: launchAtLoginStateSchema, profileProvisioning: profileProvisioningStatusSchema, displayName: z.string().nullable().optional(), recoveryKeySuffix: z.string().regex(new RegExp("^[23456789ABCDEFGHJKMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz]{3}$")).nullable().optional(), touchGrassId: z.string().nullable().optional(), providers: z.array(settingsProviderSchema).max(16) }).strict();
+export const trustedMacSchema = z.object({ generation: z.number().int().nonnegative(), activatedAt: z.number().int().nonnegative(), current: z.boolean(), hasCurrentKey: z.boolean() }).strict();
 export const updateStateSchema = z.object({ contractVersion: z.literal(2), automaticChecksEnabled: z.boolean(), currentVersion: z.string().min(1).max(64), onlineFeaturesPaused: z.boolean(), update: updateStatusSchema }).strict();
 
 export type AddTokenmaxxerStatusV1 = z.infer<typeof addTokenmaxxerStatusV1Schema>;
@@ -106,4 +107,5 @@ export type RefreshReceipt = z.infer<typeof refreshReceiptSchema>;
 export type RevisionNotice = z.infer<typeof revisionNoticeSchema>;
 export type SettingsNavigationRequest = z.infer<typeof settingsNavigationRequestSchema>;
 export type SettingsState = z.infer<typeof settingsStateSchema>;
+export type TrustedMac = z.infer<typeof trustedMacSchema>;
 export type UpdateState = z.infer<typeof updateStateSchema>;

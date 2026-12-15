@@ -4365,6 +4365,7 @@ pub fn native_contract_export() -> Value {
         "settingsRecoveryClearEvent": SETTINGS_RECOVERY_CLEAR_EVENT,
         "settingsStateSchema": settings_state_schema(),
         "stateSchema": native_contract_schema(),
+        "trustedMacSchema": schema_for!(crate::profile::TrustedMac),
         "updateContractVersion": UPDATE_CONTRACT_VERSION,
         "updateStateChangedEvent": UPDATE_STATE_CHANGED_EVENT,
         "updateStateSchema": update_state_schema(),

@@ -93,6 +93,12 @@ function SettingsCoordinator({
     typeof state.displayName === "string" &&
     typeof state.touchGrassId === "string"
       ? {
+          access: {
+            macs: view.profileMacs,
+            forgetMac: delivery.forgetMac,
+            refreshMacs: delivery.refreshMacs,
+            replaceRecoveryKey: delivery.replaceRecoveryKey,
+          },
           displayName: state.displayName,
           recoveryKeySuffix: state.recoveryKeySuffix ?? null,
           touchGrassId: state.touchGrassId,
@@ -145,6 +151,7 @@ function SettingsCoordinator({
           void delivery.revealRecoveryKey();
         }}
         onStartRecovery={() => {
+          void delivery.hideRecoveryKey();
           setRecoveryOpen(true);
         }}
         onSectionChange={delivery.selectSection}
@@ -164,6 +171,7 @@ function SettingsCoordinator({
         updateState={updateView.state}
       />
       <RecoveryDialog
+        currentId={profile?.touchGrassId}
         onOpenChange={setRecoveryOpen}
         onRecover={(credentials) => delivery.recoverProfile(credentials)}
         open={recoveryOpen}

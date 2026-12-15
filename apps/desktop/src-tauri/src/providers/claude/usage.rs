@@ -3826,11 +3826,16 @@ fn index_local_usage_with_budget(
     if scan_status == UsageScanStatus::Unavailable {
         parser_failure(ParserReason::ScanIncomplete);
     }
+    // A complete pass in one configuration cannot prove coverage for
+    // another configuration or authorize a decrease in its saved usage.
+    let covers_retained_sources = stored_files
+        .keys()
+        .all(|path| Path::new(path).starts_with(&transcripts_root));
     let aggregate_changed = refresh_daily_aggregates(
         &connection,
         cutoff,
         today,
-        scan_status == UsageScanStatus::Complete,
+        scan_status == UsageScanStatus::Complete && covers_retained_sources,
     )
     .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
     .ok()?;
@@ -5469,6 +5474,55 @@ mod tests {
         assert_eq!(merged.day, now().date());
         assert_eq!(merged.usage.observed_tokens(), Some(100));
         assert!(!merged.complete);
+    }
+
+    #[test]
+    fn reconnect_keeps_usage_from_an_unavailable_claude_configuration_without_recounting_copies() {
+        let first = FixtureRoot::new();
+        let second = FixtureRoot::new();
+        let message = |id, tokens| {
+            transcript_line(
+                id,
+                now() - Duration::minutes(1),
+                "claude-sonnet-4-5-20250929",
+                usage(tokens, 0, 0, 0),
+            )
+        };
+        let scan = |source: &FixtureRoot, at| {
+            scan_local_usage_at(&first.database(), &source.config(), &first.probe(), at).unwrap()
+        };
+        write_transcript(
+            &first.config().join("projects/project-a/session.jsonl"),
+            &[message("shared", 100)],
+        );
+        assert_eq!(
+            scan(&first, now()).daily_usage[&now().date()].observed_tokens,
+            100
+        );
+        write_transcript(
+            &second.config().join("projects/project-b/session.jsonl"),
+            &[message("shared", 100), message("distinct", 40)],
+        );
+        for source in [&second, &first, &second] {
+            let local = scan(source, now());
+            let total = project_usage_periods(Some(&local), now()).today;
+            assert!(
+                matches!(
+                    total,
+                    UsageTotal::Current {
+                        observed_tokens: 140,
+                        coverage: UsageCoverage::Partial,
+                        api_equivalent_cost_usd: Some(_),
+                        ..
+                    }
+                ),
+                "{total:?}"
+            );
+        }
+        let retained = scan(&first, now() + Duration::days(59));
+        assert_eq!(retained.daily_usage[&now().date()].observed_tokens, 140);
+        let expired = scan(&second, now() + Duration::days(60));
+        assert!(!expired.daily_usage.contains_key(&now().date()));
     }
 
     #[test]
