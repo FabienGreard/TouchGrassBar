@@ -53,7 +53,7 @@ test.each(["Claude", "Codex"])(
     const tool = name === "Claude" ? "Claude Code" : "Codex";
     await clickAccountButton(`Manage ${name} accounts`);
     await clickAccountButton(`Add ${name} account…`);
-    await clickAccountButton(`Set up in ${tool}`);
+    await screen.findByRole("dialog", { name: `Add ${name} account` });
     const input = await screen.findByRole("textbox", { name: "Account name" });
     fireEvent.change(input, { target: { value: "  Team  " } });
     await clickAccountButton(`Continue in ${tool}`);
@@ -64,7 +64,9 @@ test.each(["Claude", "Codex"])(
     expect(screen.getByText("Menu bar")).toBeTruthy();
     await clickAccountButton("Show Team in menu bar");
     await screen.findByRole("button", { name: `Show ${name} account 1 in menu bar` });
-    await clickAccountButton("Rename Team");
+    fireEvent.click(screen.getByText("Team"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Account name" })).toHaveProperty("value", "Team");
     fireEvent.change(await screen.findByRole("textbox", { name: "Account name" }), {
       target: { value: "Studio" },
     });
@@ -85,11 +87,8 @@ test("the weekly quota stays usable when Claude reports no five-hour limit", asy
   );
   await clickAccountButton("Manage Claude accounts");
   await screen.findByText("5-hour limit unavailable");
-  expect(
-    screen
-      .getByRole("progressbar", { name: "Claude account 1 weekly limit remaining" })
-      .getAttribute("aria-valuenow"),
-  ).toBe("80");
+  expect(screen.getByText(/^Weekly limit · 80% left · Reset /)).toBeTruthy();
+  expect(screen.queryByRole("progressbar")).toBeNull();
   expect(screen.queryByText("Some account data is unavailable.")).toBeNull();
 });
 
@@ -111,7 +110,6 @@ test("cancelling native sign-in closes only that request and a retry can report 
   openCodexAccounts();
   async function start() {
     await clickAccountButton("Add Codex account…");
-    await clickAccountButton("Set up in Codex");
     const input = await screen.findByRole("textbox", { name: "Account name" });
     fireEvent.change(input, { target: { value: "  " } });
     expect(screen.getByRole("button", { name: "Continue in Codex" }).hasAttribute("disabled")).toBe(
@@ -252,7 +250,7 @@ function openCodexAccounts(accountAdapter?: ProviderAccountsAdapter) {
 }
 
 test("reconnecting a sample account clears its stale quota warning", async () => {
-  openCodexAccounts(createPreviewAccounts());
+  openCodexAccounts(createPreviewAccounts(undefined, "failed"));
   await screen.findByText(/Could not read the account\./);
   await clickAccountButton("Disconnect Codex account 2");
   await clickAccountButton("Reconnect Codex account 2");

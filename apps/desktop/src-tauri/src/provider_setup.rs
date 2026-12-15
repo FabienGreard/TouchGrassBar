@@ -19,7 +19,7 @@ use crate::{
         accounts::{self, AccountChange},
         login::{self, LoginFailure},
     },
-    require_settings,
+    require_panel_or_settings, require_settings,
     sanitized::NativeCore,
 };
 
@@ -204,11 +204,13 @@ pub(crate) fn cancel_provider_sign_in(
 #[tauri::command]
 pub(crate) async fn rename_provider_account(
     window: WebviewWindow,
+    core: State<'_, NativeCore>,
     provider: CodingProvider,
     slot: u32,
     name: String,
 ) -> Result<AccountChange, String> {
-    change_account(&window, move |path| {
+    require_settings(&window)?;
+    edit_account(&window, &core, provider, move |path| {
         accounts::rename(path, provider, slot, &name)
     })
     .await
@@ -221,25 +223,42 @@ pub(crate) async fn select_provider_account(
     provider: CodingProvider,
     slot: u32,
 ) -> Result<AccountChange, String> {
-    let outcome =
-        change_account(&window, move |path| accounts::select(path, provider, slot)).await?;
-    if matches!(outcome, AccountChange::Saved) {
-        refresh_accounts(&core, provider).await;
-    }
-    Ok(outcome)
+    require_panel_or_settings(&window)?;
+    edit_account(&window, &core, provider, move |path| {
+        accounts::select(path, provider, slot)
+    })
+    .await
 }
 
-pub(crate) async fn refresh_accounts(core: &NativeCore, provider: CodingProvider) {
+async fn edit_account(
+    window: &WebviewWindow,
+    core: &NativeCore,
+    provider: CodingProvider,
+    action: impl FnOnce(&Path) -> Result<(), ()> + Send + 'static,
+) -> Result<AccountChange, String> {
     let core = core.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || core.provider_accounts_changed(provider))
-        .await;
+    with_account_database(window, move |path| {
+        action(path)?;
+        core.provider_accounts_changed(provider).map_err(|_| ())
+    })
+    .await
 }
 
-async fn change_account(
+// Connecting and disconnecting an account changes the set of sources to
+// probe. Selecting or renaming an account uses the existing readings.
+pub(crate) async fn refresh_accounts(core: &NativeCore, provider: CodingProvider) {
+    let projection = core.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        projection.provider_accounts_changed(provider)
+    })
+    .await;
+    let _ = core.request_provider_refresh();
+}
+
+async fn with_account_database(
     window: &WebviewWindow,
     action: impl FnOnce(&Path) -> Result<(), ()> + Send + 'static,
 ) -> Result<AccountChange, String> {
-    require_settings(window)?;
     let Some(path) = account_database(window) else {
         return Ok(AccountChange::Unavailable);
     };
@@ -287,7 +306,8 @@ pub(crate) async fn copy_provider_launch_command(
     provider: CodingProvider,
     slot: u32,
 ) -> Result<AccountChange, String> {
-    change_account(&window, move |path| {
+    require_settings(&window)?;
+    with_account_database(&window, move |path| {
         let root = accounts::managed_root(path, provider, slot)?;
         if !login::is_managed_root(path, provider, &root) {
             return Err(());

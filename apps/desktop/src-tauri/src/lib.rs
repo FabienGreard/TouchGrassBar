@@ -1101,7 +1101,7 @@ fn require_settings_or_onboarding(window: &WebviewWindow) -> Result<(), String> 
         .ok_or_else(|| "command unavailable for this window".to_owned())
 }
 
-fn require_update_surface(window: &WebviewWindow) -> Result<(), String> {
+fn require_panel_or_settings(window: &WebviewWindow) -> Result<(), String> {
     matches!(window.label(), PANEL_LABEL | SETTINGS_LABEL)
         .then_some(())
         .ok_or_else(|| "command unavailable for this window".to_owned())
@@ -1124,7 +1124,7 @@ fn get_update_state(
     window: WebviewWindow,
     runtime: State<'_, UpdateRuntime>,
 ) -> Result<UpdateStateV1, String> {
-    require_update_surface(&window)?;
+    require_panel_or_settings(&window)?;
     Ok(runtime.state())
 }
 
@@ -1133,7 +1133,7 @@ fn check_for_updates(
     window: WebviewWindow,
     runtime: State<'_, UpdateRuntime>,
 ) -> Result<UpdateStateV1, String> {
-    require_update_surface(&window)?;
+    require_panel_or_settings(&window)?;
     Ok(runtime.request_manual_check())
 }
 
@@ -1142,7 +1142,7 @@ fn install_update(
     window: WebviewWindow,
     runtime: State<'_, UpdateRuntime>,
 ) -> Result<UpdateStateV1, String> {
-    require_update_surface(&window)?;
+    require_panel_or_settings(&window)?;
     Ok(runtime.request_install())
 }
 
@@ -1151,7 +1151,7 @@ fn retry_update(
     window: WebviewWindow,
     runtime: State<'_, UpdateRuntime>,
 ) -> Result<UpdateStateV1, String> {
-    require_update_surface(&window)?;
+    require_panel_or_settings(&window)?;
     Ok(runtime.retry())
 }
 
@@ -1167,7 +1167,7 @@ fn set_automatic_update_checks(
 
 #[tauri::command]
 fn open_latest_dmg(window: WebviewWindow, runtime: State<'_, UpdateRuntime>) -> Result<(), String> {
-    require_update_surface(&window)?;
+    require_panel_or_settings(&window)?;
     runtime.open_latest_dmg().map_err(str::to_owned)
 }
 

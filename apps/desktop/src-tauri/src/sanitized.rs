@@ -104,6 +104,8 @@ pub struct SanitizedDesktopStateV3 {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderPresentation {
     pub provider: CodingProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) account: Option<crate::providers::accounts::PanelProviderAccount>,
     #[schemars(length(min = 1, max = 40))]
     pub display_name: String,
     pub presence: ProviderPresenceStatus,
@@ -182,6 +184,7 @@ impl LegacySanitizedDesktopState {
                     });
                 ProviderPresentation {
                     provider,
+                    account: None,
                     display_name: descriptor.display_name.to_owned(),
                     presence: detect_provider_presence(provider),
                     quota,
@@ -250,6 +253,7 @@ impl SanitizedDesktopStateV3 {
                     .unwrap_or_else(|| ProviderPresentation::unavailable(descriptor.provider));
                 if !enablement.is_provider_enabled(descriptor.provider) {
                     disabled_providers.push(descriptor.provider);
+                    presentation.account = None;
                     presentation.quota = ProviderSnapshot::Unavailable {
                         provider: descriptor.provider,
                         quota_lanes: [],
@@ -318,10 +322,33 @@ pub(crate) fn preferred_top_model(
 }
 
 impl ProviderPresentation {
+    fn load_panel_account(&mut self, connection: &Connection) -> Result<bool, &'static str> {
+        let selection = crate::providers::accounts::panel_selection(connection, self.provider)
+            .map_err(|_| "native state unavailable")?;
+        let previous_slot = self.account.as_ref().map(|account| account.slot);
+        let slot = selection.as_ref().map(|item| item.account.slot);
+        // A pre-account snapshot can contain the default account's last good
+        // quota. Never carry that reading to a different or disconnected slot.
+        let legacy_default =
+            previous_slot.is_none() && selection.as_ref().is_some_and(|item| item.original_only);
+        if (previous_slot != slot || slot.is_none()) && !legacy_default {
+            self.quota = selection
+                .as_ref()
+                .and_then(|item| item.quota.clone())
+                .unwrap_or(ProviderSnapshot::Unavailable {
+                    provider: self.provider,
+                    quota_lanes: [],
+                });
+        }
+        self.account = selection.map(|item| item.account);
+        Ok(previous_slot != slot)
+    }
+
     pub(crate) fn unavailable(provider: CodingProvider) -> Self {
         let descriptor = provider_descriptor(provider);
         Self {
             provider,
+            account: None,
             display_name: descriptor.display_name.to_owned(),
             presence: ProviderPresenceStatus::Unavailable,
             quota: ProviderSnapshot::Unavailable {
@@ -1767,6 +1794,11 @@ impl CachedProjection {
                 }
                 .unwrap_or_else(|| ProviderPresentation::unavailable(descriptor.provider));
                 presentation.display_name = descriptor.display_name.to_owned();
+                // Account navigation belongs to the registered selection, not
+                // the provider observation from a refresh worker.
+                presentation.account = cached
+                    .provider(descriptor.provider)
+                    .and_then(|provider| provider.account.clone());
                 presentation
             })
             .collect();
@@ -2956,7 +2988,16 @@ impl NativeCore {
         let now = clock.now();
         let mut initial = unavailable_state_at(1, now);
         drop(initial.apply_provider_enablement(enablement.as_ref()));
-        let (store, state) = SqliteReadModelStore::open(path, &initial)?;
+        let (store, mut state) = SqliteReadModelStore::open(path, &initial)?;
+        if store
+            .connection
+            .table_exists(None, "provider_accounts")
+            .map_err(|_| "native state unavailable")?
+        {
+            for presentation in &mut state.providers {
+                presentation.load_panel_account(&store.connection)?;
+            }
+        }
         let mut store = ReadModelStore::Persistent(Box::new(store));
         let projection = Arc::new(CachedProjection::new(
             state,
@@ -3133,21 +3174,18 @@ impl NativeCore {
             .store
             .lock()
             .map_err(|_| "native state unavailable")?;
+        let mut snapshot = self.inner.projection.snapshot()?;
+        let ReadModelStore::Persistent(db) = &*store else {
+            return Err("native state unavailable");
+        };
+        let presentation = snapshot
+            .provider_mut(provider)
+            .ok_or("native state unavailable")?;
+        let switched = presentation.load_panel_account(&db.connection)?;
         // A refresh for the old selection can still be in flight. Its progress
         // checks this generation under the same lock before every commit.
-        self.inner.coordinator.note_provider_setting_commit();
-        let mut snapshot = self.inner.projection.snapshot()?;
-        if let Some(presentation) = snapshot.provider_mut(provider) {
-            presentation.quota = match &*store {
-                ReadModelStore::Persistent(db) => {
-                    crate::providers::accounts::selected_quota(&db.connection, provider)
-                }
-                ReadModelStore::Memory => None,
-            }
-            .unwrap_or(ProviderSnapshot::Unavailable {
-                provider,
-                quota_lanes: [],
-            });
+        if switched {
+            self.inner.coordinator.note_provider_setting_commit();
         }
         let commit = self.inner.projection.commit_transitioned_snapshot(
             &mut store,
@@ -3161,7 +3199,17 @@ impl NativeCore {
         if commit.pending_usage_changed {
             self.inner.usage_sync_requests.request();
         }
-        self.request_provider_refresh().map(|_| ())
+        if switched
+            && self
+                .inner
+                .coordinator
+                .inbox
+                .in_flight
+                .load(Ordering::Acquire)
+        {
+            self.request_provider_refresh()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn provider_enablement_changed(
@@ -4801,6 +4849,7 @@ mod tests {
             providers: vec![
                 ProviderPresentation {
                     provider: CodingProvider::Codex,
+                    account: None,
                     display_name: "Codex".to_owned(),
                     presence: ProviderPresenceStatus::Detected,
                     quota: ProviderSnapshot::Current {
@@ -4819,6 +4868,7 @@ mod tests {
                 },
                 ProviderPresentation {
                     provider: CodingProvider::Claude,
+                    account: None,
                     display_name: "Claude".to_owned(),
                     presence: ProviderPresenceStatus::NotDetected,
                     quota: ProviderSnapshot::Unavailable {
@@ -8212,6 +8262,137 @@ mod tests {
         assert_eq!(source.runs.load(Ordering::SeqCst), 2);
         source.started.wait();
         source.release.wait();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn panel_exposes_seven_connected_account_dots_around_the_selection() {
+        use crate::providers::accounts;
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("app.sqlite3");
+        crate::database::prepare(&db).unwrap();
+        let provider = CodingProvider::Claude;
+        for slot in 2..=10 {
+            let folder = temp.path().join(format!("private-folder-{slot}"));
+            fs::create_dir_all(folder.join("projects")).unwrap();
+            accounts::add_named(&db, provider, &folder, &format!("Account {slot}"), false).unwrap();
+        }
+        accounts::set_connected(&db, provider, 9, false).unwrap();
+        accounts::select(&db, provider, 10).unwrap();
+        let policy = Arc::new(ClaudeTogglePolicy {
+            enabled: AtomicBool::new(true),
+        });
+        let core = NativeCore::open_without_launch_with_enablement(
+            &db,
+            Arc::new(FixtureClock::new(test_time())),
+            Arc::new(CachedProjectionRefreshAdapter),
+            policy.clone(),
+        )
+        .unwrap();
+        let panel = || serde_json::to_value(core.panel_state().unwrap()).unwrap();
+        let visible = panel();
+        assert_eq!(
+            visible["providers"][1]["account"],
+            json!({
+                "slot": 10, "name": "Account 10", "position": 9, "total": 9,
+                "previousSlot": 8, "nextSlot": 1,
+                "dots": [
+                    {"slot": 3, "name": "Account 3"},
+                    {"slot": 4, "name": "Account 4"},
+                    {"slot": 5, "name": "Account 5"},
+                    {"slot": 6, "name": "Account 6"},
+                    {"slot": 7, "name": "Account 7"},
+                    {"slot": 8, "name": "Account 8"},
+                    {"slot": 10, "name": "Account 10"}
+                ]
+            })
+        );
+        assert!(!visible.to_string().contains("private-folder"));
+        assert!(!visible.to_string().contains("Account 9"));
+        assert_eq!(
+            visible["providers"][0]["account"],
+            json!({
+                "slot": 1, "name": null, "position": 1, "total": 1,
+                "previousSlot": 1, "nextSlot": 1,
+                "dots": [{"slot": 1, "name": null}]
+            })
+        );
+        for (slot, slots) in [(5, [2, 3, 4, 5, 6, 7, 8]), (1, [1, 2, 3, 4, 5, 6, 7])] {
+            accounts::select(&db, provider, slot).unwrap();
+            core.provider_accounts_changed(provider).unwrap();
+            let visible = panel();
+            let dots = visible["providers"][1]["account"]["dots"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                dots.iter()
+                    .map(|dot| dot["slot"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                slots
+            );
+        }
+        policy.enabled.store(false, Ordering::Release);
+        core.provider_enablement_changed(provider, false).unwrap();
+        assert!(panel()["providers"][1].get("account").is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn panel_switches_and_settings_renames_publish_without_starting_new_probes() {
+        use crate::providers::accounts;
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("app.sqlite3");
+        crate::database::prepare(&db).unwrap();
+        let provider = CodingProvider::Codex;
+        let folder = temp.path().join("private-path");
+        fs::create_dir_all(folder.join("sessions")).unwrap();
+        accounts::add_named(&db, provider, &folder, "Studio", false).unwrap();
+        let clock = Arc::new(FixtureClock::new(test_time()));
+        let source = Arc::new(ScriptedRefreshSource::new([Ok(Some(observed_state(
+            test_time(),
+            42,
+        )))]));
+        let core = NativeCore::open_without_launch(&db, clock, source.clone()).unwrap();
+        let notices = core.revision_notices().unwrap();
+        let selected = || {
+            serde_json::to_value(core.panel_state().unwrap()).unwrap()["providers"][0]["account"]
+                .clone()
+        };
+
+        accounts::select(&db, provider, 2).unwrap();
+        core.provider_accounts_changed(provider).unwrap();
+        assert_eq!(
+            selected(),
+            json!({
+                "slot": 2, "name": "Studio", "position": 2, "total": 2,
+                "previousSlot": 1, "nextSlot": 1,
+                "dots": [{"slot": 1, "name": null}, {"slot": 2, "name": "Studio"}]
+            })
+        );
+        notices.try_recv().unwrap();
+        accounts::rename(&db, provider, 2, "Work").unwrap();
+        core.provider_accounts_changed(provider).unwrap();
+        assert_eq!(selected()["name"], "Work");
+        assert_eq!(selected()["dots"][1]["name"], "Work");
+        notices.try_recv().unwrap();
+        core.wait_for_refresh_completion().unwrap();
+        assert_eq!(source.runs.load(Ordering::Acquire), 0);
+
+        core.request_refresh(RefreshSource::Manual).unwrap();
+        core.wait_for_refresh_completion().unwrap();
+        assert_eq!(selected()["name"], "Work");
+        assert_eq!(
+            core.panel_state().unwrap().combined_usage.today,
+            observed_state(test_time(), 42).combined_usage.today
+        );
+        accounts::set_connected(&db, provider, 2, false).unwrap();
+        core.provider_accounts_changed(provider).unwrap();
+        assert_eq!(selected()["slot"], 1);
+        accounts::set_connected(&db, provider, 1, false).unwrap();
+        core.provider_accounts_changed(provider).unwrap();
+        assert!(selected().is_null());
     }
 
     #[test]

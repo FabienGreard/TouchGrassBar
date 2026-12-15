@@ -2,7 +2,6 @@ import { createUsageDemoHistory } from "@touchgrass/ui/lib/usage-demo";
 import {
   CONTRACT_VERSION,
   type CodingProvider,
-  type ProviderSnapshot,
   type SanitizedDesktopState,
   type SyncState,
   type SyncStatus,
@@ -15,6 +14,7 @@ import {
 
 import type { SanitizedDesktopStatePort } from "@/native-state/sanitized-desktop-state-delivery";
 import type { BrowserFixtureName } from "@/dev/preview-scenario";
+import type { PreviewPanelAccounts } from "@/dev/preview-accounts";
 
 type ProviderEnablement = Readonly<Record<CodingProvider, boolean>>;
 type ObservedUsageTotal = Exclude<UsageTotal, { availability: "unavailable" }>;
@@ -382,21 +382,33 @@ export function createBrowserSanitizedDesktopStateAdapter(
   now = () => new Date(),
   providerEnablement: ProviderEnablement = allProvidersEnabled,
   syncStatus: SyncStatus = "unavailable",
-  panelQuota?: (provider: CodingProvider) => ProviderSnapshot,
+  accounts?: PreviewPanelAccounts,
 ): SanitizedDesktopStatePort {
   const state = fixture(name, now(), syncStatus);
-  if (panelQuota && (name === "current" || name === "update")) {
-    for (const presentation of state.providers)
-      presentation.quota = panelQuota(presentation.provider);
-  }
+  const panel = name === "current" || name === "update" ? accounts : undefined;
   const snapshot = projectProviderEnablement(state, providerEnablement);
+  function readPanel() {
+    if (panel) {
+      for (const presentation of snapshot.providers) {
+        if (providerEnablement[presentation.provider])
+          Object.assign(presentation, panel.panelAccount(presentation.provider));
+      }
+    }
+    return snapshot;
+  }
 
   return {
     readSnapshot: () =>
       name === "loading"
         ? new Promise<never>(() => undefined)
-        : Promise.resolve({ ok: true, value: snapshot } as const),
+        : Promise.resolve({ ok: true, value: readPanel() } as const),
     requestRefresh: () => Promise.resolve({ ok: true, value: { accepted: true } } as const),
-    subscribeToInvalidations: () => Promise.resolve({ ok: true, value: () => undefined } as const),
+    subscribeToInvalidations: async (receive) => {
+      const stop = panel?.subscribe(() => {
+        snapshot.revision = String(Number(snapshot.revision) + 1);
+        receive({ kind: "revision", notice: { revision: snapshot.revision } });
+      });
+      return { ok: true, value: stop ?? (() => undefined) };
+    },
   };
 }

@@ -1,11 +1,13 @@
 import {
   ArrowExpand01Icon as HugeArrowExpand01Icon,
   ArrowShrink02Icon as HugeArrowShrink02Icon,
+  Cancel01Icon,
   CheckIcon as HugeCheckIcon,
   Download04Icon as HugeDownloadIcon,
   GripVerticalIcon as HugeGripVerticalIcon,
   MoreHorizontalCircle01Icon,
   MoreHorizontalIcon,
+  PencilEdit02Icon,
   RankingIcon as HugeRankingIcon,
   Refresh03Icon as HugeRefreshIcon,
   Settings01Icon,
@@ -67,6 +69,8 @@ function createIcon(icon: IconSvgElement, displayName: string) {
 }
 
 const CheckIcon: TouchGrassIcon = createIcon(HugeCheckIcon, "CheckIcon");
+const CloseIcon: TouchGrassIcon = createIcon(Cancel01Icon, "CloseIcon");
+const PencilIcon: TouchGrassIcon = createIcon(PencilEdit02Icon, "PencilIcon");
 const ArrowExpand01Icon: TouchGrassIcon = createIcon(HugeArrowExpand01Icon, "ArrowExpand01Icon");
 const ArrowShrink02Icon: TouchGrassIcon = createIcon(HugeArrowShrink02Icon, "ArrowShrink02Icon");
 const DownloadIcon: TouchGrassIcon = createIcon(HugeDownloadIcon, "DownloadIcon");
@@ -85,10 +89,12 @@ export {
   ArrowExpand01Icon,
   ArrowShrink02Icon,
   CheckIcon,
+  CloseIcon,
   DownloadIcon,
   EllipsisIcon,
   GripVerticalIcon,
   InviteIcon,
+  PencilIcon,
   RankingIcon,
   ProviderStatusIcon,
   RefreshIcon,

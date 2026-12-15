@@ -1,5 +1,6 @@
 //! Account folders and probe state stay on this Mac. Settings receives local
-//! names, slot numbers, connection status, and sanitized quota readings.
+//! names, slot numbers, connection status, and sanitized quota readings. The
+//! panel receives one selected quota and a bounded set of connected names.
 
 use std::{
     env,
@@ -12,7 +13,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, params,
     types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
@@ -90,6 +91,113 @@ pub(crate) struct AccountSummary {
     connected: bool,
     reading: AccountReading,
     quota: Option<ProviderSnapshot>,
+}
+
+const PANEL_DOTS: u32 = 7;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+struct PanelAccountDot {
+    #[schemars(range(min = 1))]
+    slot: u32,
+    #[schemars(length(min = 1, max = 32))]
+    name: Option<String>,
+}
+
+/// Connected slots are stable when Settings pages change. Position counts
+/// only the connected accounts, including those outside the visible dots.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PanelProviderAccount {
+    #[schemars(range(min = 1))]
+    pub(crate) slot: u32,
+    #[schemars(length(min = 1, max = 32))]
+    name: Option<String>,
+    #[schemars(range(min = 1))]
+    position: u32,
+    #[schemars(range(min = 1))]
+    total: u32,
+    #[schemars(range(min = 1))]
+    previous_slot: u32,
+    #[schemars(range(min = 1))]
+    next_slot: u32,
+    #[schemars(length(min = 1, max = PANEL_DOTS))]
+    dots: Vec<PanelAccountDot>,
+}
+
+pub(crate) struct PanelSelection {
+    pub(crate) account: PanelProviderAccount,
+    pub(crate) quota: Option<ProviderSnapshot>,
+    pub(crate) original_only: bool,
+}
+
+fn panel_dots(
+    connection: &Connection,
+    provider: CodingProvider,
+    position: u32,
+    total: u32,
+) -> rusqlite::Result<Vec<PanelAccountDot>> {
+    let offset = position
+        .saturating_sub(1 + PANEL_DOTS / 2)
+        .min(total.saturating_sub(PANEL_DOTS));
+    connection
+        .prepare(
+            "SELECT slot, name FROM provider_accounts
+             WHERE provider = ?1 AND connected = 1 ORDER BY slot LIMIT ?2 OFFSET ?3",
+        )?
+        .query_map(
+            params![provider_storage_key(provider), PANEL_DOTS, offset],
+            |row| {
+                Ok(PanelAccountDot {
+                    slot: row.get(0)?,
+                    name: row.get(1)?,
+                })
+            },
+        )?
+        .collect()
+}
+
+// Keep the outer query open while reading the dots. Both reads then share
+// the same SQLite snapshot, even if Settings disconnects an account.
+pub(crate) fn panel_selection(
+    connection: &Connection,
+    provider: CodingProvider,
+) -> rusqlite::Result<Option<PanelSelection>> {
+    connection
+        .query_row(
+            "SELECT slot, name, ROW_NUMBER() OVER slots, COUNT(*) OVER (),
+                    COALESCE(LAG(slot) OVER slots, MAX(slot) OVER ()),
+                    COALESCE(LEAD(slot) OVER slots, MIN(slot) OVER ()), reading, quota_json,
+                    slot = 1 AND generation = 1 AND NOT EXISTS (
+                       SELECT 1 FROM provider_accounts WHERE provider = ?1 AND slot > 1
+                    )
+             FROM provider_accounts WHERE provider = ?1 AND connected = 1
+             WINDOW slots AS (ORDER BY slot)
+             ORDER BY selected DESC, slot LIMIT 1",
+            [provider_storage_key(provider)],
+            |row| {
+                let position = row.get(2)?;
+                let total = row.get(3)?;
+                Ok(PanelSelection {
+                    account: PanelProviderAccount {
+                        slot: row.get(0)?,
+                        name: row.get(1)?,
+                        position,
+                        total,
+                        previous_slot: row.get(4)?,
+                        next_slot: row.get(5)?,
+                        dots: panel_dots(connection, provider, position, total)?,
+                    },
+                    quota: cached_quota(
+                        provider,
+                        &row.get(6)?,
+                        row.get(7)?,
+                        OffsetDateTime::now_utc(),
+                    ),
+                    original_only: row.get(8)?,
+                })
+            },
+        )
+        .optional()
 }
 
 pub(super) struct Account {
@@ -203,7 +311,7 @@ pub(super) fn incomplete(path: &Path, provider: CodingProvider) -> bool {
 pub(crate) fn list(path: &Path, provider: CodingProvider, page: u32) -> AccountPage {
     let offset = i64::from(page) * PAGE_SIZE as i64;
     let Ok(mut accounts) =
-        open(path).and_then(|db| read_summaries(&db, provider, false, PAGE_SIZE + 1, offset))
+        open(path).and_then(|db| read_summaries(&db, provider, PAGE_SIZE + 1, offset))
     else {
         return AccountPage::Unavailable;
     };
@@ -212,21 +320,28 @@ pub(crate) fn list(path: &Path, provider: CodingProvider, page: u32) -> AccountP
     AccountPage::Available { accounts, has_more }
 }
 
-pub(crate) fn selected_quota(
-    connection: &Connection,
+fn cached_quota(
     provider: CodingProvider,
+    reading: &AccountReading,
+    raw: Option<String>,
+    now: OffsetDateTime,
 ) -> Option<ProviderSnapshot> {
-    read_summaries(connection, provider, true, 1, 0)
-        .ok()?
-        .into_iter()
-        .next()?
-        .quota
+    let quota = serde_json::from_str::<ProviderSnapshot>(&raw?).ok()?;
+    if quota.provider() != provider {
+        return None;
+    }
+    Some(
+        if *reading == AccountReading::Failed || quota.needs_refresh(now) {
+            quota.transition_on_restore().0
+        } else {
+            quota
+        },
+    )
 }
 
 fn read_summaries(
     connection: &Connection,
     provider: CodingProvider,
-    connected_only: bool,
     limit: usize,
     offset: i64,
 ) -> Result<Vec<AccountSummary>, ()> {
@@ -238,30 +353,14 @@ fn read_summaries(
                              WHERE provider = ?1 AND connected = 1
                              ORDER BY selected DESC, slot LIMIT 1) AS in_menu
              FROM provider_accounts
-             WHERE provider = ?1 AND (?2 = 0 OR connected = 1)
-             ORDER BY CASE WHEN ?2 THEN in_menu ELSE 0 END DESC, slot LIMIT ?3 OFFSET ?4",
+             WHERE provider = ?1 ORDER BY slot LIMIT ?2 OFFSET ?3",
         )
         .map_err(|_| ())?
         .query_map(
-            params![
-                provider_storage_key(provider),
-                connected_only,
-                limit,
-                offset
-            ],
+            params![provider_storage_key(provider), limit, offset],
             |row| {
                 let reading = row.get::<_, AccountReading>(2)?;
-                let quota = row
-                    .get::<_, Option<String>>(3)?
-                    .and_then(|value| serde_json::from_str::<ProviderSnapshot>(&value).ok())
-                    .filter(|quota| quota.provider() == provider)
-                    .map(|quota| {
-                        if reading == AccountReading::Failed || quota.needs_refresh(now) {
-                            quota.transition_on_restore().0
-                        } else {
-                            quota
-                        }
-                    });
+                let quota = cached_quota(provider, &reading, row.get(3)?, now);
                 Ok(AccountSummary {
                     slot: row.get(0)?,
                     connected: row.get(1)?,
@@ -554,22 +653,19 @@ pub(super) fn refresh(
     }
     attempt.remaining()?;
     let connection = open(path).map_err(|_| RefreshFailure::SourceUnavailable)?;
-    let summaries = read_summaries(&connection, provider, true, 1, 0)
-        .map_err(|_| RefreshFailure::SourceUnavailable)?;
+    let selection =
+        panel_selection(&connection, provider).map_err(|_| RefreshFailure::SourceUnavailable)?;
     let unavailable = Some(ProviderSnapshot::Unavailable {
         provider,
         quota_lanes: [],
     });
-    let Some(primary) = summaries.into_iter().next() else {
+    let Some(primary) = selection else {
         return Ok(unavailable);
     };
     if primary.quota.is_none() {
         // Once another slot exists, the cached panel quota may belong to a
         // disconnected profile. Only the original account can inherit it.
-        let original_only = primary.slot == 1
-            && accounts.len() == 1
-            && accounts[0].generation == 1
-            && matches!(has_additional_folders(&connection, provider), Ok(false));
+        let original_only = primary.original_only && accounts.len() == 1;
         return Ok(if original_only { None } else { unavailable });
     }
     Ok(primary.quota)

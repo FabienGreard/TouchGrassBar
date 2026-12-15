@@ -60,10 +60,13 @@ directory. A background refresh cannot start sign-in. Disconnecting keeps the
 folder, sign-in and recorded history. A late probe cannot replace a result from
 a later connection.
 
-Settings receives local names and quota readings. Only an explicit copy action
-puts the launch command and local folder path on the clipboard. The panel uses
-the selected connected account for each provider. If there is no selection,
-it uses the first connected account. This choice affects only the quota display.
+Only Settings can rename an account. Only an explicit copy action puts the
+launch command and local folder path on the clipboard. The panel uses the
+selected connected account for each provider. If there is no selection,
+it uses the first connected account. The cached snapshot includes the local
+names and slots for up to seven dots and the slots for the previous and next
+accounts. Switching accounts updates the selected quota and menu bar meter
+together. It leaves the provider sign-in and usage totals unchanged.
 
 ## Count shared work once
 

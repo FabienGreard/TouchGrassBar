@@ -6,18 +6,17 @@ import {
   Button,
   Input,
 } from "@touchgrass/ui";
-import type { AccountSummary, CodingProvider } from "@touchgrass/contracts";
+import type { CodingProvider } from "@touchgrass/contracts";
 import { useEffect, useRef, useState } from "react";
 import { validAccountName } from "./provider-account-name";
 import type { ProviderAccountsAdapter } from "./provider-accounts";
 
-type SetupStep = "choose" | "signIn" | "folder" | "rename";
+type SetupStep = "signIn" | "folder";
 
 type SetupProps = {
   adapter: ProviderAccountsAdapter;
   provider: CodingProvider;
   displayName: string;
-  account: AccountSummary | null;
   trigger: HTMLElement;
   onClose: () => void;
   onSaved: (name: string, step: SetupStep) => void;
@@ -32,7 +31,6 @@ function failureMessage(
   if (result === "missingCli") return `Install ${tool} on this Mac, then try again.`;
   if (result === "timedOut") return "Sign-in timed out. Start again to open a new sign-in page.";
   if (step === "folder") return `Choose a signed-in ${tool} folder that is not already connected.`;
-  if (step === "rename") return "Could not save this name. Try again.";
   return `Could not verify sign-in with ${tool}. Try again or connect an existing profile.`;
 }
 
@@ -40,13 +38,12 @@ export function ProviderAccountSetup({
   adapter,
   provider,
   displayName,
-  account,
   trigger,
   onClose,
   onSaved,
 }: SetupProps) {
-  const [step, setStep] = useState<SetupStep>(account ? "rename" : "choose");
-  const [name, setName] = useState(account?.name ?? "");
+  const [step, setStep] = useState<SetupStep>("signIn");
+  const [name, setName] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const request = useRef<AbortController | null>(null);
@@ -56,16 +53,12 @@ export function ProviderAccountSetup({
   const valid = validAccountName(name);
   const waiting = pending && step === "signIn";
   const descriptions = {
-    choose: "Choose how to connect an account on this Mac.",
-    signIn: `${tool} will open your browser. Use a different account. Your current sign-in stays active.`,
+    signIn: `Sign in to another account in your browser. ${tool} keeps your current account signed in.`,
     folder: `Choose the ${provider === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"} folder you already use with ${tool}.`,
-    rename: "Only TouchGrassBar on this Mac uses this name.",
   };
   const titles = {
-    choose: `Add ${displayName} account`,
-    signIn: `Set up in ${tool}`,
+    signIn: `Add ${displayName} account`,
     folder: "Connect an existing profile",
-    rename: `Rename ${displayName} account`,
   };
   useEffect(() => () => request.current?.abort(), []);
 
@@ -75,15 +68,14 @@ export function ProviderAccountSetup({
   }
 
   async function submit() {
-    if (!valid || request.current || step === "choose") return;
+    if (!valid || request.current) return;
     const controller = new AbortController();
     request.current = controller;
     setPending(true);
     setError("");
     try {
-      const result = account
-        ? await adapter.rename(provider, account.slot, label)
-        : step === "signIn"
+      const result =
+        step === "signIn"
           ? await adapter.signIn(provider, label, controller.signal)
           : await adapter.add(provider, label);
       if (controller.signal.aborted) return;
@@ -121,42 +113,14 @@ export function ProviderAccountSetup({
             ? `Finish signing in through ${tool} in your browser. This window will close when the account is ready.`
             : descriptions[step]}
         </DialogDescription>
-        {step === "choose" ? (
-          <div className="grid gap-2">
-            <Button
-              type="button"
-              variant="secondary"
-              className="grid justify-start gap-1 px-3 py-3 text-left text-[12px] whitespace-normal"
-              aria-label={titles.signIn}
-              onClick={() => setStep("signIn")}
-            >
-              {titles.signIn}
-              <span className="text-[11px] font-normal text-sheet-muted">
-                Create a separate profile and sign in.
-              </span>
-            </Button>
-            <Button
-              type="button"
-              variant="secondary"
-              className="grid justify-start gap-1 px-3 py-3 text-left text-[12px] whitespace-normal"
-              aria-label={titles.folder}
-              onClick={() => setStep("folder")}
-            >
-              {titles.folder}
-              <span className="text-[11px] font-normal text-sheet-muted">
-                Use a signed-in folder and its local history.
-              </span>
-            </Button>
-          </div>
-        ) : null}
         <form
           onSubmit={(event) => {
             event.preventDefault();
             void submit();
           }}
         >
-          {step !== "choose" && !waiting ? (
-            <label className="grid gap-2 text-[11px] font-semibold">
+          {!waiting ? (
+            <label className="grid gap-1 text-[11px] font-semibold">
               Account name
               <Input
                 autoFocus
@@ -174,26 +138,27 @@ export function ProviderAccountSetup({
               {error}
             </p>
           ) : null}
-          <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
-            {!pending && !account && step !== "choose" ? (
+          <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+            {!pending ? (
               <Button
                 type="button"
-                className="mr-auto text-[11px]"
-                variant="ghost"
+                className="mr-auto text-[10px]"
+                size="link"
+                variant="link"
                 onClick={() => {
                   setError("");
-                  setStep("choose");
+                  setStep(step === "folder" ? "signIn" : "folder");
                 }}
               >
-                Back
+                {step === "folder" ? "Sign in instead" : "Connect an existing profile"}
               </Button>
             ) : null}
-            <Button type="button" className="text-[11px]" variant="ghost" onClick={close}>
+            <Button type="button" variant="ghost" className="px-2 text-[10px]" onClick={close}>
               {waiting ? "Cancel sign-in" : "Cancel"}
             </Button>
-            {step !== "choose" && !waiting ? (
-              <Button type="submit" className="text-[11px]" disabled={!valid || pending}>
-                {account ? "Save" : step === "folder" ? "Choose folder…" : `Continue in ${tool}`}
+            {!waiting ? (
+              <Button type="submit" className="px-2.5 text-[10px]" disabled={!valid || pending}>
+                {step === "folder" ? "Choose folder…" : `Continue in ${tool}`}
               </Button>
             ) : null}
           </div>

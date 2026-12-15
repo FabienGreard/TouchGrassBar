@@ -126,7 +126,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
         () => new Date(),
         providerEnabled,
         scenario.syncStatus,
-        accountAdapter.panelQuota,
+        accountAdapter,
       ),
     );
   }
@@ -147,6 +147,8 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
     scenario.fixture === "update";
   const updateState = previewUpdateState(updateStatus, autoUpdates);
   const panelPresentation = {
+    accountActions: accountAdapter,
+    onSettings: preview.showSettings,
     nativeGlass: nativeSurface === "panel",
     doomerboardLoading: scenario.doomerboardStatus === "loading",
     onUpdate: () => setUpdateStatus("downloading"),
@@ -343,7 +345,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
           onShowSettings={
             preview.secondMac
               ? preview.showProfile
-              : preview.surface === "panel" && scenario.surface !== "panel"
+              : preview.surface === "panel"
                 ? preview.showSettings
                 : undefined
           }

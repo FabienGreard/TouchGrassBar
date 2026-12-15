@@ -52,7 +52,7 @@ test("the viewer renames valid accounts and only simulates launch commands for m
 test.each(["codex", "claude"] as const)(
   "keeps the last known %s quota until the account reconnects",
   async (provider) => {
-    const adapter = createPreviewAccounts();
+    const adapter = createPreviewAccounts(undefined, "failed");
     const initial = providerAccountsSchema.parse(await adapter.read(provider, 0));
     assert(initial.status === "available");
     const [active, failed] = initial.accounts;

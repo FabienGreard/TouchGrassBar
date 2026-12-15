@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AccountSummary, CodingProvider } from "@touchgrass/contracts";
-import { Button, QuotaProgress } from "@touchgrass/ui";
+import { Button } from "@touchgrass/ui";
 import { useState } from "react";
 
+import { EditableAccountName } from "./editable-account-name";
 import { providerAccounts } from "@/native-state/tauri-provider-accounts-adapter";
 import { ProviderAccountSetup } from "./provider-account-setup";
 
@@ -14,11 +15,11 @@ type ProviderProps = {
   provider: CodingProvider;
 };
 
-function AccountQuota({ account, label }: { account: AccountSummary; label: string }) {
+function AccountQuota({ account }: { account: AccountSummary }) {
   if (!account.connected) return <span>Disconnected</span>;
   const quota = account.quota;
   return (
-    <div className="grid gap-2">
+    <div className="grid gap-0.5">
       {account.reading === "failed" ? (
         <span>Could not read the account. Check the login and folder.</span>
       ) : null}
@@ -28,42 +29,24 @@ function AccountQuota({ account, label }: { account: AccountSummary; label: stri
       {!quota || quota.availability === "unavailable" ? (
         <span>Quota unavailable</span>
       ) : (
-        quota.quotaLanes.map((lane) => {
-          const percent = lane.unit === "percent" ? lane.remaining : null;
-          return (
-            <div className="grid gap-1" key={lane.label}>
-              <div className="flex flex-wrap items-baseline gap-x-2">
-                <span>{lane.label}</span>
-                {lane.resetAt ? (
-                  <span className="text-[10px]">
-                    Resets{" "}
-                    {new Date(lane.resetAt).toLocaleString(undefined, {
-                      month: "short",
-                      day: "numeric",
-                      hour: "numeric",
-                      minute: "2-digit",
-                    })}
-                  </span>
-                ) : null}
-                <span className="ml-auto font-semibold text-sheet-ink tabular-nums">
-                  {lane.remaining == null
-                    ? "Unavailable"
-                    : percent != null
-                      ? `${Math.round(percent)}% left`
-                      : `${lane.remaining} ${lane.unit} left`}
-                </span>
-              </div>
-              {percent != null ? (
-                <QuotaProgress
-                  aria-label={`${label} ${lane.label.toLowerCase()} remaining`}
-                  provider={quota.provider}
-                  size="secondary"
-                  value={percent}
-                />
-              ) : null}
-            </div>
-          );
-        })
+        quota.quotaLanes.map((lane) => (
+          <span key={lane.label}>
+            {lane.label} ·{" "}
+            {lane.remaining == null
+              ? "Unavailable"
+              : lane.unit === "percent"
+                ? `${Math.round(lane.remaining)}% left`
+                : `${lane.remaining} ${lane.unit} left`}
+            {lane.resetAt
+              ? ` · Reset ${new Date(lane.resetAt).toLocaleString(undefined, {
+                  month: "short",
+                  day: "numeric",
+                  hour: "numeric",
+                  minute: "2-digit",
+                })}`
+              : null}
+          </span>
+        ))
       )}
       {account.reading === "partial" &&
       quota?.provider === "claude" &&
@@ -79,10 +62,7 @@ function AccountQuota({ account, label }: { account: AccountSummary; label: stri
 
 function AccountList({ accountAdapter = providerAccounts, displayName, provider }: ProviderProps) {
   const [page, setPage] = useState(0);
-  const [dialog, setDialog] = useState<{
-    account: AccountSummary | null;
-    trigger: HTMLElement;
-  } | null>(null);
+  const [setupTrigger, setSetupTrigger] = useState<HTMLElement | null>(null);
   const [notice, setNotice] = useState("");
   const cache = useQueryClient();
   const refresh = () => cache.invalidateQueries({ queryKey: ["provider-accounts", provider] });
@@ -135,65 +115,68 @@ function AccountList({ accountAdapter = providerAccounts, displayName, provider 
         const action = account.connected ? "Disconnect" : "Reconnect";
         const label = account.name ?? `${displayName} account ${account.slot}`;
         return (
-          <div className="grid min-w-0 gap-1.5 border-t border-sheet-line pt-3" key={account.slot}>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <strong className="[overflow-wrap:anywhere] text-sheet-ink">{label}</strong>
-              {account.slot === 1 ? <span>Default</span> : null}
-              {account.selected ? (
-                <span className="ml-auto rounded-md bg-pearl-ink/5 px-2 py-1 text-[10px] font-semibold">
-                  Menu bar
-                </span>
-              ) : account.connected ? (
-                <Button
-                  aria-label={`Show ${label} in menu bar`}
-                  type="button"
-                  className="ml-auto text-[10px]"
-                  variant="secondary"
-                  disabled={change.isPending}
-                  onClick={() => change.mutate({ action: "select", account })}
-                >
-                  Show in menu bar
-                </Button>
-              ) : null}
-            </div>
-            <AccountQuota account={account} label={label} />
-            <div className="-ml-1.5 flex flex-wrap items-center gap-1">
-              <Button
-                aria-label={`Rename ${label}`}
-                className="h-6 text-[11px]"
-                type="button"
-                size="quiet"
-                variant="ghost"
-                disabled={change.isPending}
-                onClick={(event) => setDialog({ account, trigger: event.currentTarget })}
-              >
-                Rename
-              </Button>
+          <div
+            className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-t border-sheet-line pt-3"
+            key={account.slot}
+          >
+            <div className="grid min-w-0 grid-cols-1 gap-1">
+              <div className="flex min-w-0 items-center gap-1 text-[10px]">
+                <div className="flex min-w-0 text-[11px] font-semibold text-sheet-ink">
+                  <EditableAccountName
+                    disabled={change.isPending}
+                    label={label}
+                    name={account.name ?? null}
+                    onSave={async (name) => {
+                      setNotice("");
+                      if ((await accountAdapter.rename(provider, account.slot, name)) !== "saved")
+                        return false;
+                      await refresh();
+                      return true;
+                    }}
+                  />
+                </div>
+                {account.slot === 1 ? <span className="shrink-0">· Default</span> : null}
+                {account.connected ? <span aria-hidden="true">·</span> : null}
+                {account.connected && account.selected ? (
+                  <span className="shrink-0">Menu bar</span>
+                ) : account.connected ? (
+                  <Button
+                    aria-label={`Show ${label} in menu bar`}
+                    type="button"
+                    size="link"
+                    variant="link"
+                    disabled={change.isPending}
+                    onClick={() => change.mutate({ action: "select", account })}
+                  >
+                    Show in menu bar
+                  </Button>
+                ) : null}
+              </div>
+              <AccountQuota account={account} />
               {account.managed && account.connected ? (
                 <Button
                   aria-label={`Copy launch command for ${label}`}
-                  className="h-6 text-[11px]"
+                  className="justify-self-start"
                   type="button"
-                  size="quiet"
-                  variant="ghost"
+                  size="link"
+                  variant="link"
                   disabled={change.isPending}
                   onClick={() => change.mutate({ action: "copy", account })}
                 >
                   Copy launch command
                 </Button>
               ) : null}
-              <Button
-                aria-label={`${action} ${label}`}
-                size="quiet"
-                className="ml-auto h-6 text-[11px]"
-                disabled={change.isPending}
-                onClick={() => change.mutate({ action: "connect", account })}
-                type="button"
-                variant="ghost"
-              >
-                {action}
-              </Button>
             </div>
+            <Button
+              aria-label={`${action} ${label}`}
+              className="h-7 py-0 text-[11px]"
+              disabled={change.isPending}
+              onClick={() => change.mutate({ action: "connect", account })}
+              type="button"
+              variant="ghost"
+            >
+              {action}
+            </Button>
           </div>
         );
       })}
@@ -228,7 +211,7 @@ function AccountList({ accountAdapter = providerAccounts, displayName, provider 
         onClick={(event) => {
           change.reset();
           setNotice("");
-          setDialog({ account: null, trigger: event.currentTarget });
+          setSetupTrigger(event.currentTarget);
         }}
         type="button"
         variant="secondary"
@@ -240,20 +223,20 @@ function AccountList({ accountAdapter = providerAccounts, displayName, provider 
           {notice}
         </span>
       ) : null}
-      {dialog ? (
+      {setupTrigger ? (
         <ProviderAccountSetup
-          {...dialog}
+          trigger={setupTrigger}
           provider={provider}
           displayName={displayName}
           adapter={accountAdapter}
-          onClose={() => setDialog(null)}
+          onClose={() => setSetupTrigger(null)}
           onSaved={(label, step) => {
-            setDialog(null);
+            setSetupTrigger(null);
             if (step === "signIn" && accountAdapter === providerAccounts)
               setNotice(
                 `${label} connected. Use Copy launch command to start this profile in Terminal.`,
               );
-            else if (step !== "rename") setNotice(`${label} connected.`);
+            else setNotice(`${label} connected.`);
             if (step === "signIn" && current?.accounts.length === 8 && !current.hasMore)
               showPage(page + 1);
             void refresh();

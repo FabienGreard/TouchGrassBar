@@ -4382,6 +4382,7 @@ mod tests {
     fn state_with_totals(codex: UsageTotal, claude: UsageTotal) -> SanitizedDesktopStateV3 {
         let provider = |provider, display_name: &str, today| ProviderPresentation {
             provider,
+            account: None,
             display_name: display_name.to_owned(),
             presence: ProviderPresenceStatus::Detected,
             quota: ProviderSnapshot::Unavailable {
@@ -4884,6 +4885,15 @@ mod tests {
             total(UsageEvidenceBasis::LocallyDerived, 80, NOW, None),
         );
         state.providers[0].display_name = "raw-path-/Users/private/session-secret".to_owned();
+        state.providers[0].account = Some(
+            serde_json::from_value(serde_json::json!({
+                "slot": 2, "name": "private-account-name", "position": 2, "total": 3,
+                "previousSlot": 1, "nextSlot": 3,
+                "dots": [{"slot": 1, "name": null}, {"slot": 2, "name": "private-account-name"},
+                         {"slot": 3, "name": "other-private-name"}]
+            }))
+            .unwrap(),
+        );
         state.providers[0].usage.seven_days =
             total(UsageEvidenceBasis::LocallyDerived, 999_999, NOW, None);
         let snapshots = current_utc_daily_aggregates(&state, now()).unwrap();
@@ -4892,6 +4902,11 @@ mod tests {
         for forbidden in [
             "/Users/private",
             "session-secret",
+            "private-account-name",
+            "other-private-name",
+            "dots",
+            "previousSlot",
+            "nextSlot",
             "private-model-name",
             "private-read-model-revision",
             "999999",
