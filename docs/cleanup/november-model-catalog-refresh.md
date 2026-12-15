@@ -1,9 +1,10 @@
-# November model catalog rollout
+# November and December model catalog rollout
 
 - **Status:** running
 - **Owner issue:** [#99](https://github.com/FabienGreard/TouchGrassBar/issues/99)
-- **Implementation:** [November pricing catalogs](https://github.com/FabienGreard/TouchGrassBar/commit/dd456226ed42e79cb5bbf7ab481c7effe491232c)
-  and [GPT-6.2 pricing](https://github.com/FabienGreard/TouchGrassBar/commit/0fa120456a1f360fea47c956a7828a015e60627d).
+- **Implementation:** [November pricing catalogs](https://github.com/FabienGreard/TouchGrassBar/commit/dd456226ed42e79cb5bbf7ab481c7effe491232c),
+  [GPT-6.2 pricing](https://github.com/FabienGreard/TouchGrassBar/commit/0fa120456a1f360fea47c956a7828a015e60627d),
+  and [GPT-6.3 pricing](https://github.com/FabienGreard/TouchGrassBar/commit/7505aa2b23667ee222688886253667688000852e).
 
 ## Scope
 
@@ -16,6 +17,11 @@ rows. The normal scan recalculates cost from retained token counts.
 Codex parser 26 also reads the current task and token-count metadata. The
 normal scan replays retained Codex logs when a stored checkpoint uses an
 earlier parser.
+
+The [December catalog](../../apps/desktop/src-tauri/pricing/openai-standard.json)
+adds GPT-6.3 Astra. Keep `openai-standard-2026-11-18-v1` approved for older
+clients and retained rows. Deploy support for `openai-standard-2026-12-15-v1`
+before the desktop release. Use the same execution plan for this update.
 
 ## Execution plan
 
@@ -64,6 +70,11 @@ The [v0.0.64 release](https://github.com/FabienGreard/TouchGrassBar/releases/tag
 is public. The stable update feed names its signed Apple silicon archive.
 Record released-client recovery evidence in the owner issue.
 
+On 2026-12-15, the local check returned a model name and a cost for all ten
+observed hours. The token total stayed the same. All 55 sync tests passed,
+including the test for each approved pricing basis. Production verification
+for the December catalog is pending.
+
 ## Recovery
 
 Keep retained detail, the local index, and the approved prior bases. An
@@ -72,12 +83,12 @@ rejects a new basis, verify the backend deployment before retrying.
 
 ## Cleanup targets
 
-Remove `openai-standard-2026-09-30-v1` and
+Remove `openai-standard-2026-09-30-v1`, `openai-standard-2026-11-18-v1`, and
 `anthropic-standard-2026-10-09-v1` from the retained basis lists in
 `apps/desktop/src-tauri/src/providers/mod.rs`. Regenerate
 `packages/contracts/src/native.generated.ts` and remove this entry.
 
 ## Exit condition
 
-The release is public, issue #99 contains client recovery evidence, and no
-supported client or retained row needs either prior basis.
+Both updates are public, issue #99 contains client recovery evidence for
+each update, and no supported client or retained row needs a prior basis.
