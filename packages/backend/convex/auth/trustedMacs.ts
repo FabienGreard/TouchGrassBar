@@ -111,7 +111,7 @@ async function authenticateMac(ctx: QueryCtx | MutationCtx, args: MacCredential)
 }
 
 export const macAccess = internalQuery({
-  args: { ...credentialFields, list: v.boolean() },
+  args: { ...credentialFields, listAt: v.union(v.number(), v.null()) },
   returns: v.union(
     v.null(),
     v.object({
@@ -132,62 +132,63 @@ export const macAccess = internalQuery({
     const access = await authenticateMac(ctx, args);
     if (!access) return null;
     const { profile, devices, current } = access;
-    const now = Date.now();
-    const macs = args.list
-      ? await Promise.all(
-          devices.map(async ({ createdAt, _id, linked, generation }) => {
-            const [settings, upload] = await Promise.all([
-              ctx.db
-                .query("deviceProviderSettings")
-                .withIndex("by_device_id", (q) => q.eq("deviceId", _id))
-                .unique(),
-              ctx.db
-                .query("deviceUsageSync")
-                .withIndex("by_deviceId", (q) => q.eq("deviceId", _id))
-                .unique(),
-            ]);
-            const reports = await Promise.all(
-              (["codex", "claude"] as const)
-                .filter((provider) => settings?.[`${provider}Enabled`] !== false)
-                .map((provider) =>
-                  ctx.db
+    const now = args.listAt;
+    const macs =
+      now !== null
+        ? await Promise.all(
+            devices.map(async ({ createdAt, _id, linked, generation }) => {
+              const [settings, upload] = await Promise.all([
+                ctx.db
+                  .query("deviceProviderSettings")
+                  .withIndex("by_device_id", (q) => q.eq("deviceId", _id))
+                  .unique(),
+                ctx.db
+                  .query("deviceUsageSync")
+                  .withIndex("by_deviceId", (q) => q.eq("deviceId", _id))
+                  .unique(),
+              ]);
+              const reports = await Promise.all(
+                (["codex", "claude"] as const)
+                  .filter((provider) => settings?.[`${provider}Enabled`] !== false)
+                  .map((provider) =>
+                    ctx.db
+                      .query("usageBuckets")
+                      .withIndex("by_device_id_and_provider_and_ranking_day", (q) =>
+                        q
+                          .eq("deviceId", _id)
+                          .eq("provider", provider)
+                          .eq("rankingDay", rankingDayAt(now)),
+                      )
+                      .unique(),
+                  ),
+              );
+              const lastSyncedAt =
+                upload?.lastSyncedAt ??
+                (
+                  await ctx.db
                     .query("usageBuckets")
-                    .withIndex("by_device_id_and_provider_and_ranking_day", (q) =>
-                      q
-                        .eq("deviceId", _id)
-                        .eq("provider", provider)
-                        .eq("rankingDay", rankingDayAt(now)),
-                    )
-                    .unique(),
-                ),
-            );
-            const lastSyncedAt =
-              upload?.lastSyncedAt ??
-              (
-                await ctx.db
-                  .query("usageBuckets")
-                  .withIndex("by_deviceId_syncedAt", (q) => q.eq("deviceId", _id))
-                  .order("desc")
-                  .first()
-              )?.syncedAt;
-            return {
-              activatedAt: createdAt,
-              current: _id === current._id,
-              generation,
-              incomplete:
-                (linked === true && !settings) ||
-                reports.some(
-                  (report) =>
-                    !report ||
-                    report.coverage === "partial" ||
-                    report.observedAt < now - 5 * 60_000,
-                ),
-              lastSyncedAt: lastSyncedAt ?? null,
-            };
-          }),
-        )
-      : [];
-    const key = args.list ? await savedKey(ctx, profile.authSubject) : null;
+                    .withIndex("by_deviceId_syncedAt", (q) => q.eq("deviceId", _id))
+                    .order("desc")
+                    .first()
+                )?.syncedAt;
+              return {
+                activatedAt: createdAt,
+                current: _id === current._id,
+                generation,
+                incomplete:
+                  (linked === true && !settings) ||
+                  reports.some(
+                    (report) =>
+                      !report ||
+                      report.coverage === "partial" ||
+                      report.observedAt < now - 5 * 60_000,
+                  ),
+                lastSyncedAt: lastSyncedAt ?? null,
+              };
+            }),
+          )
+        : [];
+    const key = now !== null ? await savedKey(ctx, profile.authSubject) : null;
     return { authSubject: profile.authSubject, digest: key?.digest ?? null, macs };
   },
 });
@@ -254,7 +255,7 @@ export const replaceKey = internalMutation({
             : (next.linkedSessionId ?? null),
       });
       if (next.linkedSessionId) await ctx.db.patch(next._id, { linkedSessionId: undefined });
-      await freezeTransferDayUsage(ctx, profile._id, [target], next._id, rankingDayAt());
+      await freezeTransferDayUsage(ctx, profile._id, [target], next._id, rankingDayAt(), "forget");
     }
     return true;
   },

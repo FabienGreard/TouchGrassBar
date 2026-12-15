@@ -44,14 +44,12 @@ const MAX_TRANSFER_DAY_CARRYOVERS = 2;
 const PROVIDERS = ["codex", "claude"] as const satisfies readonly Provider[];
 const PROFILE_BACKFILL_DAYS = 30;
 
-async function upsertDailyUsage(
+function dailyUsageFor(
   ctx: MutationCtx,
   tokenmaxxerId: GenericId<"tokenmaxxers">,
   snapshot: Pick<UsageSnapshot, "provider" | "rankingDay">,
-  costUnavailable: boolean,
-  changes?: NonNullable<Awaited<ReturnType<typeof mergeContributions>>>,
 ) {
-  const existing = await ctx.db
+  return ctx.db
     .query("userDailyUsage")
     .withIndex("by_tokenmaxxer_id_and_provider_and_ranking_day", (q) =>
       q
@@ -60,6 +58,16 @@ async function upsertDailyUsage(
         .eq("rankingDay", snapshot.rankingDay),
     )
     .unique();
+}
+
+async function upsertDailyUsage(
+  ctx: MutationCtx,
+  tokenmaxxerId: GenericId<"tokenmaxxers">,
+  snapshot: Pick<UsageSnapshot, "provider" | "rankingDay">,
+  costUnavailable: boolean,
+  changes?: NonNullable<Awaited<ReturnType<typeof mergeContributions>>>,
+) {
+  const existing = await dailyUsageFor(ctx, tokenmaxxerId, snapshot);
   const localTokens = (existing?.localTokens ?? 0) + (changes?.localDelta ?? 0);
   const retiredTokens = (existing?.retiredTokens ?? 0) + (changes?.retiredDelta ?? 0);
   const accountTokens = (existing?.accountTokens ?? 0) + (changes?.accountDelta ?? 0);
@@ -100,7 +108,16 @@ async function upsertDailyUsage(
     return bucket.keyed && excess > 0 && excess <= retiredTokens;
   };
   if (keyedPrimary && !includesRetiredWork(keyedPrimary)) segments.push(keyedPrimary);
-  let dailyUsage = calculateScore(segments, snapshot.provider, 1, snapshot.rankingDay);
+  // A full recovery ends every previous session. Its first partial
+  // snapshot adds to the total from all previous Macs, including pairs.
+  const baseline = existing?.recoveryBaseline;
+  const intervals = baseline
+    ? [
+        { ...snapshot, ...baseline },
+        ...segments.filter((segment) => segment.deviceId === baseline.deviceId),
+      ]
+    : segments;
+  let dailyUsage = calculateScore(intervals, snapshot.provider, 1, snapshot.rankingDay);
   for (const copy of [largestCopy, keyedCopy]) {
     if (copy && !includesRetiredWork(copy) && copy.observedTokens > dailyUsage.tokenScore) {
       dailyUsage = { tokenScore: copy.observedTokens, apiEquivalentCost: copy.apiEquivalentCost };
@@ -138,6 +155,7 @@ export async function freezeTransferDayUsage(
   previousDevices: Doc<"devices">[],
   newDeviceId: GenericId<"devices">,
   transferDay: string,
+  reason: "forget" | "recover",
 ) {
   const affected = new Map<Provider, GenericId<"devices">>();
   for (const device of previousDevices) {
@@ -185,6 +203,19 @@ export async function freezeTransferDayUsage(
       });
     }
     await upsertDailyUsage(ctx, tokenmaxxerId, { provider, rankingDay: transferDay }, false);
+  }
+  if (reason === "recover") {
+    for (const provider of PROVIDERS) {
+      const row = await dailyUsageFor(ctx, tokenmaxxerId, { provider, rankingDay: transferDay });
+      if (row)
+        await ctx.db.patch(row._id, {
+          recoveryBaseline: {
+            deviceId: newDeviceId,
+            observedTokens: row.observedTokens,
+            apiEquivalentCost: row.apiEquivalentCost,
+          },
+        });
+    }
   }
   await recomputeScores(ctx, tokenmaxxerId, transferDay);
 }

@@ -67,7 +67,7 @@ export type TouchGrassPolicyPort = {
   replaceKey: (
     args: MacCredential & { newDigest: string; passwordHash: string; revokeGeneration?: number },
   ) => Promise<boolean>;
-  macAccess: (args: MacCredential & { list: boolean }) => Promise<{
+  macAccess: (args: MacCredential & { listAt: number | null }) => Promise<{
     authSubject: string;
     digest: string | null;
     macs: {
@@ -416,14 +416,7 @@ async function failedCredentialKeys(
 async function checkMac(policy: TouchGrassPolicyPort, secret: string, body: unknown, list = false) {
   const touchGrassId = boundedStringField(body, "touchGrassId", 9);
   const credential = boundedStringField(body, "installationCredential", 52);
-  const keys = await failedCredentialKeys(
-    secret,
-    await requestIpAddress(policy),
-    touchGrassId,
-    "renew:",
-  );
-  const reservationId = await policy.reserveCredentialAttempt(keys).catch(() => null);
-  if (!reservationId) rejectRateLimitedCredential();
+  const ipAddress = await requestIpAddress(policy);
   const proof =
     touchGrassId &&
     validTouchGrassId(touchGrassId) &&
@@ -434,14 +427,38 @@ async function checkMac(policy: TouchGrassPolicyPort, secret: string, body: unkn
           installationCredentialDigest: await installationCredentialDigest(credential),
         }
       : null;
-  const access = proof ? await policy.macAccess({ ...proof, list }) : null;
-  const complete = await policy.finalizeCredentialAttempt({
-    reservationId,
-    outcome: access ? "success" : "failure",
-  });
+  // Check only the installation digest before charging failures. A revoked
+  // Mac cannot consume a trusted installation's right to renew or revoke.
+  const access = proof
+    ? await policy.macAccess({ ...proof, listAt: list ? Date.now() : null })
+    : null;
+  if (proof && access) return { proof, access };
+  const keys = await failedCredentialKeys(secret, ipAddress, touchGrassId, "renew:");
+  const reservationId = await policy.reserveCredentialAttempt(keys).catch(() => null);
+  if (!reservationId) rejectRateLimitedCredential();
+  const complete = await policy.finalizeCredentialAttempt({ reservationId, outcome: "failure" });
   if (!complete) rejectRateLimitedCredential();
-  if (!proof || !access) return rejectRecoveryCredential();
-  return { proof, access };
+  return rejectRecoveryCredential();
+}
+
+async function startMacSession(
+  policy: TouchGrassPolicyPort,
+  adapter: {
+    createSession: (subject: string) => Promise<{ id: string; token: string }>;
+    deleteSession: (token: string) => Promise<unknown>;
+  },
+  authSubject: string,
+  proof: MacCredential,
+) {
+  const session = await adapter.createSession(authSubject);
+  const authorized = await policy
+    .authorizeMac({ ...proof, authSubject, sessionId: session.id })
+    .catch(() => false);
+  if (!authorized) {
+    await adapter.deleteSession(session.token);
+    return rejectRecoveryCredential();
+  }
+  return session.token;
 }
 
 export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin {
@@ -460,16 +477,23 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
         );
         const reservationId = await policy.reserveCredentialAttempt(keys).catch(() => null);
         if (!reservationId) rejectRateLimitedCredential();
-        const claim =
+        const proof =
           code &&
           touchGrassId &&
           validTouchGrassId(touchGrassId) &&
           credential &&
           INSTALLATION_CREDENTIAL_PATTERN.test(credential)
-            ? await policy.claimLinkedMac({
-                installationDigest: await installationCredentialDigest(credential),
-                pairingDigest: await macPairingDigest(code).catch(() => null),
+            ? {
                 touchGrassId,
+                installationCredentialDigest: await installationCredentialDigest(credential),
+              }
+            : null;
+        const claim =
+          proof && code
+            ? await policy.claimLinkedMac({
+                installationDigest: proof.installationCredentialDigest,
+                pairingDigest: await macPairingDigest(code).catch(() => null),
+                touchGrassId: proof.touchGrassId,
               })
             : null;
         const finalized = await policy.finalizeCredentialAttempt({
@@ -477,40 +501,29 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
           reservationId,
         });
         if (!finalized) rejectRateLimitedCredential();
-        if (!claim) throw new APIError("UNAUTHORIZED", { message: "Mac connection failed." });
-        const { authSubject, ...profile } = claim;
-        const session = await ctx.context.internalAdapter.createSession(authSubject);
-        const authorized = await policy
-          .authorizeMac({
-            authSubject,
-            touchGrassId: profile.touchGrassId,
-            installationCredentialDigest: await installationCredentialDigest(credential!),
-            sessionId: session.id,
-          })
-          .catch(() => false);
-        if (!authorized) {
-          await ctx.context.internalAdapter.deleteSession(session.token);
+        if (!claim || !proof)
           throw new APIError("UNAUTHORIZED", { message: "Mac connection failed." });
-        }
-        return ctx.json({ ...profile, token: session.token });
+        const { authSubject, ...profile } = claim;
+        const token = await startMacSession(
+          policy,
+          ctx.context.internalAdapter,
+          authSubject,
+          proof,
+        );
+        return ctx.json({ ...profile, token });
       }),
       refreshMacSession: createAuthEndpoint(
         "/touchgrass/mac/session",
         { method: "POST" },
         async (ctx) => {
           const { access, proof } = await checkMac(policy, ctx.context.secret, ctx.body);
-          const session = await ctx.context.internalAdapter.createSession(access.authSubject);
-          if (
-            !(await policy.authorizeMac({
-              ...proof,
-              authSubject: access.authSubject,
-              sessionId: session.id,
-            }))
-          ) {
-            await ctx.context.internalAdapter.deleteSession(session.token);
-            return rejectRecoveryCredential();
-          }
-          return ctx.json({ token: session.token });
+          const token = await startMacSession(
+            policy,
+            ctx.context.internalAdapter,
+            access.authSubject,
+            proof,
+          );
+          return ctx.json({ token });
         },
       ),
       replaceMacKey: createAuthEndpoint(

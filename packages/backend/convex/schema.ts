@@ -207,6 +207,13 @@ export default defineSchema({
   ]),
 
   userDailyUsage: defineTable({
+    recoveryBaseline: v.optional(
+      v.object({
+        deviceId: v.id("devices"),
+        observedTokens: v.number(),
+        apiEquivalentCost,
+      }),
+    ),
     retiredTokens: v.optional(v.number()),
     accountTokens: v.optional(v.number()),
     localTokens: v.optional(v.number()),

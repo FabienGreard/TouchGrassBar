@@ -1556,6 +1556,39 @@ test("linked Macs build one daily score across retries, overlapping account tota
       windowDays: 1,
     }),
   ).toMatchObject({ savedTokenmaxxerCount: 1 });
+  // Both earlier Macs contributed to the frozen day. After recovery,
+  // only the delta above the new Mac's activation baseline can upload.
+  const afterRecovery = {
+    activeMacGeneration: restored.generation,
+    installationCredential: restored.installationCredential,
+    profileBackfillAnchor: null,
+    snapshots: [
+      {
+        provider: "claude" as const,
+        rankingDay: "2026-08-10",
+        observedAt: Date.now(),
+        observedTokens: 10,
+        evidenceBasis: "locally-derived" as const,
+        coverage: "partial" as const,
+        correctionReason: null,
+        correctionRevision: null,
+        revision: 1,
+        apiEquivalentCost: null,
+      },
+    ],
+  };
+  await current.mutation(api.sync.dailyUsage, afterRecovery);
+  await current.mutation(api.sync.dailyUsage, afterRecovery);
+  expect(await board(current, 1)).toMatchObject([{ tokenScore: 120 }]);
+  expect(await board(current, 30)).toMatchObject([{ tokenScore: 287 }]);
+  const next = await recoverMac(t, restored, "D");
+  const latest = await openMac(t, next);
+  await latest.mutation(api.sync.dailyUsage, {
+    ...afterRecovery,
+    activeMacGeneration: next.generation,
+    installationCredential: next.installationCredential,
+  });
+  expect(await board(latest, 1)).toMatchObject([{ tokenScore: 130 }]);
 });
 
 test("the hourly recovery limit gives a definite refusal and leaves current Macs working", async () => {
@@ -1845,4 +1878,38 @@ test("a paired Mac can replace a lost key and invalidate a pending code without 
     recoveryKey: newRecoveryKey,
   });
   expect(await json(access)).toMatchObject({ touchGrassId: first.touchGrassId });
+});
+
+test("failed renewals on a forgotten Mac cannot block the other Macs on the same network", async () => {
+  const t = recoveryBackend();
+  const first = await createRecoverableProfile(t);
+  const lost = await pairMac(t, first, "B");
+  const owner = {
+    touchGrassId: first.touchGrassId,
+    installationCredential: INSTALLATION_CREDENTIAL,
+  };
+  expect(
+    (
+      await profilePost(t, "mac/replace-key", {
+        ...owner,
+        revokeGeneration: 2,
+        newRecoveryKey: replacementRecoveryKey("C"),
+      })
+    ).status,
+  ).toBe(200);
+  for (let i = 0; i < touchGrassAuthPolicy.failedRecoveryKey.attempts; i++) {
+    expect((await profilePost(t, "mac/session", lost)).status).toBe(401);
+  }
+  expect((await profilePost(t, "mac/session", lost)).status).toBe(429);
+  await openMac(t, owner);
+  expect((await profilePost(t, "mac/list", owner)).status).toBe(200);
+  expect(
+    (
+      await profilePost(t, "mac/replace-key", {
+        ...owner,
+        newRecoveryKey: replacementRecoveryKey("D"),
+      })
+    ).status,
+  ).toBe(200);
+  expect((await profilePost(t, "mac/session", lost)).status).toBe(429);
 });

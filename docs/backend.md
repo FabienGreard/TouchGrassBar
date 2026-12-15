@@ -76,7 +76,7 @@ restores their valid 1-day, 7-day, and 30-day contribution without a new scan.
 A stale provider-setting acknowledgement advances the local revision floor;
 therefore, a late disable or re-enable request cannot restore an older setting.
 
-Each connected Mac has a separate installation credential, session and revision sequence. Adding a Mac preserves the other sessions and their queues. Forgetting a Mac freezes its contribution. Full recovery freezes the contributions of all previous Macs. The server marks the affected transfer day as partial.
+Each connected Mac has a separate installation credential, session and revision sequence. Adding a Mac preserves the other sessions and their queues. Forgetting a Mac freezes its contribution. Full recovery saves the combined daily token count and cost for each provider. On the recovery day, the new Mac adds only the change from its local baseline to that saved total. Forgetting a Mac leaves the other Macs in the same interval. The server marks the affected transfer day as partial.
 
 Native records the server-owned activation time. It captures a sanitized
 baseline at installation only when the observation matches that time. Native
@@ -201,6 +201,7 @@ The server stores an indexed digest for the current high-entropy key. It uses a 
 Rate limits and query caps live in one typed policy table whose boundary tests are generated from the same values. A policy change invalidates Backend Readiness Evidence.
 
 - Synchronization accepts at most 62 snapshots per request. Its token bucket has capacity 180 and refills 60 snapshots per minute, keyed by Tokenmaxxer, Active Mac generation, and installation.
+- Each installation proves its own access before the server applies the limit for failed Mac requests. A forgotten Mac cannot block session renewal on a connected Mac.
 - Failed generated-credential or recovery attempts are limited to five per 15 minutes independently by IP and TouchGrass ID, with non-enumerating responses.
 - A Profile can connect or recover a Mac three times per hour. The server checks at most 64 connected Macs when it revokes all sessions in a transaction.
 

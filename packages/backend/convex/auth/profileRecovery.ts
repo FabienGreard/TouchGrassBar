@@ -282,6 +282,7 @@ export const commitRecoveryAttempt = internalMutation({
       devices,
       newDeviceId,
       rankingDayAt(activatedAt),
+      "recover",
     );
     await ctx.db.patch(attempt._id, {
       activatedAt,
