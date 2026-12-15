@@ -21,7 +21,7 @@ import {
   type SettingsSection,
 } from "./settings-section";
 import { SettingsToggleRow } from "./settings-toggle-row";
-import { ProviderAccounts } from "./provider-accounts";
+import { ProviderAccounts, type ProviderAccountsAdapter } from "./provider-accounts";
 import { UpdatesSettings } from "./updates-settings";
 
 const settingsSectionDetails: Record<SettingsSection, { description: string; label: string }> = {
@@ -39,6 +39,7 @@ const settingsSectionDetails: Record<SettingsSection, { description: string; lab
   },
 };
 type SettingsScreenProps = {
+  accountAdapter?: ProviderAccountsAdapter | undefined;
   autoUpdates?: boolean | null | undefined;
   busyProviders?: boolean | undefined;
   launchAtLogin?: boolean | null | undefined;
@@ -75,6 +76,7 @@ type SettingsScreenProps = {
 };
 
 function SettingsScreen({
+  accountAdapter,
   autoUpdates = null,
   busyProviders = false,
   launchAtLogin = null,
@@ -251,6 +253,7 @@ function SettingsScreen({
                   />
                   {provider.enabled ? (
                     <ProviderAccounts
+                      accountAdapter={accountAdapter}
                       displayName={provider.displayName}
                       provider={provider.provider}
                     />

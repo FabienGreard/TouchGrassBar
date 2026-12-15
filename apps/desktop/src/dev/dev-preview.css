@@ -18,3 +18,24 @@ html[data-desktop-preview="true"] [data-slot="panel-viewport"] {
   max-height: min(800px, calc(100dvh - 48px));
   box-shadow: var(--shadow-panel-glass);
 }
+
+.preview-guide {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  max-width: min(760px, calc(100vw - 48px));
+  min-height: 36px;
+  margin-bottom: 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-sheet-muted);
+}
+.preview-guide strong {
+  color: var(--color-sheet-ink);
+}
+.preview-guide code {
+  user-select: text;
+  color: var(--color-sheet-ink);
+  overflow-wrap: anywhere;
+}

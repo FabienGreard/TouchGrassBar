@@ -5,7 +5,10 @@ import { useState } from "react";
 
 import { providerAccounts } from "@/native-state/tauri-provider-accounts-adapter";
 
+export type ProviderAccountsAdapter = typeof providerAccounts;
+
 type ProviderProps = {
+  accountAdapter?: ProviderAccountsAdapter | undefined;
   displayName: string;
   provider: CodingProvider;
 };
@@ -34,19 +37,19 @@ function AccountQuota({ account }: { account: AccountSummary }) {
   );
 }
 
-function AccountList({ displayName, provider }: ProviderProps) {
+function AccountList({ accountAdapter = providerAccounts, displayName, provider }: ProviderProps) {
   const [page, setPage] = useState(0);
   const accounts = useQuery({
     queryKey: ["provider-accounts", provider, page],
-    queryFn: () => providerAccounts.read(provider, page),
+    queryFn: () => accountAdapter.read(provider, page),
     retry: false,
     refetchInterval: 5_000,
   });
   const change = useMutation({
     mutationFn: (account: AccountSummary | null) =>
       account
-        ? providerAccounts.setConnected(provider, account.slot, !account.connected)
-        : providerAccounts.add(provider),
+        ? accountAdapter.setConnected(provider, account.slot, !account.connected)
+        : accountAdapter.add(provider),
     onSuccess: (status) => (status === "saved" ? accounts.refetch() : undefined),
   });
   const current = accounts.data?.status === "available" ? accounts.data : null;

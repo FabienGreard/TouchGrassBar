@@ -5,6 +5,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 
+import { createPreviewAccounts } from "@/dev/preview-accounts";
+
+import type { ProviderAccountsAdapter } from "./provider-accounts";
 import { SettingsScreen } from "./settings-screen";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -79,10 +82,11 @@ test.each(["codex", "claude"] as const)(
   },
 );
 
-function openCodexAccounts() {
+function openCodexAccounts(accountAdapter?: ProviderAccountsAdapter) {
   render(
     <QueryClientProvider client={new QueryClient()}>
       <SettingsScreen
+        accountAdapter={accountAdapter}
         providers={[{ provider: "codex", displayName: "Codex", enabled: true, state: "detected" }]}
         section="providers"
       />
@@ -90,6 +94,18 @@ function openCodexAccounts() {
   );
   fireEvent.click(screen.getByRole("button", { name: "Manage Codex accounts" }));
 }
+
+test("adds and reconnects preview accounts without calling Tauri", async () => {
+  openCodexAccounts(createPreviewAccounts());
+  await screen.findByText(/Could not read the account\./);
+  fireEvent.click(screen.getByRole("button", { name: "Disconnect Codex account 2" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Reconnect Codex account 2" }));
+  await screen.findByRole("button", { name: "Disconnect Codex account 2" });
+  expect(screen.queryByText(/Could not read the account\./)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Add Codex account…" }));
+  await screen.findByRole("button", { name: "Disconnect Codex account 3" });
+  expect(invoke).not.toHaveBeenCalled();
+});
 
 test("rejects account pages larger than the native limit", async () => {
   vi.mocked(invoke).mockResolvedValue({
