@@ -27,6 +27,7 @@ use crate::sanitized::{
     SanitizedDesktopStateV3, SnapshotRefreshAdapter, SnapshotRefreshOutcome,
     SnapshotRefreshProgress, TopModelUsage, UsagePeriods, UsageTotal,
 };
+use crate::usage_history::ProviderHistoryDetail;
 use time::{Date, OffsetDateTime};
 
 pub use registry::{CodingProvider, ProviderPresenceStatus};
@@ -223,25 +224,51 @@ pub(crate) fn load_daily_usage_history(
     anchor_day: Date,
     length: i64,
 ) -> Result<Vec<ProviderDailyUsage>, ()> {
+    load_history(connection, now, anchor_day, length, None)
+}
+
+pub(crate) fn load_chart_history(
+    connection: &rusqlite::Connection,
+    now: OffsetDateTime,
+    today: Date,
+) -> Result<(Vec<ProviderDailyUsage>, ProviderHistoryDetail), ()> {
+    let mut detail = ProviderHistoryDetail::default();
+    let daily = load_history(connection, now, today, 30, Some(&mut detail))?;
+    Ok((daily, detail))
+}
+
+fn load_history(
+    connection: &rusqlite::Connection,
+    now: OffsetDateTime,
+    anchor_day: Date,
+    length: i64,
+    mut detail: Option<&mut ProviderHistoryDetail>,
+) -> Result<Vec<ProviderDailyUsage>, ()> {
     let mut daily = Vec::new();
     match codex::usage_index_schema_version(connection)? {
         0 => {}
-        CODEX_USAGE_SCHEMA_VERSION => daily.extend(
-            codex::load_daily_usage_history(connection, now, anchor_day, length)?
-                .into_iter()
-                .map(|(day, total)| ProviderDailyUsage {
-                    provider: CodingProvider::Codex,
-                    day,
-                    correction: codex::parser_correction(&total),
-                    total,
-                }),
-        ),
+        CODEX_USAGE_SCHEMA_VERSION => {
+            daily.extend(
+                codex::load_daily_usage_history(connection, now, anchor_day, length)?
+                    .into_iter()
+                    .map(|(day, total)| ProviderDailyUsage {
+                        provider: CodingProvider::Codex,
+                        day,
+                        correction: codex::parser_correction(&total),
+                        total,
+                    }),
+            );
+            if let Some(detail) = &mut detail {
+                detail.models = codex::load_model_usage_history(connection, anchor_day)?;
+                detail.hours = codex::load_hourly_usage(connection, anchor_day)?;
+            }
+        }
         _ => return Err(()),
     }
     match claude::usage_index_schema_version(connection)? {
         0 => {}
         CLAUDE_USAGE_SCHEMA_VERSION => daily.extend(
-            claude::load_daily_usage_history(connection, now, anchor_day, length)?
+            claude::load_daily_usage_history(connection, now, anchor_day, length, detail)?
                 .into_iter()
                 .map(|(day, total, correction)| ProviderDailyUsage {
                     provider: CodingProvider::Claude,
@@ -321,12 +348,14 @@ fn title_ascii_word(value: &str) -> Option<String> {
     Some(titled)
 }
 
-pub(crate) fn select_top_model_usage(
-    entries: impl IntoIterator<Item = (String, Option<String>, u64)>,
+pub(crate) fn select_top_model_usage<K: Ord, M: Clone + Eq + Into<String>>(
+    entries: impl IntoIterator<Item = (K, Option<M>, u64)>,
 ) -> Option<TopModelUsage> {
-    let mut totals = BTreeMap::<String, (Option<String>, u64)>::new();
+    let mut totals = BTreeMap::new();
     for (grouping_key, model, tokens) in entries {
-        let (stored_model, total) = totals.entry(grouping_key).or_insert((model.clone(), 0));
+        let (stored_model, total) = totals
+            .entry(grouping_key)
+            .or_insert_with(|| (model.clone(), 0_u64));
         if *stored_model != model {
             return None;
         }
@@ -336,31 +365,10 @@ pub(crate) fn select_top_model_usage(
         .into_iter()
         .filter(|(_, (_, tokens))| *tokens > 0)
         .map(|(_, (model, observed_tokens))| TopModelUsage {
-            model,
+            model: model.map(Into::into),
             observed_tokens,
         })
         .reduce(crate::sanitized::preferred_top_model)
-}
-
-pub(crate) fn load_usage_history_detail(
-    connection: &rusqlite::Connection,
-    today: Date,
-) -> Result<crate::usage_history::ProviderHistoryDetail, ()> {
-    let mut detail = crate::usage_history::ProviderHistoryDetail::default();
-    if codex::usage_index_schema_version(connection)? == CODEX_USAGE_SCHEMA_VERSION {
-        detail
-            .models
-            .extend(codex::load_model_usage_history(connection, today)?);
-        detail
-            .hours
-            .extend(codex::load_hourly_usage(connection, today)?);
-    }
-    if claude::usage_index_schema_version(connection)? == CLAUDE_USAGE_SCHEMA_VERSION {
-        let claude = claude::load_usage_history_detail(connection, today)?;
-        detail.models.extend(claude.models);
-        detail.hours.extend(claude.hours);
-    }
-    Ok(detail)
 }
 
 /// A deep adapter for one coding provider.
