@@ -14,8 +14,8 @@ use serde::{
 use time::{Date, Duration, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use crate::daily_usage_aggregate::{
-    DailyCostEvidence, DailyUsageEvidence, ProviderUsageEvidence, calculate_daily_usage_aggregates,
-    calculate_usage_periods, checked_sum, period_days,
+    DailyCostEvidence, DailyUsageEvidence, ProviderUsageEvidence, calculate_usage_periods,
+    checked_sum, period_days,
 };
 use crate::diagnostics::{
     ParserReason, Provider, RecordRejection, RejectionField, RejectionProblem, TokenCounterState,
@@ -25,6 +25,11 @@ use crate::sanitized::{
     ApiEquivalentCostQuality, TopModelUsage, UsageCoverage, UsagePeriods, UsageScanStatus,
     UsageTotal,
 };
+
+mod history;
+
+pub(crate) use history::load_daily_usage_history;
+use history::read_top_model_usage;
 
 const MAX_TRANSCRIPT_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TRANSCRIPT_FILE_SCAN_BYTES: u64 = 256 * 1024 * 1024;
@@ -1248,42 +1253,6 @@ fn provider_usage_evidence(
             local.period_scan_status(today, 30)
         }),
     }
-}
-
-pub(crate) fn load_daily_usage_history(
-    connection: &Connection,
-    now: OffsetDateTime,
-    anchor_day: Date,
-    length: i64,
-) -> Result<Vec<(Date, UsageTotal, Option<ProviderCorrection>)>, ()> {
-    if !(1..=60).contains(&length) {
-        return Err(());
-    }
-    let cutoff = anchor_day
-        .checked_sub(Duration::days(length - 1))
-        .ok_or(())?;
-    let local = read_indexed_usage(
-        connection,
-        cutoff,
-        anchor_day,
-        UsageScanStatus::Complete,
-        true,
-        true,
-        false,
-    )?;
-    let evidence = provider_usage_evidence(Some(&local), now);
-    Ok(calculate_daily_usage_aggregates(
-        &evidence,
-        anchor_day.midnight().assume_utc(),
-        anchor_day,
-        length,
-    )
-    .into_iter()
-    .map(|(day, total)| {
-        let correction = local.daily_corrections.get(&day).copied();
-        (day, total, correction)
-    })
-    .collect())
 }
 
 pub(super) fn scan_local_usage(
@@ -3204,6 +3173,28 @@ fn read_indexed_usage(
     transcript_source_present: bool,
     aggregate_changed: bool,
 ) -> Result<LocalUsageObservation, ()> {
+    let mut local = read_indexed_daily(
+        connection,
+        cutoff,
+        today,
+        scan_status,
+        scan_scope_known,
+        transcript_source_present,
+        aggregate_changed,
+    )?;
+    local.top_model_usage = read_top_model_usage(connection, today)?;
+    Ok(local)
+}
+
+fn read_indexed_daily(
+    connection: &Connection,
+    cutoff: Date,
+    today: Date,
+    scan_status: UsageScanStatus,
+    scan_scope_known: bool,
+    transcript_source_present: bool,
+    aggregate_changed: bool,
+) -> Result<LocalUsageObservation, ()> {
     let cost_cutoff = today - Duration::days(COST_DETAIL_RETENTION_DAYS - 1);
     let mut statement = connection
         .prepare(
@@ -3329,11 +3320,10 @@ fn read_indexed_usage(
             .map_err(|_| ())
     };
     let pricing_basis = composite_pricing_basis(pricing_bases);
-    let top_model_usage = read_top_model_usage(connection, today)?;
     Ok(LocalUsageObservation {
         daily_usage,
         daily_cost,
-        top_model_usage,
+        top_model_usage: None,
         pricing_basis,
         scan_status,
         latest_pending_modified_at: parse_modified(latest_pending_ns)?,
@@ -3344,87 +3334,6 @@ fn read_indexed_usage(
         daily_corrections,
         correction,
     })
-}
-
-pub(crate) fn load_usage_history_detail(
-    connection: &Connection,
-    today: Date,
-) -> Result<crate::usage_history::ProviderHistoryDetail, ()> {
-    use crate::usage_history::{HourPart, ModelDay, ProviderHistoryDetail};
-    let catalog = super::pricing::catalog();
-    let mut result = ProviderHistoryDetail::default();
-    let mut unknown_models = BTreeMap::new();
-    // Resolve copies across the full retention window before selecting current detail.
-    for m in load_active_provider_messages(
-        connection,
-        today - Duration::days(TOKEN_HISTORY_RETENTION_DAYS - 1),
-        today,
-    )? {
-        if m.day < today - Duration::days(29) {
-            continue;
-        }
-        let display = m
-            .details_retained
-            .then_some(m.model.as_str())
-            .and_then(|name| catalog.and_then(|c| c.canonical_model_name(name)))
-            .and_then(crate::providers::normalized_model_display_name);
-        let key = display.clone().unwrap_or_else(|| {
-            let next = unknown_models.len();
-            format!(
-                "unknown-{}",
-                unknown_models.entry(m.model.clone()).or_insert(next)
-            )
-        });
-        result.models.push(ModelDay {
-            provider: crate::providers::CodingProvider::Claude,
-            day: m.day,
-            key: key.clone(),
-            display: display.clone(),
-            tokens: m.observed_tokens,
-        });
-        if m.day != today {
-            continue;
-        }
-        let decision = (m.complete && m.details_retained)
-            .then(|| catalog.map(|c| price_stored_message(c, &m)))
-            .flatten();
-        let cost = decision.as_ref().and_then(|d| d.cost_usd);
-        result.hours.push(HourPart {
-            provider: crate::providers::CodingProvider::Claude,
-            hour: m.observed_at.to_offset(UtcOffset::UTC).hour(),
-            key,
-            display,
-            tokens: m.observed_tokens,
-            cost,
-            priced_tokens: decision.as_ref().map_or(0, |d| d.priced_tokens),
-            modeled: decision.as_ref().is_some_and(|d| d.modeled),
-            complete: m.complete,
-            observed_at: m.observed_at,
-            basis: super::current_pricing_basis().map(str::to_owned),
-        });
-    }
-    Ok(result)
-}
-
-fn read_top_model_usage(connection: &Connection, today: Date) -> Result<Option<TopModelUsage>, ()> {
-    let catalog = super::pricing::catalog();
-    let cutoff = today - Duration::days(TOKEN_HISTORY_RETENTION_DAYS - 1);
-    // Resolve copied messages across retained history before selecting today's models.
-    let entries = load_active_provider_messages(connection, cutoff, today)?
-        .into_iter()
-        .filter(|message| message.day == today)
-        .map(|message| {
-            let display_name = message
-                .details_retained
-                .then_some(message.model.as_str())
-                .and_then(|model| catalog.and_then(|catalog| catalog.canonical_model_name(model)))
-                .and_then(crate::providers::normalized_model_display_name);
-            let grouping_key = display_name
-                .clone()
-                .unwrap_or_else(|| message.model.clone());
-            (grouping_key, display_name, message.observed_tokens)
-        });
-    Ok(crate::providers::select_top_model_usage(entries))
 }
 
 fn debug_cost_quality(quality: Option<ApiEquivalentCostQuality>) -> &'static str {
@@ -4349,6 +4258,7 @@ mod tests {
     use time::{Duration, format_description::well_known::Rfc3339};
 
     use super::*;
+    use crate::daily_usage_aggregate::calculate_daily_usage_aggregates;
     use crate::sanitized::{UsageCoverage, UsageEvidenceBasis, UsageTotal};
 
     const SALT: [u8; 32] = [0x5a; 32];
@@ -4483,7 +4393,7 @@ mod tests {
             )
             .unwrap();
 
-        let history = load_daily_usage_history(&connection, now(), now().date(), 30)
+        let history = load_daily_usage_history(&connection, now(), now().date(), 30, None)
             .expect("the stored sparse history must load");
 
         assert_eq!(history.len(), 2);
@@ -7029,7 +6939,8 @@ mod tests {
                 revision
             );
             let connection = Connection::open(fixture.database()).unwrap();
-            let history = load_usage_history_detail(&connection, now().date()).unwrap();
+            let (_, history) =
+                crate::providers::load_chart_history(&connection, now(), now().date()).unwrap();
             assert_eq!(
                 history.hours.iter().map(|part| part.tokens).sum::<u64>(),
                 100
@@ -9473,6 +9384,92 @@ mod tests {
     }
 
     #[test]
+    fn chart_reads_the_retained_messages_once_and_keeps_model_evidence() {
+        use crate::providers::CodingProvider;
+        use crate::sanitized::ProviderPresentation;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+
+        let fixture = FixtureRoot::new();
+        let config = fixture.config();
+        write_transcript(
+            &config.join("projects/project-a/session.jsonl"),
+            &[transcript_line(
+                "today",
+                now() - Duration::minutes(1),
+                "claude-sonnet-4-5-20250929",
+                usage(10, 20, 30, 40),
+            )],
+        );
+        let local =
+            index_local_usage_at(&fixture.database(), &config, &fixture.probe(), now()).unwrap();
+        let mut provider = ProviderPresentation::unavailable(CodingProvider::Claude);
+        provider.usage = project_usage_periods(Some(&local), now());
+        let connection = Connection::open(fixture.database()).unwrap();
+        let reads = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&reads);
+        connection.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "claude_usage_messages",
+                column_name: "observed_tokens",
+            } = ctx.action
+            {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }));
+        let enabled = BTreeSet::from([CodingProvider::Claude]);
+        let history =
+            crate::usage_history::load(&connection, now(), &[provider], &enabled).unwrap();
+        assert_eq!(history.scopes[0].top_models.today, local.top_model_usage);
+        assert_eq!(
+            history.scopes[1]
+                .top_models
+                .today
+                .as_ref()
+                .unwrap()
+                .observed_tokens,
+            100
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn chart_and_sync_reject_invalid_retained_messages_outside_the_chart_period() {
+        let fixture = FixtureRoot::new();
+        let config = fixture.config();
+        write_transcript(
+            &config.join("projects/project-a/session.jsonl"),
+            &[transcript_line(
+                "retained",
+                now() - Duration::days(40),
+                "claude-sonnet-4-5-20250929",
+                usage(10, 20, 30, 40),
+            )],
+        );
+        index_local_usage_at(&fixture.database(), &config, &fixture.probe(), now()).unwrap();
+        let connection = Connection::open(fixture.database()).unwrap();
+        assert_eq!(
+            connection
+                .execute("UPDATE claude_usage_messages SET observed_tokens = -1", [])
+                .unwrap(),
+            1
+        );
+        assert!(crate::usage_history::load(&connection, now(), &[], &BTreeSet::new()).is_err());
+        for length in [30, 60] {
+            assert!(
+                crate::providers::load_daily_usage_history(
+                    &connection,
+                    now(),
+                    now().date(),
+                    length
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn hourly_usage_deduplicates_copied_messages_and_preserves_model_and_cost() {
         let fixture = FixtureRoot::new();
         let config = fixture.config();
@@ -9495,9 +9492,9 @@ mod tests {
         write_transcript(&config.join("projects/project-b/copy.jsonl"), &records);
         index_local_usage_at(&fixture.database(), &config, &fixture.probe(), now()).unwrap();
         let connection = Connection::open(fixture.database()).unwrap();
-        let rows = load_usage_history_detail(&connection, now().date())
-            .unwrap()
-            .hours;
+        let (_, history) =
+            crate::providers::load_chart_history(&connection, now(), now().date()).unwrap();
+        let rows = history.hours;
         assert_eq!(rows.iter().map(|r| r.tokens).sum::<u64>(), 300);
         assert_eq!(rows.len(), 2);
         assert!(
@@ -9587,6 +9584,18 @@ mod tests {
             );
             assert!(!local.daily_usage.contains_key(&now().date()));
             assert_eq!(local.top_model_usage, None);
+
+            let connection = Connection::open(fixture.database()).unwrap();
+            let (_, history) =
+                crate::providers::load_chart_history(&connection, now(), now().date()).unwrap();
+            assert!(history.hours.is_empty());
+            assert!(
+                history
+                    .models
+                    .iter()
+                    .all(|model| model.day == previous_day.date())
+            );
+            assert_eq!(history.models.len(), usize::from(previous_day_age == 1));
         }
     }
 
