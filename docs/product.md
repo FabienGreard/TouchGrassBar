@@ -38,7 +38,7 @@ A validated minimum version can pause only incompatible online or public work. L
 
 Doomerboards order Tokenmaxxers only by observed tokens. A Provider Doomerboard totals one provider; a Combined Doomerboard adds Codex and Claude tokens without weighting for model, price, plan, or quota percentage.
 
-Equal Token Scores share the same rank. TouchGrass ID provides deterministic display order inside a tie but does not imply a better position.
+Each row has a unique rank. When Token Scores are equal, the Doomerboard sorts the rows by TouchGrass ID in ascending order.
 
 API-equivalent cost may appear beside token totals as supporting context but never affects rank. It is always marked as approximate and labeled “API equivalent,” for example: `10.2M tokens · ≈ $31.40 API equivalent`. It must never be presented as money spent or billed. Neither number represents productivity or work quality.
 
