@@ -6,6 +6,8 @@ import { usePanelWindowSize } from "@/components/panel/use-panel-window-size";
 import { App, type DesktopSurface } from "@/App";
 import "@/dev/dev-preview.css";
 import { createBrowserSanitizedDesktopStateAdapter } from "@/dev/browser-sanitized-desktop-state-adapter";
+import { useMacPreview } from "@/dev/mac-preview";
+import { createPreviewProviderAccounts } from "@/dev/preview-provider-accounts";
 import { DevPreviewSwitcher } from "@/dev/dev-preview-switcher";
 import { applyDevInstanceDocument } from "@/dev/dev-instance-document";
 import { currentDevInstance } from "@/dev/dev-instance";
@@ -90,19 +92,29 @@ function persistProviderEnablement(providerEnablement: ProviderEnablement) {
 function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {}) {
   usePanelWindowSize(nativeSurface === "panel");
   const surfaceContainerRef = useRef<HTMLDivElement>(null);
-  const [scenario] = useState(() =>
+  const [demo] = useState(
+    () => !nativeSurface && new URLSearchParams(window.location.search).get("demo") === "macs",
+  );
+  const preview = useMacPreview();
+  const [providerAccounts] = useState(createPreviewProviderAccounts);
+  const [initialScenario] = useState(() =>
     resolveDevPreviewScenario(
       nativeSurface
         ? `?fixture=current&syncStatus=synced&window=${nativeSurface}`
         : window.location.search,
     ),
   );
+  const scenario = demo
+    ? resolveDevPreviewScenario(
+        `?window=${preview.newMac ? "onboarding" : "settings"}&providerState=detected&onboardingStep=profile`,
+      )
+    : initialScenario;
   const [devInstance] = useState(currentDevInstance);
   const [autoUpdates, setAutoUpdates] = useState(true);
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdatePreviewStatus>(scenario.updateStatus);
   const [providerEnabled, setProviderEnabled] = useState<Record<CodingProvider, boolean>>(() => ({
-    ...readProviderEnablement(),
+    ...(demo ? defaultProviderEnablement : readProviderEnablement()),
     ...(scenario.surface === "settings" ? { claude: scenario.settingsProviderEnabled } : {}),
   }));
   const [recoveryOpen, setRecoveryOpen] = useState(false);
@@ -124,8 +136,8 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
   );
 
   useEffect(() => {
-    persistProviderEnablement(providerEnabled);
-  }, [providerEnabled]);
+    if (!demo) persistProviderEnablement(providerEnabled);
+  }, [providerEnabled, demo]);
 
   useEffect(() => {
     if (devInstance) {
@@ -173,7 +185,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
             initialDisplayName: "Fabien",
             initialStep: scenario.onboarding.initialStep,
             onCheckProvider: () => undefined,
-            onFinish: () => undefined,
+            onFinish: demo ? () => window.location.reload() : () => undefined,
             onStartRecovery: () => setRecoveryOpen(true),
             providers: [
               {
@@ -219,7 +231,14 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
             onStartRecovery: () => setRecoveryOpen(true),
             onRetryUpdate: () => setUpdateStatus("downloading"),
             pendingDisplayName: profile.displayName,
-            profile: scenario.settingsProfileState === "profile-pending" ? null : profile,
+            ...(demo ? preview.settings : {}),
+            providerAccounts,
+            profile:
+              scenario.settingsProfileState === "profile-pending"
+                ? null
+                : demo
+                  ? { ...profile, ...preview.profile }
+                  : profile,
             profileProvisioning:
               scenario.settingsProfileState === "profile-pending" ? "profile-pending" : "ready",
             providers: [
@@ -261,14 +280,23 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
 
   return (
     <>
-      <div ref={surfaceContainerRef}>{surface}</div>
+      <div
+        ref={surfaceContainerRef}
+        data-mac-preview={demo ? scenario.surface : undefined}
+        className={demo ? "w-full max-w-[760px]" : undefined}
+      >
+        {demo ? preview.toolbar : null}
+        {surface}
+      </div>
       <RecoveryDialog
+        currentId={demo && !preview.newMac ? preview.profile.touchGrassId : undefined}
         onOpenChange={setRecoveryOpen}
-        onRecover={() => false}
+        onConnect={demo && preview.newMac ? preview.onConnect : undefined}
+        onRecover={demo ? preview.onRecover : () => false}
         open={recoveryOpen}
         portalContainer={recoveryPortalContainer}
       />
-      {!nativeSurface && (
+      {!nativeSurface && !demo && (
         <DevPreviewSwitcher
           activeDoomerboardStatus={scenario.doomerboardStatus}
           activeFixture={scenario.fixture}

@@ -5,6 +5,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 
+import { createPreviewProviderAccounts } from "@/dev/preview-provider-accounts";
+
 import { SettingsScreen } from "./settings-screen";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -13,6 +15,37 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
+});
+
+async function clickAccountButton(name: string) {
+  const button = await screen.findByRole("button", { name });
+  await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+  fireEvent.click(button);
+}
+
+test("the browser preview changes sample accounts without calling native commands", async () => {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <SettingsScreen
+        providerAccounts={createPreviewProviderAccounts()}
+        providers={[
+          { provider: "codex", displayName: "Codex", enabled: true, state: "detected" },
+          { provider: "claude", displayName: "Claude", enabled: true, state: "detected" },
+        ]}
+        section="providers"
+      />
+    </QueryClientProvider>,
+  );
+  for (const name of ["Codex", "Claude"]) {
+    await clickAccountButton(`Manage ${name} accounts`);
+    await screen.findByText(`${name} account 2`);
+    await clickAccountButton(`Add ${name} account…`);
+    await clickAccountButton(`Disconnect ${name} account 3`);
+    await clickAccountButton(`Reconnect ${name} account 3`);
+    await screen.findByRole("button", { name: `Disconnect ${name} account 3` });
+  }
+  expect(screen.getAllByText(/Weekly limit .*% left/)).toHaveLength(6);
+  expect(invoke).not.toHaveBeenCalled();
 });
 
 test.each(["codex", "claude"] as const)(

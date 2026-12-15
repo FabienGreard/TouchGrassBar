@@ -13,6 +13,7 @@ import { useState } from "react";
 
 import { CodingProviderAccessCard } from "@/components/provider-access/card";
 import type { SettingsProviderAccessPresentation } from "@/components/provider-access/presentation";
+import type { providerAccounts } from "@/native-state/tauri-provider-accounts-adapter";
 
 import { ProfileSettings, type SettingsProfile } from "./profile-settings";
 import {
@@ -64,6 +65,7 @@ type SettingsScreenProps = {
   pendingDisplayName?: string | null | undefined;
   profile?: SettingsProfile | null | undefined;
   profileProvisioning?: ProfileProvisioningStatus | undefined;
+  providerAccounts?: typeof providerAccounts | undefined;
   recoveryFailed?: boolean | undefined;
   providers?: readonly SettingsProviderAccessPresentation[] | undefined;
   recoveryKey?: string | null | undefined;
@@ -98,6 +100,7 @@ function SettingsScreen({
   pendingDisplayName = null,
   profile = null,
   profileProvisioning = "not-authorized",
+  providerAccounts,
   providers = [],
   recoveryFailed = false,
   recoveryKey = null,
@@ -251,6 +254,7 @@ function SettingsScreen({
                   />
                   {provider.enabled ? (
                     <ProviderAccounts
+                      providerAccounts={providerAccounts}
                       displayName={provider.displayName}
                       provider={provider.provider}
                     />

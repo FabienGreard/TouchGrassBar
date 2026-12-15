@@ -18,3 +18,35 @@ html[data-desktop-preview="true"] [data-slot="panel-viewport"] {
   max-height: min(800px, calc(100dvh - 48px));
   box-shadow: var(--shadow-panel-glass);
 }
+
+[data-mac-preview] [data-slot="native-window"] {
+  border-radius: 14px;
+  box-shadow: var(--shadow-native-sheet);
+}
+
+/* Keep the Settings navigation accessible in a narrow browser pane. */
+@media (width < 680px) {
+  [data-mac-preview="settings"] [data-slot="native-window"] {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  [data-mac-preview="settings"] [data-slot="native-window-sidebar"] {
+    display: flex;
+    height: auto;
+    padding: 8px 12px;
+    border: 0;
+  }
+
+  [data-mac-preview="settings"] [data-slot="native-window-sidebar"] > :not(nav) {
+    display: none;
+  }
+
+  [data-mac-preview="settings"] [data-slot="native-window-nav"] {
+    display: flex;
+    margin: 0;
+  }
+
+  [data-mac-preview] [data-slot="native-window-content"] {
+    padding: clamp(12px, 4vw, 24px);
+  }
+}

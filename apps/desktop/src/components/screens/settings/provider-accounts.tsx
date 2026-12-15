@@ -3,9 +3,10 @@ import type { AccountSummary, CodingProvider } from "@touchgrass/contracts";
 import { Button } from "@touchgrass/ui";
 import { useState } from "react";
 
-import { providerAccounts } from "@/native-state/tauri-provider-accounts-adapter";
+import { providerAccounts as nativeProviderAccounts } from "@/native-state/tauri-provider-accounts-adapter";
 
 type ProviderProps = {
+  providerAccounts?: typeof nativeProviderAccounts | undefined;
   displayName: string;
   provider: CodingProvider;
 };
@@ -34,7 +35,11 @@ function AccountQuota({ account }: { account: AccountSummary }) {
   );
 }
 
-function AccountList({ displayName, provider }: ProviderProps) {
+function AccountList({
+  displayName,
+  provider,
+  providerAccounts = nativeProviderAccounts,
+}: ProviderProps) {
   const [page, setPage] = useState(0);
   const accounts = useQuery({
     queryKey: ["provider-accounts", provider, page],
@@ -58,9 +63,15 @@ function AccountList({ displayName, provider }: ProviderProps) {
   return (
     <div className="grid gap-3 px-4 pb-4 text-[11px] leading-4 text-sheet-muted">
       <p className="m-0">
-        Select the {provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"} folder for another
-        signed-in account. The panel shows the first connected account’s quota. Disconnecting keeps
-        recorded usage and leaves the coding tool signed in.
+        {import.meta.env.DEV && providerAccounts !== nativeProviderAccounts ? (
+          "This preview uses sample accounts and quotas. Reload the page to reset changes."
+        ) : (
+          <>
+            Select the {provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"} folder for
+            another signed-in account. The panel shows the first connected account’s quota.
+            Disconnecting keeps recorded usage and leaves the coding tool signed in.
+          </>
+        )}
       </p>
       {accounts.data?.status === "unavailable" || accounts.isError ? (
         <span role="alert">Could not read the accounts.</span>
