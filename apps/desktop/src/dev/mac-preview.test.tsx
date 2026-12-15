@@ -114,7 +114,12 @@ test("names are edited in Settings and shown read-only in the panel", async () =
   const input = screen.getByRole("textbox", { name: "Account name" });
   fireEvent.change(input, { target: { value: "  Personal  " } });
   fireEvent.keyDown(input, { key: "Enter" });
-  fireEvent.click(await screen.findByRole("button", { name: "Rename Personal" }));
+  const savedName = await waitFor(() => {
+    const button = screen.getByRole("button", { name: "Rename Personal" });
+    expect(button.hasAttribute("disabled")).toBe(false);
+    return button;
+  });
+  fireEvent.click(savedName);
   const draft = screen.getByRole("textbox", { name: "Account name" });
   fireEvent.change(draft, { target: { value: "Discard this" } });
   fireEvent.keyDown(draft, { key: "Escape" });
