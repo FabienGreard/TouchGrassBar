@@ -7,13 +7,17 @@ import type { MacPairing, ProfileRecoveryCredentials } from "@/components/dialog
 import { resolveSettingsSectionHash } from "@/components/screens/settings/settings-section";
 import { createPreviewPairing, previewProfileId } from "./preview-pairing";
 
-export function useMacPreview(initialSurface: DesktopSurface, startOnProfile = false) {
+export function useMacPreview(
+  initialSurface: DesktopSurface,
+  startOnProfile: boolean,
+  onNewMac: () => void,
+) {
   const [section, setSection] = useState(() =>
     startOnProfile && !window.location.hash
       ? "profile"
       : resolveSettingsSectionHash(window.location.hash),
   );
-  const [surface, setSurface] = useState(initialSurface);
+  const [surface, setSurface] = useState<DesktopSurface | "second-mac">(initialSurface);
   const [pairing] = useState(() => createPreviewPairing());
   const [machines, setMachines] = useState<Omit<TrustedMac, "current" | "hasCurrentKey">[]>(() => {
     const now = Date.now();
@@ -56,6 +60,7 @@ export function useMacPreview(initialSurface: DesktopSurface, startOnProfile = f
   }
 
   function activate(action: "pair" | "recover") {
+    if (surface !== "settings") onNewMac();
     const added = {
       generation: next,
       activatedAt: Date.now(),
@@ -105,12 +110,13 @@ export function useMacPreview(initialSurface: DesktopSurface, startOnProfile = f
     },
   };
   return {
-    surface,
+    surface: surface === "second-mac" ? ("onboarding" as const) : surface,
+    secondMac: surface === "second-mac",
     showProfile,
     openSecondMac: () => {
       setCode(null);
       setRevealed(false);
-      setSurface("onboarding");
+      setSurface("second-mac");
     },
     settings: {
       section,

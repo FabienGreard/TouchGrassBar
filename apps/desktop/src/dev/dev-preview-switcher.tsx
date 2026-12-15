@@ -304,9 +304,10 @@ type PreviewSwitcherOptionProps = {
   active: boolean;
   children: ReactNode;
   href: string;
+  onSelect?: (() => void) | undefined;
 };
 
-function PreviewSwitcherOption({ active, children, href }: PreviewSwitcherOptionProps) {
+function PreviewSwitcherOption({ active, children, href, onSelect }: PreviewSwitcherOptionProps) {
   return (
     <a
       aria-current={active ? "page" : undefined}
@@ -315,6 +316,11 @@ function PreviewSwitcherOption({ active, children, href }: PreviewSwitcherOption
         active && "bg-action text-accent-foreground shadow-action hover:text-accent-foreground",
       )}
       href={href}
+      onClick={(event) => {
+        if (!onSelect || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        onSelect();
+      }}
     >
       {children}
     </a>
@@ -431,6 +437,8 @@ function DevPreviewSwitcher({
   onboardingCodexPreviewState,
   onboardingProviderPreviewState,
   onboardingStep,
+  onShowOnboarding,
+  onShowSettings,
   settingsProviderEnabled = true,
   settingsProviderPreviewState,
 }: {
@@ -443,6 +451,8 @@ function DevPreviewSwitcher({
   onboardingCodexPreviewState?: CodingProviderAccessState | undefined;
   onboardingProviderPreviewState?: CodingProviderAccessState | undefined;
   onboardingStep?: OnboardingStep | undefined;
+  onShowOnboarding?: (() => void) | undefined;
+  onShowSettings?: (() => void) | undefined;
   settingsProviderEnabled?: boolean | undefined;
   settingsProviderPreviewState?: CodingProviderAccessState | undefined;
 }) {
@@ -482,12 +492,14 @@ function DevPreviewSwitcher({
         </PreviewSwitcherOption>
         <PreviewSwitcherOption
           active={activeSurface === "settings"}
+          onSelect={onShowSettings}
           href={`?window=settings&fixture=${fixture}&updateStatus=${updateStatus}${settingsProviderState}&syncStatus=${syncStatus}${doomerboardStatusQuery}`}
         >
           Settings
         </PreviewSwitcherOption>
         <PreviewSwitcherOption
           active={activeSurface === "onboarding"}
+          onSelect={onShowOnboarding}
           href={`?window=onboarding&fixture=${fixture}&updateStatus=${updateStatus}${onboardingQuery}&syncStatus=${syncStatus}${doomerboardStatusQuery}`}
         >
           Onboarding

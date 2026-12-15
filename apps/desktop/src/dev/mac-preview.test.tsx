@@ -7,12 +7,8 @@ import { DevPreviewApp } from "./dev-preview-app";
 
 afterEach(cleanup);
 
-function openProfile() {
-  window.history.replaceState(
-    null,
-    "",
-    "/?window=settings&fixture=current&syncStatus=synced#settings-profile",
-  );
+function openPreview(url = "/?window=settings&fixture=current&syncStatus=synced#settings-profile") {
+  window.history.replaceState(null, "", url);
   render(
     <QueryClientProvider client={new QueryClient()}>
       <DevPreviewApp />
@@ -21,7 +17,7 @@ function openProfile() {
 }
 
 test("the desktop viewer pairs a Mac and can forget it without using native credentials", async () => {
-  openProfile();
+  openPreview();
   expect(screen.getByRole("complementary", { name: "Development preview" })).toBeDefined();
   const opener = screen.getByRole("button", { name: "Add a Mac" });
   fireEvent.click(opener);
@@ -48,7 +44,7 @@ test("the desktop viewer pairs a Mac and can forget it without using native cred
 });
 
 test("the desktop viewer warns before key-only recovery and shows the new key on the remaining Mac", async () => {
-  openProfile();
+  openPreview();
   fireEvent.click(screen.getByRole("button", { name: "Enter Recovery Key…" }));
   const dialog = within(screen.getByRole("dialog"));
   fireEvent.change(dialog.getByLabelText("Recovery Key"), { target: { value: "demo-1" } });
@@ -59,4 +55,45 @@ test("the desktop viewer warns before key-only recovery and shows the new key on
   expect(screen.queryByRole("button", { name: /Forget Mac/ })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "View Recovery Key" }));
   expect(screen.getByLabelText<HTMLTextAreaElement>("Recovery Key").value).toBe("demo-2");
+});
+
+test("the viewer can open the second Mac from either screen without losing the code", async () => {
+  openPreview("/?window=onboarding&onboardingStep=providers");
+  fireEvent.click(screen.getByRole("button", { name: "Back to Settings" }));
+  fireEvent.click(screen.getByRole("button", { name: "Open second Mac" }));
+  expect(screen.getByRole("button", { name: "I have a Profile" })).toBeDefined();
+  fireEvent.click(screen.getByRole("button", { name: "Back to Settings" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add a Mac" }));
+  const code = (await screen.findByLabelText<HTMLInputElement>("Pairing code")).value;
+  fireEvent.keyDown(document, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "Expand development preview" }));
+  fireEvent.click(screen.getByRole("link", { name: "Onboarding" }));
+  fireEvent.click(screen.getByRole("button", { name: "I have a Profile" }));
+  fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: code } });
+  fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "TG-7K4P9D" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
+  await screen.findByText("Mac 3 (This Mac)");
+});
+
+test("the viewer keeps local provider changes on the original Mac", async () => {
+  openPreview();
+  function openAccounts() {
+    fireEvent.click(screen.getByRole("button", { name: "Providers" }));
+    fireEvent.click(screen.getByRole("button", { name: "Manage Codex accounts" }));
+  }
+  openAccounts();
+  fireEvent.click(await screen.findByRole("button", { name: "Disconnect Codex account 1" }));
+  await screen.findByRole("button", { name: "Reconnect Codex account 1" });
+  fireEvent.click(screen.getByRole("button", { name: "Profile" }));
+  fireEvent.click(screen.getByRole("button", { name: "Open second Mac" }));
+  fireEvent.click(screen.getByRole("button", { name: "I have a Profile" }));
+  fireEvent.click(screen.getByRole("button", { name: "Use a Recovery Key" }));
+  const dialog = within(screen.getByRole("dialog"));
+  fireEvent.change(dialog.getByLabelText("Recovery Key"), { target: { value: "demo-1" } });
+  fireEvent.click(dialog.getByRole("button", { name: "Continue" }));
+  fireEvent.click(dialog.getByRole("button", { name: "Recover Profile" }));
+  await screen.findByText("Mac 3 (This Mac)");
+  openAccounts();
+  await screen.findByRole("button", { name: "Disconnect Codex account 1" });
 });

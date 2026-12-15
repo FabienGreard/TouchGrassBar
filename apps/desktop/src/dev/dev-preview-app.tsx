@@ -95,7 +95,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
   const [demo] = useState(
     () => !nativeSurface && new URLSearchParams(window.location.search).get("demo") === "macs",
   );
-  const { accountAdapter, folderDialog } = usePreviewAccounts();
+  const { accountAdapter, folderDialog, resetAccounts } = usePreviewAccounts();
   const [scenario] = useState(() =>
     resolveDevPreviewScenario(
       nativeSurface
@@ -105,9 +105,9 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
           : window.location.search,
     ),
   );
-  const preview = useMacPreview(scenario.surface, demo);
-  const secondMac = preview.surface === "onboarding" && scenario.surface === "settings";
-  const onboardingStep = secondMac ? "profile" : scenario.onboarding.initialStep;
+  const preview = useMacPreview(scenario.surface, demo, resetAccounts);
+  const onboardingStep = preview.secondMac ? "profile" : scenario.onboarding.initialStep;
+  const setupState = preview.secondMac ? "required" : scenario.onboarding.setupState;
   const [devInstance] = useState(currentDevInstance);
   const [autoUpdates, setAutoUpdates] = useState(true);
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
@@ -180,7 +180,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
             initialDisplayName: "Fabien",
             initialStep: onboardingStep,
             onCheckProvider: () => undefined,
-            onFinish: secondMac ? preview.showProfile : () => undefined,
+            onFinish: preview.secondMac ? preview.showProfile : () => undefined,
             onStartRecovery: () => setRecoveryOpen(true),
             providers: [
               {
@@ -194,7 +194,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
                 state: scenario.onboarding.providerState,
               },
             ],
-            setupState: scenario.onboarding.setupState,
+            setupState,
           }}
           surface="onboarding"
         />
@@ -313,7 +313,11 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
       <RecoveryDialog
         currentId={preview.surface === "settings" ? preview.profile.touchGrassId : undefined}
         onOpenChange={setRecoveryOpen}
-        onConnect={preview.surface === "onboarding" ? preview.onConnect : undefined}
+        onConnect={
+          preview.surface === "onboarding" && setupState === "required"
+            ? preview.onConnect
+            : undefined
+        }
         onRecover={preview.onRecover}
         open={recoveryOpen}
         portalContainer={recoveryPortalContainer}
@@ -326,6 +330,12 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
           activeSyncStatus={scenario.syncStatus}
           activeUpdateStatus={updateStatus}
           devInstance={devInstance}
+          onShowSettings={preview.secondMac ? preview.showProfile : undefined}
+          onShowOnboarding={
+            preview.surface === "settings" && preview.settings.section === "profile"
+              ? preview.openSecondMac
+              : undefined
+          }
           onboardingCodexPreviewState={
             preview.surface === "onboarding" ? scenario.onboarding.codexState : undefined
           }
