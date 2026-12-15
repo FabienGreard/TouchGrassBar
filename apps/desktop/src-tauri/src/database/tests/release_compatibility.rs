@@ -24,7 +24,7 @@ const CURRENT_MODULE_VERSIONS: &[(&str, i64)] = &[
     ("claude-usage-index", 8),
     ("codex-usage-index", 12),
     ("database-coordinator", 1),
-    ("desktop-lifecycle", 6),
+    ("desktop-lifecycle", 7),
     ("sanitized-desktop-state", 7),
     ("update-state", 3),
 ];
@@ -337,7 +337,7 @@ fn every_release_fixture_upgrades_and_reopens_without_loss() {
 
 fn source_requires_upgrade(source: &SourceSchema) -> bool {
     source.database_format != CURRENT_DATABASE_FORMAT
-        || source.lifecycle != 6
+        || source.lifecycle != 7
         || source.sanitized_desktop_state != 7
         || source.codex_usage_index != 12
         || source.claude_usage_index != Some(8)

@@ -179,7 +179,7 @@ fn prepares_one_complete_versioned_database() {
             ("claude-usage-index".to_owned(), 8),
             ("codex-usage-index".to_owned(), 12),
             ("database-coordinator".to_owned(), 1),
-            ("desktop-lifecycle".to_owned(), 6),
+            ("desktop-lifecycle".to_owned(), 7),
             ("sanitized-desktop-state".to_owned(), 7),
             ("update-state".to_owned(), 3),
         ]
@@ -190,6 +190,34 @@ fn prepares_one_complete_versioned_database() {
             .expect("database format"),
         DATABASE_FORMAT_VERSION
     );
+}
+
+#[test]
+fn invalid_provider_account_metadata_stops_startup() {
+    let database = TestDatabase::new();
+    prepare(&database.0).unwrap();
+    let update = |sql| {
+        Connection::open(&database.0)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap()
+    };
+    let fails_closed = || {
+        assert!(matches!(
+            prepare(&database.0),
+            Err(DatabaseOpenError::InvariantFailed {
+                invariant: "provider-settings"
+            })
+        ));
+    };
+    update(
+        "UPDATE provider_accounts SET name = 'invalid' || char(10) || 'name' WHERE provider = 'codex'",
+    );
+    fails_closed();
+    update("UPDATE provider_accounts SET name = 'Personal', selected = 1;
+            INSERT INTO provider_accounts(provider, slot, root, connected, generation, reading, selected)
+            VALUES ('codex', 2, '/sample', 1, 1, 'complete', 1)");
+    fails_closed();
 }
 
 #[test]

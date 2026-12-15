@@ -42,6 +42,99 @@ async function clickAccountButton(name: string) {
   fireEvent.click(button);
 }
 
+test.each(["Claude", "Codex"])(
+  "guides a separate %s sign-in and keeps the original menu bar account",
+  async (name) => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <PreviewSettings />
+      </QueryClientProvider>,
+    );
+    const tool = name === "Claude" ? "Claude Code" : "Codex";
+    await clickAccountButton(`Manage ${name} accounts`);
+    await clickAccountButton(`Add ${name} account…`);
+    await clickAccountButton(`Set up in ${tool}`);
+    const input = await screen.findByRole("textbox", { name: "Account name" });
+    fireEvent.change(input, { target: { value: "  Team  " } });
+    await clickAccountButton(`Continue in ${tool}`);
+    await clickAccountButton("Simulate sign-in");
+    await screen.findByText("Team");
+    await clickAccountButton("Copy launch command for Team");
+    await screen.findByText("Preview only. The clipboard did not change.");
+    expect(screen.getByText("Menu bar")).toBeTruthy();
+    await clickAccountButton("Show Team in menu bar");
+    await screen.findByRole("button", { name: `Show ${name} account 1 in menu bar` });
+    await clickAccountButton("Rename Team");
+    fireEvent.change(await screen.findByRole("textbox", { name: "Account name" }), {
+      target: { value: "Studio" },
+    });
+    await clickAccountButton("Save");
+    await screen.findByText("Studio");
+    await clickAccountButton("Disconnect Studio");
+    await screen.findByText("Disconnected");
+    expect(screen.queryByRole("button", { name: `Show ${name} account 1 in menu bar` })).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+  },
+);
+
+test("the weekly quota stays usable when Claude reports no five-hour limit", async () => {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <PreviewSettings />
+    </QueryClientProvider>,
+  );
+  await clickAccountButton("Manage Claude accounts");
+  await screen.findByText("5-hour limit unavailable");
+  expect(
+    screen
+      .getByRole("progressbar", { name: "Claude account 1 weekly limit remaining" })
+      .getAttribute("aria-valuenow"),
+  ).toBe("80");
+  expect(screen.queryByText("Some account data is unavailable.")).toBeNull();
+});
+
+test("cancelling native sign-in closes only that request and a retry can report a missing CLI", async () => {
+  let finish: ((result: string) => void) | undefined;
+  let signIns = 0;
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === "get_provider_accounts")
+      return { status: "available", accounts: [], hasMore: false };
+    if (command === "sign_in_provider_account") {
+      if (signIns++ > 0) return "missingCli";
+      return new Promise<string>((resolve) => {
+        finish = resolve;
+      });
+    }
+    if (command === "cancel_provider_sign_in") finish?.("cancelled");
+    return null;
+  });
+  openCodexAccounts();
+  async function start() {
+    await clickAccountButton("Add Codex account…");
+    await clickAccountButton("Set up in Codex");
+    const input = await screen.findByRole("textbox", { name: "Account name" });
+    fireEvent.change(input, { target: { value: "  " } });
+    expect(screen.getByRole("button", { name: "Continue in Codex" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    fireEvent.change(input, { target: { value: " Work " } });
+    await clickAccountButton("Continue in Codex");
+  }
+  await start();
+  await screen.findByText("Waiting for Codex");
+  const setup = vi
+    .mocked(invoke)
+    .mock.calls.find(([cmd]) => cmd === "sign_in_provider_account")?.[1];
+  expect(setup).toEqual({ provider: "codex", name: "Work", requestId: expect.any(String) });
+  await clickAccountButton("Cancel sign-in");
+  expect(invoke).toHaveBeenCalledWith("cancel_provider_sign_in", {
+    requestId: (setup as { requestId: string }).requestId,
+  });
+  await start();
+  await screen.findByText("Install Codex on this Mac, then try again.");
+  expect(screen.queryByText("Work")).toBeNull();
+});
+
 test("the browser preview changes sample accounts without calling native commands", async () => {
   render(
     <QueryClientProvider client={new QueryClient()}>
@@ -55,12 +148,17 @@ test("the browser preview changes sample accounts without calling native command
     await screen.findByRole("dialog", { name: `Add ${name} account` });
     await clickAccountButton("Cancel");
     await clickAccountButton(`Add ${name} account…`);
+    await clickAccountButton("Connect an existing profile");
+    fireEvent.change(await screen.findByRole("textbox", { name: "Account name" }), {
+      target: { value: "Office" },
+    });
+    await clickAccountButton("Choose folder…");
     await clickAccountButton("Use sample folder");
-    await clickAccountButton(`Disconnect ${name} account 3`);
-    await clickAccountButton(`Reconnect ${name} account 3`);
-    await screen.findByRole("button", { name: `Disconnect ${name} account 3` });
+    await clickAccountButton("Disconnect Office");
+    await clickAccountButton("Reconnect Office");
+    await screen.findByRole("button", { name: "Disconnect Office" });
+    await clickAccountButton(`Manage ${name} accounts`);
   }
-  expect(screen.getAllByText(/Weekly limit .*% left/)).toHaveLength(6);
   expect(invoke).not.toHaveBeenCalled();
 });
 
@@ -71,6 +169,8 @@ test.each(["codex", "claude"] as const)(
     const displayName = provider === "codex" ? "Codex" : "Claude";
     const accounts = [1, 2].map((slot) => ({
       slot,
+      managed: false,
+      selected: slot === 1,
       connected: true,
       reading: slot === 1 ? "failed" : "partial",
       quota: {
@@ -108,11 +208,21 @@ test.each(["codex", "claude"] as const)(
     );
     fireEvent.click(screen.getByRole("button", { name: `Manage ${displayName} accounts` }));
     await screen.findByText(/Could not read the account\./);
-    expect(screen.getByText("Some account data is unavailable.")).toBeTruthy();
+    expect(screen.queryByText("Some account data is unavailable.")).toBeNull();
+    if (provider === "claude") expect(screen.getByText("5-hour limit unavailable")).toBeTruthy();
+    else expect(screen.getByText("Usage history may be incomplete.")).toBeTruthy();
     expect(screen.queryByText("Last known quota")).toBeNull();
     expect(screen.getByText(/30%/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: `Add ${displayName} account…` }));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("add_provider_account", { provider }));
+    await clickAccountButton("Connect an existing profile");
+    fireEvent.change(await screen.findByRole("textbox", { name: "Account name" }), {
+      target: { value: "Office" },
+    });
+    await clickAccountButton("Choose folder…");
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("add_provider_account", { provider, name: "Office" }),
+    );
+    await clickAccountButton("Cancel");
     const disconnect = await screen.findByRole("button", {
       name: `Disconnect ${displayName} account 1`,
     });
@@ -149,7 +259,12 @@ test("reconnecting a sample account clears its stale quota warning", async () =>
   await screen.findByRole("button", { name: "Disconnect Codex account 2" });
   expect(screen.queryByText(/Could not read the account\./)).toBeNull();
   await clickAccountButton("Add Codex account…");
-  await screen.findByRole("button", { name: "Disconnect Codex account 3" });
+  await clickAccountButton("Connect an existing profile");
+  fireEvent.change(await screen.findByRole("textbox", { name: "Account name" }), {
+    target: { value: "Office" },
+  });
+  await clickAccountButton("Choose folder…");
+  await screen.findByRole("button", { name: "Disconnect Office" });
   expect(invoke).not.toHaveBeenCalled();
 });
 
@@ -158,6 +273,8 @@ test("rejects account pages larger than the native limit", async () => {
     status: "available",
     accounts: Array.from({ length: 9 }, (_, index) => ({
       slot: index + 1,
+      selected: index === 0,
+      managed: false,
       connected: true,
       reading: "complete",
       quota: null,
@@ -176,7 +293,14 @@ test("uses a bounded page in both directions and keeps accounts visible after a 
     return {
       status: "available",
       accounts: [
-        { slot: page === 0 ? 1 : 9, connected: page === 0, reading: "complete", quota: null },
+        {
+          slot: page === 0 ? 1 : 9,
+          selected: page === 0,
+          managed: false,
+          connected: page === 0,
+          reading: "complete",
+          quota: null,
+        },
       ],
       hasMore: page === 0,
     };

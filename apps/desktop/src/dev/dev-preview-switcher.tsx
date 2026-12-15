@@ -438,6 +438,7 @@ function DevPreviewSwitcher({
   onboardingProviderPreviewState,
   onboardingStep,
   onShowOnboarding,
+  onShowPanel,
   onShowSettings,
   settingsProviderEnabled = true,
   settingsProviderPreviewState,
@@ -452,6 +453,7 @@ function DevPreviewSwitcher({
   onboardingProviderPreviewState?: CodingProviderAccessState | undefined;
   onboardingStep?: OnboardingStep | undefined;
   onShowOnboarding?: (() => void) | undefined;
+  onShowPanel?: (() => void) | undefined;
   onShowSettings?: (() => void) | undefined;
   settingsProviderEnabled?: boolean | undefined;
   settingsProviderPreviewState?: CodingProviderAccessState | undefined;
@@ -486,6 +488,7 @@ function DevPreviewSwitcher({
       <PreviewControlRow aria-label="Native surfaces" label="Surface">
         <PreviewSwitcherOption
           active={activeSurface === "panel"}
+          onSelect={onShowPanel}
           href={`?fixture=${fixture}&updateStatus=${updateStatus}&syncStatus=${syncStatus}${doomerboardStatusQuery}`}
         >
           Panel

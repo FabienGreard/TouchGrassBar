@@ -10,6 +10,7 @@ mod menu_bar;
 mod network;
 pub mod profile;
 mod provider_installation;
+mod provider_setup;
 mod providers;
 mod quota_headroom;
 pub mod sanitized;
@@ -1458,8 +1459,12 @@ async fn add_provider_account(
     window: WebviewWindow,
     core: State<'_, NativeCore>,
     provider: providers::CodingProvider,
+    name: String,
 ) -> Result<AccountChange, String> {
     require_settings(&window)?;
+    if !providers::accounts::valid_name(&name) {
+        return Ok(AccountChange::Unavailable);
+    }
     let Some(path) = account_database(&window) else {
         return Ok(AccountChange::Unavailable);
     };
@@ -1475,7 +1480,7 @@ async fn add_provider_account(
     let outcome = tauri::async_runtime::spawn_blocking(move || match receiver.recv() {
         Ok(Ok(None)) => AccountChange::Cancelled,
         Ok(Ok(Some(folder)))
-            if providers::accounts::add(&path, provider, Some(&folder)).is_ok() =>
+            if providers::accounts::add_named(&path, provider, &folder, &name, false).is_ok() =>
         {
             AccountChange::Saved
         }
@@ -1646,6 +1651,9 @@ async fn update_profile_display_name(
 #[tauri::command]
 fn hide_surface(window: WebviewWindow) -> Result<(), String> {
     require_settings_or_onboarding(&window)?;
+    if window.label() == SETTINGS_LABEL {
+        window.state::<provider_setup::ProviderSetup>().cancel(None);
+    }
     window.hide().map_err(|_| "window unavailable".to_owned())
 }
 
@@ -1703,6 +1711,7 @@ pub fn run() {
         ));
     let app = builder
         .manage(PanelActionState::default())
+        .manage(provider_setup::ProviderSetup::default())
         .invoke_handler(tauri::generate_handler![
             add_tokenmaxxer,
             remove_tokenmaxxer,
@@ -1737,6 +1746,11 @@ pub fn run() {
             open_login_items_settings,
             get_provider_accounts,
             add_provider_account,
+            provider_setup::sign_in_provider_account,
+            provider_setup::cancel_provider_sign_in,
+            provider_setup::select_provider_account,
+            provider_setup::rename_provider_account,
+            provider_setup::copy_provider_launch_command,
             set_provider_account_connected,
             set_provider_enabled,
             update_profile_display_name,
@@ -2072,6 +2086,7 @@ pub fn run() {
             {
                 api.prevent_close();
                 if window.label() == SETTINGS_LABEL {
+                    window.state::<provider_setup::ProviderSetup>().cancel(None);
                     let _ = window.emit(SETTINGS_RECOVERY_CLEAR_EVENT, ());
                 }
                 let _ = window.hide();
@@ -2109,6 +2124,7 @@ pub fn run() {
             }
         }
         RunEvent::Exit => {
+            app.state::<provider_setup::ProviderSetup>().cancel(None);
             if let Some(diagnostics) = app.try_state::<diagnostics::DiagnosticRuntime>() {
                 diagnostics.shutdown();
             }

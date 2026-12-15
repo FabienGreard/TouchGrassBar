@@ -2,6 +2,7 @@ import { createUsageDemoHistory } from "@touchgrass/ui/lib/usage-demo";
 import {
   CONTRACT_VERSION,
   type CodingProvider,
+  type ProviderSnapshot,
   type SanitizedDesktopState,
   type SyncState,
   type SyncStatus,
@@ -383,8 +384,14 @@ export function createBrowserSanitizedDesktopStateAdapter(
   now = () => new Date(),
   providerEnablement: ProviderEnablement = allProvidersEnabled,
   syncStatus: SyncStatus = "unavailable",
+  panelQuota?: (provider: CodingProvider) => ProviderSnapshot,
 ): SanitizedDesktopStatePort {
-  const snapshot = projectProviderEnablement(fixture(name, now(), syncStatus), providerEnablement);
+  const state = fixture(name, now(), syncStatus);
+  if (panelQuota && (name === "current" || name === "update")) {
+    for (const presentation of state.providers)
+      presentation.quota = panelQuota(presentation.provider);
+  }
+  const snapshot = projectProviderEnablement(state, providerEnablement);
 
   return {
     readSnapshot: () =>

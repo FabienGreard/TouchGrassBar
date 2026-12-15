@@ -5,7 +5,10 @@ import { afterEach, expect, test } from "vitest";
 
 import { DevPreviewApp } from "./dev-preview-app";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  window.sessionStorage.clear();
+});
 
 function openPreview(url = "/?window=settings&fixture=current&syncStatus=synced#settings-profile") {
   window.history.replaceState(null, "", url);
@@ -97,4 +100,18 @@ test("the viewer keeps local provider changes on the original Mac", async () => 
   await screen.findByText("Mac 3 (This Mac)");
   openAccounts();
   await screen.findByRole("button", { name: "Disconnect Codex account 1" });
+});
+
+test("the viewer panel shows the selected sample quota and keeps the selection on return to Settings", async () => {
+  openPreview();
+  openAccounts();
+  fireEvent.click(await screen.findByRole("button", { name: "Show Codex account 2 in menu bar" }));
+  await screen.findByRole("button", { name: "Show Codex account 1 in menu bar" });
+  fireEvent.click(screen.getByRole("button", { name: "Expand development preview" }));
+  fireEvent.click(screen.getByRole("link", { name: "Panel" }));
+  await screen.findByText("39%");
+  expect(screen.getByText("80%")).toBeTruthy();
+  fireEvent.click(screen.getByRole("link", { name: "Settings" }));
+  fireEvent.click(screen.getByRole("button", { name: "Manage Codex accounts" }));
+  await screen.findByRole("button", { name: "Show Codex account 1 in menu bar" });
 });

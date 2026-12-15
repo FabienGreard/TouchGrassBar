@@ -16,6 +16,11 @@ parser versions are 27 and 17 respectively. Convex adds device links, `recoveryK
 and a daily bucket index that separates paired Macs from recovery segments. Existing Profiles
 and snapshots need no server backfill.
 
+Lifecycle version 7 adds local account names, the managed profile flag and
+the menu bar selection. The upgrade keeps each folder, quota and connection
+state. The first connected account supplies the quota until the user selects
+another account. These fields stay on the Mac.
+
 ## Execution plan
 
 1. For an authorized release, install the matching backend first. Verify
@@ -26,6 +31,9 @@ and snapshots need no server backfill.
    the same installation credentials. Compare daily and rolling scores.
 4. Remove one Mac. Verify that only the remaining Mac can sync and that
    the Profile retains all accepted usage. Record counts and outcomes only.
+5. Upgrade a Mac from 0.3.1 with several connected accounts. Check that the
+   same account supplies the menu bar quota. Rename an account and select
+   it. Restart the app and check that both choices persist.
 
 ## Verification
 
@@ -48,6 +56,12 @@ The 0.3.0 candidate replaced the unpublished 0.2.1 fixture. All 62 published
 fixtures and the new candidate passed the upgrade and reopen test. The bytes
 of the published fixtures did not change.
 
+On 2026-12-15, the lifecycle version 7 upgrade and reopen test passed for
+all 63 published fixtures through 0.3.1 and the 0.3.2 candidate. Local tests
+verified account names, menu bar selection, reconnection and rejection of
+redirected managed folders. Step 5 still needs verification on a Mac with
+existing accounts after an authorized release.
+
 ## Recovery
 
 Stop the rollout if a check fails. Preserve the SQLite database, its backup,
@@ -61,5 +75,5 @@ remain in use. Remove only `docs/cleanup/multi-mac-usage.md` after verification.
 
 ## Exit condition
 
-The owner issue links to release evidence that all four steps passed for the
+The owner issue links to release evidence that all five steps passed for the
 approved backend and desktop version with no lost or duplicate tokens.
