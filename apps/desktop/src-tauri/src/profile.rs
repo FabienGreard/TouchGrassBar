@@ -1909,7 +1909,7 @@ mod tests {
                 .unwrap();
             vec![
                 serde_json::to_string(&core.panel_state().unwrap()).unwrap(),
-                serde_json::to_string(&self.lifecycle.bootstrap_state()).unwrap(),
+                serde_json::to_string(&self.lifecycle.bootstrap_state("1.2.3")).unwrap(),
                 serde_json::to_string(
                     &self
                         .lifecycle
@@ -2395,7 +2395,10 @@ mod tests {
         let error = fixture.coordinator.retry_pending().unwrap_err();
         assert!(error.is_authority_rejected());
         assert_eq!(
-            fixture.lifecycle.bootstrap_state().profile_provisioning,
+            fixture
+                .lifecycle
+                .bootstrap_state("1.2.3")
+                .profile_provisioning,
             ProfileProvisioningStatus::ProfilePending
         );
         assert!(
@@ -2494,7 +2497,11 @@ mod tests {
             }
         );
         assert_eq!(
-            fixture.lifecycle.bootstrap_state().display_name.as_deref(),
+            fixture
+                .lifecycle
+                .bootstrap_state("1.2.3")
+                .display_name
+                .as_deref(),
             Some("New name")
         );
         assert_eq!(fixture.transport.exchange_count(), 2);
@@ -2509,7 +2516,11 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            fixture.lifecycle.bootstrap_state().display_name.as_deref(),
+            fixture
+                .lifecycle
+                .bootstrap_state("1.2.3")
+                .display_name
+                .as_deref(),
             Some("New name")
         );
     }
@@ -2518,11 +2529,11 @@ mod tests {
     fn retry_keeps_profile_pending_without_blocking_provider_utility() {
         let fixture = ProfileFixture::new();
         fixture.complete_bootstrap();
-        let providers_before = fixture.lifecycle.bootstrap_state().providers;
+        let providers_before = fixture.lifecycle.bootstrap_state("1.2.3").providers;
         fixture.transport.fail_next_attempt();
 
         assert!(fixture.coordinator.retry_pending().is_err());
-        let pending = fixture.lifecycle.bootstrap_state();
+        let pending = fixture.lifecycle.bootstrap_state("1.2.3");
         assert_eq!(
             pending.profile_provisioning,
             ProfileProvisioningStatus::ProfilePending
@@ -2547,7 +2558,10 @@ mod tests {
 
         fixture.coordinator.retry_pending().unwrap();
         assert_eq!(
-            fixture.lifecycle.bootstrap_state().profile_provisioning,
+            fixture
+                .lifecycle
+                .bootstrap_state("1.2.3")
+                .profile_provisioning,
             ProfileProvisioningStatus::Ready
         );
     }
@@ -2725,7 +2739,10 @@ mod tests {
             old_installation_credential.expose()
         );
         assert_eq!(
-            fixture.lifecycle.bootstrap_state().profile_provisioning,
+            fixture
+                .lifecycle
+                .bootstrap_state("1.2.3")
+                .profile_provisioning,
             ProfileProvisioningStatus::Ready
         );
         fixture
