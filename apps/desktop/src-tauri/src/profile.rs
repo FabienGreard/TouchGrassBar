@@ -999,10 +999,16 @@ impl ProfileCoordinator {
         self.active_sync_credentials()
     }
 
-    /// Read only already verified authority. Diagnostic registration must not start
-    /// profile recovery, open SQLite, or hold the profile lock during a request.
-    pub(crate) fn cached_diagnostic_registration(&self) -> Option<(String, ActiveSyncCredentials)> {
+    /// Read credentials only if the verified Profile needs a new registration.
+    pub(crate) fn diagnostic_registration_if_needed(
+        &self,
+        registered: Option<(&str, u64)>,
+    ) -> Option<(String, ActiveSyncCredentials)> {
         let touch_grass_id = self.lifecycle.ready_touch_grass_id()?;
+        let authority = (*self.active_mac_authority.try_lock().ok()?)?;
+        if registered == Some((touch_grass_id.as_str(), authority.generation)) {
+            return None;
+        }
         if self
             .custody
             .read(SecretKind::RecoveryPreparation)
@@ -1011,7 +1017,6 @@ impl ProfileCoordinator {
         {
             return None;
         }
-        let authority = (*self.active_mac_authority.try_lock().ok()?)?;
         Some((
             touch_grass_id,
             ActiveSyncCredentials {
@@ -1563,6 +1568,7 @@ mod tests {
     #[derive(Default)]
     struct FakeCustody {
         fail_delete: Mutex<Option<SecretKind>>,
+        reads: AtomicUsize,
         values: Mutex<BTreeMap<SecretKind, Secret>>,
     }
 
@@ -1597,6 +1603,7 @@ mod tests {
         }
 
         fn read(&self, kind: SecretKind) -> Result<Option<Secret>, ProfileError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
             Ok(self.values.lock().unwrap().get(&kind).cloned())
         }
 
@@ -2228,12 +2235,42 @@ mod tests {
     }
 
     #[test]
+    fn matching_diagnostic_reporter_skips_registration_keychain_reads() {
+        let fixture = ProfileFixture::new();
+        fixture.complete_bootstrap();
+        fixture.coordinator.retry_pending().unwrap();
+        let profile = fixture.transport.touch_grass_id();
+        let reads = || fixture.custody.reads.load(Ordering::Relaxed);
+        let before = reads();
+        for _ in 0..360 {
+            assert!(
+                fixture
+                    .coordinator
+                    .diagnostic_registration_if_needed(Some((profile, 1)))
+                    .is_none()
+            );
+        }
+        assert_eq!(reads(), before);
+
+        for registered in [None, Some((profile, 2)), Some(("another-profile", 1))] {
+            let before = reads();
+            let (id, credentials) = fixture
+                .coordinator
+                .diagnostic_registration_if_needed(registered)
+                .unwrap();
+            assert_eq!(id, profile);
+            assert_eq!(credentials.active_mac_generation, 1);
+            assert_eq!(reads() - before, 3);
+        }
+    }
+
+    #[test]
     fn diagnostic_registration_reads_verified_authority_without_network_and_pauses_for_recovery() {
         let fixture = ProfileFixture::new();
         assert!(
             fixture
                 .coordinator
-                .cached_diagnostic_registration()
+                .diagnostic_registration_if_needed(None)
                 .is_none()
         );
         fixture.complete_bootstrap();
@@ -2242,7 +2279,7 @@ mod tests {
         let sign_ins = fixture.transport.sign_in_count();
         let (profile, credentials) = fixture
             .coordinator
-            .cached_diagnostic_registration()
+            .diagnostic_registration_if_needed(None)
             .unwrap();
         assert_eq!(profile, fixture.transport.touch_grass_id());
         assert_eq!(credentials.active_mac_generation, 1);
@@ -2258,7 +2295,7 @@ mod tests {
         assert!(
             fixture
                 .coordinator
-                .cached_diagnostic_registration()
+                .diagnostic_registration_if_needed(None)
                 .is_none()
         );
         assert_eq!(fixture.transport.exchange_count(), exchanges);

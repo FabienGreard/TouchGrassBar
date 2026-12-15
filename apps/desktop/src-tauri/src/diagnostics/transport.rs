@@ -39,6 +39,11 @@ struct StoredCredential {
 }
 
 impl Credential {
+    fn registered_authority(&self, suspended: bool) -> Option<(&str, u64)> {
+        (!suspended && self.reporter_id.is_some())
+            .then_some((self.touch_grass_id.as_str(), self.generation))
+    }
+
     pub fn binding(&self) -> Option<Binding> {
         self.reporter_id.as_ref().map(|reporter_id| Binding {
             reporter_id: reporter_id.clone(),
@@ -208,10 +213,13 @@ impl Client {
         let Ok(mut credential) = read_credential() else {
             return;
         };
+        let registered = credential
+            .as_ref()
+            .and_then(|value| value.registered_authority(shared.suspended.load(Ordering::SeqCst)));
         let current = profile
             .try_lock()
             .ok()
-            .and_then(|profile| profile.cached_diagnostic_registration());
+            .and_then(|profile| profile.diagnostic_registration_if_needed(registered));
         if shared.suspended.load(Ordering::SeqCst) && current.is_none() {
             return;
         }
@@ -636,6 +644,24 @@ mod tests {
         // Only a fresh successful registration may clear the durable pause.
         queue.resume(old_binding.clone()).unwrap();
         assert!(!restore_binding(&mut queue, &custody).unwrap());
+    }
+
+    #[test]
+    fn recovery_and_staged_reporters_still_require_registration() {
+        let mut credential = Credential {
+            touch_grass_id: "TG-AAAAAA".into(),
+            generation: 1,
+            reporter_id: None,
+            installation_fingerprint: "b".repeat(64),
+            secret: Secret::new("a".repeat(64)),
+        };
+        assert_eq!(credential.registered_authority(false), None);
+        credential.reporter_id = Some("reporter".into());
+        assert_eq!(credential.registered_authority(true), None);
+        assert_eq!(
+            credential.registered_authority(false),
+            Some(("TG-AAAAAA", 1))
+        );
     }
 
     #[test]
