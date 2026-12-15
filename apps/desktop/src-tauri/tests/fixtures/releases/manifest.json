@@ -4787,11 +4787,11 @@
       }
     },
     {
-      "tag": "v0.2.0",
-      "database": "v0.2.0/touchgrassbar.sqlite3",
-      "sha256": "a9816152a614d6973ec3d95b1a7938a860d0a9f106e07ce3b73a47ddbfb86263",
-      "sourceCommit": "candidate",
-      "releaseStatus": "candidate",
+      "tag": "v0.1.3",
+      "database": "v0.1.3/touchgrassbar.sqlite3",
+      "sha256": "7d6053a088c0a02f27550a49d392f659eedc4bebeee78d8b9ea4edd6b8e4b899",
+      "sourceCommit": "77f5169029f6730c46ff5fa592ba3774c8095040",
+      "releaseStatus": "official",
       "sourceSchema": {
         "databaseFormat": 9,
         "lifecycle": 5,
@@ -4813,7 +4813,7 @@
         "profile": {
           "status": "ready",
           "displayName": "Fixture Tokenmaxxer",
-          "touchGrassId": "fixture-public-0-2-0"
+          "touchGrassId": "fixture-public-0-1-3"
         },
         "providerSettingsAfterUpgrade": {
           "codex": false,
@@ -4863,6 +4863,87 @@
         },
         "automaticChecksEnabledAfterUpgrade": false,
         "lastAutomaticCheckAt": 1700000370,
+        "offeredVersion": "0.0.9",
+        "minimumRequiredVersion": "0.0.3"
+      }
+    },
+    {
+      "tag": "v0.2.0",
+      "database": "v0.2.0/touchgrassbar.sqlite3",
+      "sha256": "bb295e8a493d7f15354c720d6689d8ee4863cba0e4857fb9439eec18a621b586",
+      "sourceCommit": "candidate",
+      "releaseStatus": "candidate",
+      "sourceSchema": {
+        "databaseFormat": 9,
+        "lifecycle": 5,
+        "sanitizedDesktopState": 7,
+        "codexUsageIndex": 11,
+        "claudeUsageIndex": 7,
+        "updateState": 3,
+        "databaseCoordinator": 1
+      },
+      "sourceFeatures": {
+        "providerSettings": true,
+        "automaticUpdateChecks": true,
+        "claudeUsageIndex": true,
+        "retainedUsage": true,
+        "topModelUsage": true
+      },
+      "expectedState": {
+        "revision": "371",
+        "profile": {
+          "status": "ready",
+          "displayName": "Fixture Tokenmaxxer",
+          "touchGrassId": "fixture-public-0-2-0"
+        },
+        "providerSettingsAfterUpgrade": {
+          "codex": false,
+          "claude": true
+        },
+        "usage": {
+          "codex": [
+            {
+              "day": "2026-01-01",
+              "observedTokens": 1071,
+              "pricedTokens": 871,
+              "costUsd": 1.25,
+              "complete": true,
+              "pricingBasis": "synthetic-codex-catalog-v1",
+              "pricingFingerprint": "synthetic-codex-price-v1"
+            },
+            {
+              "day": "2026-01-02",
+              "observedTokens": 1271,
+              "pricedTokens": 971,
+              "costUsd": 1.5,
+              "complete": false,
+              "pricingBasis": "synthetic-codex-catalog-v1",
+              "pricingFingerprint": "synthetic-codex-price-v1"
+            }
+          ],
+          "claude": [
+            {
+              "day": "2026-01-01",
+              "observedTokens": 771,
+              "pricedTokens": 671,
+              "costUsd": 0.75,
+              "complete": true,
+              "pricingBasis": "synthetic-claude-catalog-v1",
+              "pricingFingerprint": "synthetic-claude-price-v1"
+            },
+            {
+              "day": "2026-01-02",
+              "observedTokens": 971,
+              "pricedTokens": 771,
+              "costUsd": 1,
+              "complete": false,
+              "pricingBasis": "synthetic-claude-catalog-v1",
+              "pricingFingerprint": "synthetic-claude-price-v1"
+            }
+          ]
+        },
+        "automaticChecksEnabledAfterUpgrade": false,
+        "lastAutomaticCheckAt": 1700000371,
         "offeredVersion": "0.0.9",
         "minimumRequiredVersion": "0.0.3"
       }

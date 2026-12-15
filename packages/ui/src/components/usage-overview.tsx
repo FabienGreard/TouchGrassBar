@@ -30,12 +30,15 @@ const cost = (total: UsageTotal) =>
     : `≈ ${dollars.format(total.apiEquivalentCostUsd)}`;
 const modelName = (model: TopModelUsage | null | undefined) =>
   model ? (model.model ?? "Unknown model") : "—";
-const dayLabel = (day: string) =>
-  new Date(`${day}T00:00:00Z`).toLocaleDateString("en", {
-    day: "numeric",
-    month: "short",
-    timeZone: "UTC",
-  });
+const dayFormatter = new Intl.DateTimeFormat("en", {
+  day: "numeric",
+  month: "short",
+  timeZone: "UTC",
+});
+const dayLabel = (day: string) => {
+  const timestamp = Date.parse(`${day}T00:00:00Z`);
+  return Number.isNaN(timestamp) ? "Invalid Date" : dayFormatter.format(timestamp);
+};
 
 const pointKey = (point: ChartPoint) => `${point.day}-${point.hour ?? "day"}`;
 

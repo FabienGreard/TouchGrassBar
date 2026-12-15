@@ -3,7 +3,7 @@ import * as z from "zod";
 
 export const ADD_TOKENMAXXER_CONTRACT_VERSION = 1 as const;
 export const APPROVED_PRICING_BASES_BY_PROVIDER = {"claude":["anthropic-standard-2026-08-07-v1","anthropic-standard-2026-08-26-v1","anthropic-standard-2026-09-02-v1","anthropic-standard-2026-09-23-v1","anthropic-standard-2026-09-23-v2","anthropic-standard-2026-09-30-v1","anthropic-standard-2026-10-09-v1","anthropic-standard-2026-11-13-v1"],"codex":["openai-api-2026-08-09-v3","openai-standard-2026-08-06-v1","openai-standard-2026-08-26-v2","openai-standard-2026-09-05-v1","openai-standard-2026-09-24-v1","openai-standard-2026-09-30-v1","openai-standard-2026-11-18-v1","openai-standard-2026-12-15-v1"]} as const;
-export const BOOTSTRAP_CONTRACT_VERSION = 3 as const;
+export const BOOTSTRAP_CONTRACT_VERSION = 4 as const;
 export const CONTRACT_VERSION = 4 as const;
 export const DOOMERBOARD_CONTRACT_VERSION = 1 as const;
 export const PANEL_ADD_TOKENMAXXER_EVENT = "panel-add-tokenmaxxer-requested" as const;
@@ -58,7 +58,7 @@ export const usageHistoryHourSchema = z.object({ hour: z.number().int().nonnegat
 export const usageHistoryScopeSchema = z.object({ provider: codingProviderSchema.nullable().optional(), days: z.array(usageHistoryDaySchema).max(30), topModels: usageHistoryModelsSchema, hours: z.array(usageHistoryHourSchema).max(24), hourlyMatchesTotal: z.boolean() }).strict();
 export const usageHistorySchema = z.object({ today: z.string().min(10).max(10), scopes: z.array(usageHistoryScopeSchema).max(3) }).strict();
 export const addTokenmaxxerOutcomeSchema = z.object({ contractVersion: z.literal(1), status: addTokenmaxxerStatusV1Schema }).strict();
-export const bootstrapStateSchema = z.object({ contractVersion: z.literal(3), bootstrap: bootstrapStatusSchema, profileProvisioning: profileProvisioningStatusSchema, persistence: persistenceStatusSchema, displayName: z.string().nullable().optional(), touchGrassId: z.string().nullable().optional(), providers: z.array(providerPresenceSchema).max(16) }).strict();
+export const bootstrapStateSchema = z.object({ contractVersion: z.literal(4), currentVersion: z.string().min(1).max(64), bootstrap: bootstrapStatusSchema, profileProvisioning: profileProvisioningStatusSchema, persistence: persistenceStatusSchema, displayName: z.string().nullable().optional(), touchGrassId: z.string().nullable().optional(), providers: z.array(providerPresenceSchema).max(16) }).strict();
 export const doomerboardViewSchema = z.discriminatedUnion("status", [z.object({ contractVersion: z.literal(1), rows: z.array(doomerboardRowV1Schema).max(101), status: z.literal("ready") }).strict(), z.object({ contractVersion: z.literal(1), status: z.literal("unavailable") }).strict()]);
 export const sanitizedDesktopStateSchema = z.object({ contractVersion: z.literal(4), generatedAt: z.string().datetime(), revision: z.string().regex(/^[1-9]\d*$/), providers: z.array(providerPresentationSchema).max(16), topModelUsage: topModelUsageSchema.nullable().optional(), usageHistory: usageHistorySchema.nullable().optional(), combinedUsage: usagePeriodsSchema, sync: syncStateSchema, profile: sanitizedProfileOutcomeSchema }).strict();
 export const refreshReceiptSchema = z.object({ accepted: z.boolean() }).strict();
