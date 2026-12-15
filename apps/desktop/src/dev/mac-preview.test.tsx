@@ -141,9 +141,13 @@ test("one horizontal trackpad gesture advances once and vertical scrolling leave
 
 test("the carousel follows arrow keys and keeps the chosen account in Settings", async () => {
   openPreview("/?window=panel&fixture=current&syncStatus=synced");
-  const next = await screen.findByRole("button", { name: "Show Codex account 1 of 2" });
-  fireEvent.keyDown(next, { key: "ArrowRight" });
+  const first = await screen.findByRole("button", { name: "Show Codex account 1 of 2" });
+  first.focus();
+  fireEvent.keyDown(first, { key: "ArrowRight" });
   await screen.findByText("39%");
+  expect(
+    document.activeElement === screen.getByRole("button", { name: "Show Codex account 2 of 2" }),
+  ).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "Expand development preview" }));
   fireEvent.click(screen.getByRole("link", { name: "Settings" }));
   openAccounts();

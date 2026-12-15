@@ -10,6 +10,7 @@ import { validAccountName } from "@/components/screens/settings/provider-account
 import type { ProviderAccountsAdapter } from "@/components/screens/settings/provider-accounts";
 
 const pageSize = 8;
+const maxDots = 7;
 
 function sampleAccount(
   provider: CodingProvider,
@@ -88,11 +89,14 @@ export function createPreviewAccounts(
       return () => listeners.delete(listener);
     },
     panelAccount(provider) {
-      const slot = selected(provider);
+      const selectedSlot = selected(provider);
       const connected = byProvider[provider].filter((account) => account.connected);
-      const index = connected.findIndex((account) => account.slot === slot);
+      const index = connected.findIndex((account) => account.slot === selectedSlot);
       const active = connected[index];
-      const start = Math.max(0, Math.min(index - 3, connected.length - 7));
+      const start = Math.max(
+        0,
+        Math.min(index - Math.floor(maxDots / 2), connected.length - maxDots),
+      );
       return {
         account: active
           ? {
@@ -100,7 +104,9 @@ export function createPreviewAccounts(
               name: active.name,
               position: index + 1,
               total: connected.length,
-              dots: connected.slice(start, start + 7).map(({ slot, name }) => ({ slot, name })),
+              dots: connected
+                .slice(start, start + maxDots)
+                .map(({ slot, name }) => ({ slot, name })),
               previousSlot: (connected.at(index - 1) ?? active).slot,
               nextSlot: (connected[(index + 1) % connected.length] ?? active).slot,
             }

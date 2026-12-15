@@ -25,16 +25,21 @@ function AccountCarousel({
   const { displayName, provider } = card.presentation;
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
+  const keyboardTarget = useRef<number | null>(null);
   const swipe = useRef({ time: 0, distance: 0, moved: false });
   const firstPosition =
     account.position - account.dots.findIndex((dot) => dot.slot === account.slot);
 
-  async function move(slot: number) {
+  async function move(slot: number, keyboard = false) {
     if (pending || slot === account.slot) return;
+    keyboardTarget.current = keyboard ? slot : null;
     setPending(true);
     try {
-      setFailed((await actions.select(provider, slot)) !== "saved");
+      const saved = (await actions.select(provider, slot)) === "saved";
+      if (!saved) keyboardTarget.current = null;
+      setFailed(!saved);
     } catch {
+      keyboardTarget.current = null;
       setFailed(true);
     } finally {
       setPending(false);
@@ -71,7 +76,7 @@ function AccountCarousel({
             if (event.altKey || event.metaKey || event.ctrlKey) return;
             if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
             event.preventDefault();
-            void move(event.key === "ArrowLeft" ? account.previousSlot : account.nextSlot);
+            void move(event.key === "ArrowLeft" ? account.previousSlot : account.nextSlot, true);
           }}
           className="mt-0.5 -mb-3 flex justify-center"
         >
@@ -81,6 +86,13 @@ function AccountCarousel({
             return (
               <Button
                 key={dot.slot}
+                ref={(button) => {
+                  if (button && active && keyboardTarget.current === dot.slot) {
+                    keyboardTarget.current = null;
+                    button.focus({ preventScroll: true });
+                  }
+                }}
+                tabIndex={active ? 0 : -1}
                 type="button"
                 size="quiet"
                 variant="ghost"

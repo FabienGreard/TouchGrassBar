@@ -97,7 +97,7 @@ export function ProviderAccountSetup({
       }}
     >
       <DialogContent
-        className="max-w-[380px] p-5"
+        className="max-w-[408px] p-5"
         container={container}
         position={container ? "container" : "viewport"}
         onCloseAutoFocus={(event) => {

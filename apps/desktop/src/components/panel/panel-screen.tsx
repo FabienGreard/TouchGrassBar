@@ -31,18 +31,20 @@ import { providerAccounts } from "@/native-state/tauri-provider-accounts-adapter
 import { createTauriUpdateAdapter } from "@/native-state/tauri-update-adapter";
 import { createUpdateDelivery } from "@/native-state/update-delivery";
 
-type PanelPresentation = Pick<
-  PanelViewProps,
-  | "accountActions"
-  | "onSettings"
-  | "nativeGlass"
-  | "currentProfile"
-  | "doomerboardLoading"
-  | "doomerboardRows"
-  | "onUpdate"
-  | "onRemoveFriend"
-  | "tokenmaxxerRows"
-  | "updateState"
+type PanelPresentation = Partial<
+  Pick<
+    PanelViewProps,
+    | "accountActions"
+    | "onSettings"
+    | "nativeGlass"
+    | "currentProfile"
+    | "doomerboardLoading"
+    | "doomerboardRows"
+    | "onUpdate"
+    | "onRemoveFriend"
+    | "tokenmaxxerRows"
+    | "updateState"
+  >
 >;
 
 type PanelScreenProps = {

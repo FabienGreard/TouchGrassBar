@@ -405,7 +405,7 @@ export function createBrowserSanitizedDesktopStateAdapter(
     requestRefresh: () => Promise.resolve({ ok: true, value: { accepted: true } } as const),
     subscribeToInvalidations: async (receive) => {
       const stop = panel?.subscribe(() => {
-        snapshot.revision = String(Number(snapshot.revision) + 1);
+        snapshot.revision = String(BigInt(snapshot.revision) + 1n);
         receive({ kind: "revision", notice: { revision: snapshot.revision } });
       });
       return { ok: true, value: stop ?? (() => undefined) };
