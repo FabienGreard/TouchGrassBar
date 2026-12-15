@@ -325,6 +325,9 @@ impl ProviderProcessSupervisor {
                 .filter_map(Weak::upgrade)
                 .collect::<Vec<_>>();
             registry.processes.clear();
+            if processes.is_empty() && registry.pending.is_empty() {
+                return ShutdownSummary::default();
+            }
             processes
         };
 
@@ -1622,6 +1625,21 @@ mod tests {
 
         assert_eq!(result, Err(ProviderProcessError::TimedOut));
         assert!(started.elapsed() < TEST_TIMEOUT);
+    }
+
+    #[test]
+    fn empty_supervisor_accepts_work_after_cancellation_but_not_after_shutdown() {
+        let supervisor = ProviderProcessSupervisor::default();
+        assert_eq!(supervisor.cancel_active(), ShutdownSummary::default());
+        let process = supervisor
+            .spawn_piped(shell("true"), lines(), None)
+            .unwrap();
+        drop(process);
+        assert_eq!(supervisor.shutdown_all(), ShutdownSummary::default());
+        assert!(matches!(
+            supervisor.spawn_piped(shell("true"), lines(), None),
+            Err(ProviderProcessError::SupervisorStopping)
+        ));
     }
 
     #[test]

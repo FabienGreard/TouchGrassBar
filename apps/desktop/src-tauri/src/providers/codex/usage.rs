@@ -4343,6 +4343,8 @@ fn prune_expired_index(
         )
         .map_err(|_| ())?;
     let file_days_complete = transaction.changes() < PRUNE_ROWS_PER_PASS as u64;
+    // Build the set of parents once. A file before the cutoff cannot be its own
+    // retained child. Missing session IDs never establish a parent relationship.
     transaction
         .execute(
             "DELETE FROM codex_usage_files
@@ -4354,12 +4356,10 @@ fn prune_expired_index(
                    SELECT 1 FROM codex_usage_file_model_days d
                    WHERE d.path = f.path AND d.day >= ?2 AND d.day <= ?3
                  )
-                 AND NOT EXISTS (
-                   SELECT 1 FROM codex_usage_files child
-                   WHERE child.path != f.path
-                     AND child.parent_session_id = f.leaf_session_id
-                     AND child.modified_ns >= ?1
-                 )
+                 AND (f.leaf_session_id IS NULL OR f.leaf_session_id NOT IN (
+                   SELECT child.parent_session_id FROM codex_usage_files child
+                   WHERE child.parent_session_id IS NOT NULL AND child.modified_ns >= ?1
+                 ))
                LIMIT ?4
              )",
             params![
@@ -13112,6 +13112,44 @@ mod tests {
                 .unwrap(),
             123.0
         );
+    }
+
+    #[test]
+    fn retention_keeps_old_parents_only_for_children_at_or_after_the_cutoff() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        ensure_index_schema(&mut connection, None).unwrap();
+        let today = Date::from_calendar_date(2026, Month::August, 6).unwrap();
+        let history = today - Duration::days(TOKEN_HISTORY_RETENTION_DAYS - 1);
+        let detail = today - Duration::days(COST_DETAIL_RETENTION_DAYS - 1);
+        let cutoff = i64::try_from(history.midnight().assume_utc().unix_timestamp_nanos()).unwrap();
+        for (path, modified, leaf, parent) in [
+            ("old-parent", cutoff - 1, Some("A"), None),
+            ("old-unrelated", cutoff - 1, Some("B"), None),
+            ("old-unknown", cutoff - 1, None, None),
+            ("old-child", cutoff - 1, Some("C"), Some("B")),
+            ("current-child", cutoff, Some("D"), Some("A")),
+            ("current-root", cutoff, Some("E"), None),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO codex_usage_files(
+                       path, file_identity, size_bytes, modified_ns, parsed_offset,
+                       parser_version, completion_state, schema_supported,
+                       leaf_session_id, parent_session_id
+                     ) VALUES(?1, ?1, 0, ?2, 0, ?3, 'complete', 1, ?4, ?5)",
+                    params![path, modified, ROLLOUT_PARSER_VERSION, leaf, parent],
+                )
+                .unwrap();
+        }
+        assert!(prune_expired_index(&connection, history, detail, today, cutoff).unwrap());
+        let retained = connection
+            .prepare("SELECT path FROM codex_usage_files ORDER BY path")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(retained, ["current-child", "current-root", "old-parent"]);
     }
 
     #[test]
