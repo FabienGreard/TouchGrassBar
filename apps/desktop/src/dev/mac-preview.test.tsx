@@ -102,6 +102,11 @@ test("the viewer keeps local provider changes on the original Mac", async () => 
   await screen.findByRole("button", { name: "Disconnect Codex account 1" });
 });
 
+test("the viewer starts with the same weekly-only Claude quota as Settings", async () => {
+  openPreview("/?window=panel&fixture=current&syncStatus=synced");
+  await screen.findByText("80%");
+});
+
 test("the viewer panel shows the selected sample quota and keeps the selection on return to Settings", async () => {
   openPreview();
   openAccounts();

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use super::super::{migration::coordinator_backup_path, prepare};
 use crate::{
     lifecycle::DesktopLifecycle,
-    providers::CodingProvider,
+    providers::{CodingProvider, accounts},
     sanitized::{
         self, ApiEquivalentCostQuality, SanitizedProfileOutcome, UsageCoverage, UsageTotal,
     },
@@ -232,6 +232,51 @@ impl Drop for FixtureCopy {
 }
 
 #[test]
+fn v031_preserves_additional_accounts_and_uses_the_first_connected_quota() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/releases/v0.3.1/touchgrassbar.sqlite3");
+    let working = FixtureCopy::new("v0.3.1", &source);
+    let connection = Connection::open(&working.database).unwrap();
+    connection.execute_batch(
+        r#"UPDATE provider_accounts SET connected = 0, generation = 2 WHERE provider = 'claude';
+           INSERT INTO provider_accounts (provider, slot, root, connected, generation, quota_json, reading)
+           VALUES ('claude', 2, '/fixture/studio', 1, 3,
+             '{"provider":"claude","availability":"current","observedAt":"2026-12-15T12:00:00Z","quotaLanes":[{"label":"Weekly limit","unit":"percent","allowance":100,"remaining":80,"resetAt":null}]}',
+             'partial'),
+           ('codex', 2, '/fixture/work', 0, 4, NULL, 'failed')"#,
+    ).unwrap();
+    drop(connection);
+    let original = provider_facts(&working.database)
+        .into_iter()
+        .find(|table| table.table == "provider_accounts")
+        .expect("account rows in retention checks");
+    assert_eq!(original.row_count, 4);
+    for _ in 0..2 {
+        let prepared = prepare(&working.database).unwrap();
+        let db =
+            Connection::open_with_flags(prepared.path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            provider_table_facts(&db, &original.table, original.columns.clone()),
+            original
+        );
+        for (provider, selected) in [(CodingProvider::Claude, 2), (CodingProvider::Codex, 1)] {
+            let page = serde_json::to_value(accounts::list(prepared.path(), provider, 0)).unwrap();
+            let rows = page["accounts"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                assert_eq!(row["selected"], row["slot"] == selected);
+                assert_eq!(row["managed"], false);
+                assert!(row["name"].is_null());
+            }
+            if provider == CodingProvider::Claude {
+                assert_eq!(rows[1]["reading"], "partial");
+                assert_eq!(rows[1]["quota"]["quotaLanes"][0]["remaining"], 80.0);
+            }
+        }
+    }
+}
+
+#[test]
 fn every_release_fixture_upgrades_and_reopens_without_loss() {
     let fixtures_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -378,6 +423,12 @@ fn provider_facts(path: &Path) -> Vec<ProviderTableFacts> {
 
 fn assert_source_provider_concepts(source: &[ProviderTableFacts], fixture: &ReleaseFixture) {
     let has_table = |table: &&str| source.iter().any(|facts| facts.table == *table);
+    assert_eq!(
+        has_table(&"provider_accounts"),
+        fixture.source_schema.lifecycle >= 6,
+        "{} provider account registry",
+        fixture.tag
+    );
     let required_codex_tables = [
         "codex_account_usage_days",
         "codex_account_usage_meta",
@@ -493,6 +544,25 @@ fn assert_provider_facts_preserved(
         if source.iter().any(|expected| expected.table == table) {
             continue;
         }
+        if table == "provider_accounts" {
+            // Releases before lifecycle 6 have one implicit default per provider.
+            let only_defaults = connection
+                .query_row(
+                    "SELECT COUNT(*) = 2 AND MIN(slot = 1 AND root = '' AND connected = 1
+                         AND generation = 1 AND quota_json IS NULL AND reading = 'complete'
+                         AND name IS NULL AND managed = 0 AND selected = 0)
+                 FROM provider_accounts",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .expect("read migrated default accounts");
+            assert!(
+                only_defaults,
+                "{} changed an implicit provider account",
+                fixture.tag
+            );
+            continue;
+        }
         assert_eq!(
             table_row_count(&connection, &table),
             0,
@@ -536,7 +606,7 @@ fn provider_table_names(connection: &Connection) -> Vec<String> {
         .prepare(
             "SELECT name FROM sqlite_schema
              WHERE type = 'table'
-               AND (name GLOB 'codex_*' OR name GLOB 'claude_*')
+               AND (name GLOB 'codex_*' OR name GLOB 'claude_*' OR name = 'provider_accounts')
              ORDER BY name",
         )
         .expect("prepare provider table query")

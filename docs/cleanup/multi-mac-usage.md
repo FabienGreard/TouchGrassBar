@@ -3,6 +3,7 @@
 - **Status:** rehearsed
 - **Owner issue:** [#117](https://github.com/FabienGreard/TouchGrassBar/issues/117)
 - **Implementation:** [commit b343fcf9](https://github.com/FabienGreard/TouchGrassBar/commit/b343fcf99ab14c3f16e6201703df736b9605fa50) and [review fixes 96308b0b](https://github.com/FabienGreard/TouchGrassBar/commit/96308b0b05a268bc81436884c2bb44a5a530c5e0) (local candidates)
+- **Lifecycle version 7** uses [commit 0f7a0e6a](https://github.com/FabienGreard/TouchGrassBar/commit/0f7a0e6aa8e706dbf5d580b395c203e79b42ed28) (local candidate).
 
 ## Scope
 

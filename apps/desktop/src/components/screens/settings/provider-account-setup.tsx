@@ -8,6 +8,7 @@ import {
 } from "@touchgrass/ui";
 import type { AccountSummary, CodingProvider } from "@touchgrass/contracts";
 import { useEffect, useRef, useState } from "react";
+import { validAccountName } from "./provider-account-name";
 import type { ProviderAccountsAdapter } from "./provider-accounts";
 
 type SetupStep = "choose" | "signIn" | "folder" | "rename";
@@ -52,7 +53,7 @@ export function ProviderAccountSetup({
   const container = trigger.closest<HTMLElement>('[data-slot="native-window"]');
   const tool = provider === "claude" ? "Claude Code" : "Codex";
   const label = name.trim();
-  const valid = label.length > 0 && label.length <= 32 && !/\p{Cc}/u.test(name);
+  const valid = validAccountName(name);
   const waiting = pending && step === "signIn";
   const descriptions = {
     choose: "Choose how to connect an account on this Mac.",

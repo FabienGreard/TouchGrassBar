@@ -1489,7 +1489,7 @@ async fn add_provider_account(
     .await
     .unwrap_or(AccountChange::Unavailable);
     if matches!(outcome, AccountChange::Saved) {
-        let _ = core.request_provider_refresh();
+        provider_setup::refresh_accounts(&core, provider).await;
     }
     Ok(outcome)
 }
@@ -1511,7 +1511,7 @@ async fn set_provider_account_connected(
     })
     .await;
     if matches!(result, Ok(Ok(()))) {
-        let _ = core.request_provider_refresh();
+        provider_setup::refresh_accounts(&core, provider).await;
         Ok(AccountChange::Saved)
     } else {
         Ok(AccountChange::Unavailable)
@@ -2124,7 +2124,12 @@ pub fn run() {
             }
         }
         RunEvent::Exit => {
-            app.state::<provider_setup::ProviderSetup>().cancel(None);
+            if let Ok(pause) = app
+                .state::<provider_setup::ProviderSetup>()
+                .pause_for_update()
+            {
+                pause.keep_paused();
+            }
             if let Some(diagnostics) = app.try_state::<diagnostics::DiagnosticRuntime>() {
                 diagnostics.shutdown();
             }

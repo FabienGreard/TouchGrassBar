@@ -202,7 +202,9 @@ pub(super) fn incomplete(path: &Path, provider: CodingProvider) -> bool {
 
 pub(crate) fn list(path: &Path, provider: CodingProvider, page: u32) -> AccountPage {
     let offset = i64::from(page) * PAGE_SIZE as i64;
-    let Ok(mut accounts) = read_summaries(path, provider, false, PAGE_SIZE + 1, offset) else {
+    let Ok(mut accounts) =
+        open(path).and_then(|db| read_summaries(&db, provider, false, PAGE_SIZE + 1, offset))
+    else {
         return AccountPage::Unavailable;
     };
     let has_more = accounts.len() > PAGE_SIZE;
@@ -210,14 +212,24 @@ pub(crate) fn list(path: &Path, provider: CodingProvider, page: u32) -> AccountP
     AccountPage::Available { accounts, has_more }
 }
 
+pub(crate) fn selected_quota(
+    connection: &Connection,
+    provider: CodingProvider,
+) -> Option<ProviderSnapshot> {
+    read_summaries(connection, provider, true, 1, 0)
+        .ok()?
+        .into_iter()
+        .next()?
+        .quota
+}
+
 fn read_summaries(
-    path: &Path,
+    connection: &Connection,
     provider: CodingProvider,
     connected_only: bool,
     limit: usize,
     offset: i64,
 ) -> Result<Vec<AccountSummary>, ()> {
-    let connection = open(path)?;
     let now = OffsetDateTime::now_utc();
     connection
         .prepare(
@@ -322,7 +334,7 @@ pub(crate) fn add_named(
     name: &str,
     managed: bool,
 ) -> Result<(), ()> {
-    if !valid_name(name) {
+    if !valid_name(name) || (managed && !login::is_managed_root(path, provider, folder)) {
         return Err(());
     }
     connect_folder(path, provider, folder, Some(name.trim()), managed)
@@ -541,7 +553,8 @@ pub(super) fn refresh(
         })?;
     }
     attempt.remaining()?;
-    let summaries = read_summaries(path, provider, true, 1, 0)
+    let connection = open(path).map_err(|_| RefreshFailure::SourceUnavailable)?;
+    let summaries = read_summaries(&connection, provider, true, 1, 0)
         .map_err(|_| RefreshFailure::SourceUnavailable)?;
     let unavailable = Some(ProviderSnapshot::Unavailable {
         provider,
@@ -556,8 +569,7 @@ pub(super) fn refresh(
         let original_only = primary.slot == 1
             && accounts.len() == 1
             && accounts[0].generation == 1
-            && open(path)
-                .is_ok_and(|db| matches!(has_additional_folders(&db, provider), Ok(false)));
+            && matches!(has_additional_folders(&connection, provider), Ok(false));
         return Ok(if original_only { None } else { unavailable });
     }
     Ok(primary.quota)
@@ -637,6 +649,7 @@ mod tests {
         for provider in [CodingProvider::Codex, CodingProvider::Claude] {
             let folder = managed_folder(temp.path(), provider);
             rename(&db, provider, 1, " Personal ").unwrap();
+            assert!(add_named(&db, provider, temp.path(), "Other", true).is_err());
             assert!(add_named(&db, provider, &folder, "Work", false).is_err());
             add_named(&db, provider, &folder, "  Work  ", true).unwrap();
             let resolved = folder.canonicalize().unwrap();

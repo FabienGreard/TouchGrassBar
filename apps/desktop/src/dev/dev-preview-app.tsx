@@ -119,14 +119,14 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [friendRows, setFriendRows] = useState<readonly DoomerboardRow[]>(myTokenmaxxerRows);
   const [displayName, setDisplayName] = useState("Fabien");
-  function panelDelivery(panelQuota?: typeof accountAdapter.panelQuota) {
+  function panelDelivery() {
     return createSanitizedDesktopStateDelivery(
       createBrowserSanitizedDesktopStateAdapter(
         scenario.fixture,
         () => new Date(),
         providerEnabled,
         scenario.syncStatus,
-        panelQuota,
+        accountAdapter.panelQuota,
       ),
     );
   }
@@ -335,7 +335,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
           onShowPanel={
             preview.surface === "settings"
               ? () => {
-                  setStateDelivery(panelDelivery(accountAdapter.panelQuota));
+                  setStateDelivery(panelDelivery());
                   preview.showPanel();
                 }
               : undefined

@@ -5,13 +5,10 @@ import type {
   QuotaLane,
 } from "@touchgrass/contracts";
 
+import { validAccountName } from "@/components/screens/settings/provider-account-name";
 import type { ProviderAccountsAdapter } from "@/components/screens/settings/provider-accounts";
 
 const pageSize = 8;
-
-function validName(name: string) {
-  return name.trim().length > 0 && name.trim().length <= 32 && !/\p{Cc}/u.test(name);
-}
 
 function sampleAccount(
   provider: CodingProvider,
@@ -95,14 +92,14 @@ export function createPreviewAccounts(
       };
     },
     async signIn(provider, name, signal) {
-      if (!validName(name)) return "unavailable";
+      if (!validAccountName(name)) return "unavailable";
       if (signal.aborted) return "cancelled";
       if (confirm && !(await confirm(provider, signal))) return "cancelled";
       if (signal.aborted) return "cancelled";
       return append(provider, name, true);
     },
     async add(provider, name) {
-      if (!validName(name)) return "unavailable";
+      if (!validAccountName(name)) return "unavailable";
       if (confirm && !(await confirm(provider))) return "cancelled";
       return append(provider, name, false);
     },
@@ -113,7 +110,7 @@ export function createPreviewAccounts(
     },
     async rename(provider, slot, name) {
       const account = byProvider[provider][slot - 1];
-      if (!account || !validName(name)) return "unavailable";
+      if (!account || !validAccountName(name)) return "unavailable";
       byProvider[provider][slot - 1] = { ...account, name: name.trim() };
       return "saved";
     },

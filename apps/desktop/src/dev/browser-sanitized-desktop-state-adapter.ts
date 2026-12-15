@@ -366,11 +366,9 @@ function fixture(
   if (name === "single-bar") {
     const state = populatedFixture("current", now, syncStatus);
     const codex = state.providers.find((provider) => provider.provider === "codex");
-    if (codex) {
-      codex.quota.quotaLanes = codex.quota.quotaLanes.slice(0, 1).map((lane) => ({
-        ...lane,
-        remaining: 69,
-      }));
+    const first = codex?.quota.quotaLanes[0];
+    if (codex && first) {
+      codex.quota.quotaLanes = [{ ...first, remaining: 69 }];
     }
     return state;
   }

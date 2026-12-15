@@ -3124,6 +3124,46 @@ impl NativeCore {
         })
     }
 
+    pub(crate) fn provider_accounts_changed(
+        &self,
+        provider: CodingProvider,
+    ) -> Result<(), &'static str> {
+        let mut store = self
+            .inner
+            .store
+            .lock()
+            .map_err(|_| "native state unavailable")?;
+        // A refresh for the old selection can still be in flight. Its progress
+        // checks this generation under the same lock before every commit.
+        self.inner.coordinator.note_provider_setting_commit();
+        let mut snapshot = self.inner.projection.snapshot()?;
+        if let Some(presentation) = snapshot.provider_mut(provider) {
+            presentation.quota = match &*store {
+                ReadModelStore::Persistent(db) => {
+                    crate::providers::accounts::selected_quota(&db.connection, provider)
+                }
+                ReadModelStore::Memory => None,
+            }
+            .unwrap_or(ProviderSnapshot::Unavailable {
+                provider,
+                quota_lanes: [],
+            });
+        }
+        let commit = self.inner.projection.commit_transitioned_snapshot(
+            &mut store,
+            snapshot,
+            self.inner.clock.now(),
+        )?;
+        drop(store);
+        if let Some(notice) = commit.notice {
+            self.inner.subscribers.publish(notice);
+        }
+        if commit.pending_usage_changed {
+            self.inner.usage_sync_requests.request();
+        }
+        self.request_provider_refresh().map(|_| ())
+    }
+
     pub(crate) fn provider_enablement_changed(
         &self,
         provider: CodingProvider,
@@ -8172,6 +8212,74 @@ mod tests {
         assert_eq!(source.runs.load(Ordering::SeqCst), 2);
         source.started.wait();
         source.release.wait();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn account_selection_updates_the_menu_immediately_and_rejects_late_quota() {
+        use crate::providers::accounts;
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("app.sqlite3");
+        crate::database::prepare(&db).unwrap();
+        let provider = CodingProvider::Codex;
+        let folder = temp.path().join("work");
+        fs::create_dir_all(folder.join("sessions")).unwrap();
+        accounts::add_named(&db, provider, &folder, "Work", false).unwrap();
+        let clock = Arc::new(FixtureClock::new(OffsetDateTime::now_utc()));
+        let quota = ProviderSnapshot::Current {
+            provider,
+            observed_at: format_time(clock.now()),
+            quota_lanes: vec![QuotaLane {
+                label: "Weekly limit".into(),
+                unit: "percent".into(),
+                allowance: Some(100.0),
+                remaining: Some(36.0),
+                reset_at: None,
+            }],
+        };
+        // The second account has a recent quota. The original account has no reading.
+        Connection::open(&db).unwrap().execute(
+            "UPDATE provider_accounts SET quota_json = ?1 WHERE provider = 'codex' AND slot = 2",
+            [serde_json::to_string(&quota).unwrap()],
+        ).unwrap();
+        let gate = Arc::new(RefreshGate::new());
+        let source = ScriptedRefreshSource::new([Ok(Some(observed_state(clock.now(), 42)))])
+            .with_first_refresh_gate(gate.clone());
+        let core = NativeCore::open_with(&db, clock, Arc::new(source)).unwrap();
+        gate.started.wait();
+        accounts::select(&db, provider, 2).unwrap();
+        core.provider_accounts_changed(provider).unwrap();
+        let immediate = core.menu_bar_headroom().unwrap();
+        gate.release.wait();
+        core.wait_for_refresh_completion().unwrap();
+        assert_eq!(
+            immediate.headroom,
+            expected_headroom(
+                36.0,
+                crate::quota_headroom::HeadroomFreshness::Current,
+                crate::quota_headroom::HeadroomCompleteness::Incomplete,
+            )
+        );
+        assert_eq!(
+            core.panel_state()
+                .unwrap()
+                .provider(provider)
+                .unwrap()
+                .quota,
+            quota
+        );
+
+        accounts::set_connected(&db, provider, 2, false).unwrap();
+        core.provider_accounts_changed(provider).unwrap();
+        assert!(matches!(
+            core.panel_state()
+                .unwrap()
+                .provider(provider)
+                .unwrap()
+                .quota,
+            ProviderSnapshot::Unavailable { .. }
+        ));
     }
 
     #[test]

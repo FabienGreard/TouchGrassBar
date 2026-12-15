@@ -4,9 +4,10 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use tauri::{State, WebviewWindow};
@@ -27,8 +28,39 @@ struct Pending {
     cancelled: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
+struct SetupState {
+    active: Option<Pending>,
+    cancelled_before_start: Option<String>,
+    paused: bool,
+}
+
+#[derive(Default)]
+struct Setup {
+    state: Mutex<SetupState>,
+    idle: Condvar,
+}
+
 #[derive(Default, Clone)]
-pub(crate) struct ProviderSetup(Arc<Mutex<Option<Pending>>>);
+pub(crate) struct ProviderSetup(Arc<Setup>);
+
+pub(crate) struct SetupPause(Option<ProviderSetup>);
+
+impl SetupPause {
+    pub(crate) fn keep_paused(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SetupPause {
+    fn drop(&mut self) {
+        if let Some(setup) = self.0.take()
+            && let Ok(mut state) = setup.0.state.lock()
+        {
+            state.paused = false;
+        }
+    }
+}
 
 struct SignIn {
     setup: ProviderSetup,
@@ -36,36 +68,67 @@ struct SignIn {
 }
 
 impl ProviderSetup {
-    fn begin(&self, id: &str) -> Option<SignIn> {
-        let mut active = self.0.lock().ok()?;
-        if active.is_some() {
-            return None;
+    fn begin(&self, id: &str) -> Result<SignIn, AccountChange> {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .map_err(|_| AccountChange::Unavailable)?;
+        if state.paused || state.cancelled_before_start.as_deref() == Some(id) {
+            return Err(AccountChange::Cancelled);
+        }
+        if state.active.is_some() {
+            return Err(AccountChange::Busy);
         }
         let cancelled = Arc::new(AtomicBool::new(false));
-        *active = Some(Pending {
+        state.active = Some(Pending {
             id: id.to_owned(),
             cancelled: cancelled.clone(),
         });
-        Some(SignIn {
+        Ok(SignIn {
             setup: self.clone(),
             cancelled,
         })
     }
 
     pub(crate) fn cancel(&self, id: Option<&str>) {
-        if let Ok(active) = self.0.lock()
-            && let Some(pending) = active.as_ref()
+        let Ok(mut state) = self.0.state.lock() else {
+            return;
+        };
+        if let Some(pending) = state.active.as_ref()
             && id.is_none_or(|value| value == pending.id)
         {
             pending.cancelled.store(true, Ordering::Release);
+        } else if let Some(id) = id.filter(|id| id.len() <= 36) {
+            // The async command can run after the immediate Cancel action.
+            state.cancelled_before_start = Some(id.to_owned());
         }
+    }
+
+    pub(crate) fn pause_for_update(&self) -> Result<SetupPause, ()> {
+        let mut state = self.0.state.lock().map_err(|_| ())?;
+        state.paused = true;
+        if let Some(active) = &state.active {
+            active.cancelled.store(true, Ordering::Release);
+        }
+        let (mut state, _) = self
+            .0
+            .idle
+            .wait_timeout_while(state, Duration::from_secs(3), |s| s.active.is_some())
+            .map_err(|_| ())?;
+        if state.active.is_some() {
+            state.paused = false;
+            return Err(());
+        }
+        Ok(SetupPause(Some(self.clone())))
     }
 }
 
 impl Drop for SignIn {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.setup.0.lock() {
-            *active = None;
+        if let Ok(mut state) = self.setup.0.state.lock() {
+            state.active = None;
+            self.setup.0.idle.notify_all();
         }
     }
 }
@@ -80,7 +143,7 @@ impl SignIn {
             Err(LoginFailure::Unavailable) => return AccountChange::Unavailable,
         };
         // Serialize the final save with cancellation. The browser wait holds no lock.
-        let Ok(_active) = self.setup.0.lock() else {
+        let Ok(_active) = self.setup.0.state.lock() else {
             return AccountChange::Unavailable;
         };
         if self.cancelled.load(Ordering::Acquire) {
@@ -110,15 +173,19 @@ pub(crate) async fn sign_in_provider_account(
     if !accounts::valid_name(&name) || request_id.len() != 36 {
         return Ok(AccountChange::Unavailable);
     }
-    let Some(attempt) = setup.begin(&request_id) else {
-        return Ok(AccountChange::Busy);
+    let attempt = match setup.begin(&request_id) {
+        Ok(attempt) => attempt,
+        Err(status) => return Ok(status),
     };
+    if !window.is_visible().unwrap_or(false) {
+        return Ok(AccountChange::Cancelled);
+    }
     let outcome =
         tauri::async_runtime::spawn_blocking(move || attempt.connect(&path, provider, &name))
             .await
             .unwrap_or(AccountChange::Unavailable);
     if matches!(outcome, AccountChange::Saved) {
-        let _ = core.request_provider_refresh();
+        refresh_accounts(&core, provider).await;
     }
     Ok(outcome)
 }
@@ -157,9 +224,15 @@ pub(crate) async fn select_provider_account(
     let outcome =
         change_account(&window, move |path| accounts::select(path, provider, slot)).await?;
     if matches!(outcome, AccountChange::Saved) {
-        let _ = core.request_provider_refresh();
+        refresh_accounts(&core, provider).await;
     }
     Ok(outcome)
+}
+
+pub(crate) async fn refresh_accounts(core: &NativeCore, provider: CodingProvider) {
+    let core = core.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || core.provider_accounts_changed(provider))
+        .await;
 }
 
 async fn change_account(
@@ -185,10 +258,21 @@ fn launch_command(provider: CodingProvider, root: &Path) -> Result<String, ()> {
     }
     let (unset, cli) = match provider {
         CodingProvider::Claude => (
-            "-u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+            concat!(
+                "-u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL ",
+                "-u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR ",
+                "-u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY ",
+                "-u ANTHROPIC_PROFILE -u ANTHROPIC_FEDERATION_RULE_ID -u ANTHROPIC_IDENTITY_TOKEN_FILE"
+            ),
             "claude",
         ),
-        CodingProvider::Codex => ("-u OPENAI_API_KEY -u CODEX_API_KEY", "codex"),
+        CodingProvider::Codex => (
+            concat!(
+                "-u OPENAI_API_KEY -u CODEX_API_KEY -u CODEX_ACCESS_TOKEN -u OPENAI_BASE_URL ",
+                "-u OPENAI_IDENTITY_TOKEN_FILE -u OPENAI_FEDERATION_RULE_ID"
+            ),
+            "codex",
+        ),
     };
     let variable = login::profile_variable(provider);
     let quoted = path.replace('\'', r#"'\''"#);
@@ -231,14 +315,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancellation_before_dispatch_prevents_sign_in() {
+        let setup = ProviderSetup::default();
+        setup.cancel(Some("first"));
+        assert!(matches!(
+            setup.begin("first"),
+            Err(AccountChange::Cancelled)
+        ));
+        assert!(setup.begin("next").is_ok());
+    }
+
+    #[test]
+    fn an_update_cancels_and_drains_setup_before_replacement() {
+        let setup = ProviderSetup::default();
+        let current = setup.begin("login").ok().unwrap();
+        let worker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !current.cancelled.load(Ordering::Acquire) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let pause = setup.pause_for_update().unwrap();
+        assert!(setup.begin("during").is_err());
+        worker.join().unwrap();
+        drop(pause);
+        assert!(setup.begin("resumed").is_ok());
+    }
+
+    #[test]
     fn closing_settings_cancels_setup_and_old_requests_cannot_cancel_a_new_sign_in() {
         let setup = ProviderSetup::default();
-        let initial = setup.begin("first").unwrap();
-        assert!(setup.begin("other").is_none());
+        let initial = setup.begin("first").ok().unwrap();
+        assert!(matches!(setup.begin("other"), Err(AccountChange::Busy)));
         setup.cancel(None);
         assert!(initial.cancelled.load(Ordering::Acquire));
         drop(initial);
-        let fresh = setup.begin("second").unwrap();
+        let fresh = setup.begin("second").ok().unwrap();
         setup.cancel(Some("first"));
         assert!(!fresh.cancelled.load(Ordering::Acquire));
         setup.cancel(Some("second"));
@@ -259,6 +372,23 @@ mod tests {
             ),
         ] {
             let cmd = launch_command(provider, path).unwrap();
+            match provider {
+                CodingProvider::Claude => {
+                    for var in [
+                        "ANTHROPIC_PROFILE",
+                        "CLAUDE_CODE_USE_BEDROCK",
+                        "CLAUDE_CODE_USE_FOUNDRY",
+                        "CLAUDE_CODE_USE_VERTEX",
+                    ] {
+                        assert!(cmd.contains(&format!("-u {var} ")));
+                    }
+                }
+                CodingProvider::Codex => {
+                    for var in ["OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_FEDERATION_RULE_ID"] {
+                        assert!(cmd.contains(&format!("-u {var} ")), "{var}");
+                    }
+                }
+            }
             assert!(cmd.ends_with(suffix));
             assert!(!cmd.contains('\n'));
             assert!(launch_command(provider, Path::new("/bad\npath")).is_err());
