@@ -13,6 +13,33 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    name: Check changed files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      landing_only: ${{ steps.changes.outputs.landing_only }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          sparse-checkout: .github
+          persist-credentials: false
+      - id: changes
+        name: Check if only the landing page changed
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Compare the full push or the PR merge result. Keep both sides of renames.
+          landing_only=false
+          if base=$(git rev-parse --verify --quiet "$BASE_SHA^{tree}") &&
+            [[ "$base" != "$(git rev-parse "$GITHUB_SHA^{tree}")" ]] &&
+            git diff --quiet --no-renames "$base" "$GITHUB_SHA" -- . \
+              ':(exclude)apps/landing/src/**' ':(exclude)apps/landing/public/**'; then
+            landing_only=true
+          fi
+          echo "landing_only=$landing_only" >> "$GITHUB_OUTPUT"
+
   quality:
     name: Code quality
     runs-on: ubuntu-24.04
@@ -37,6 +64,8 @@ jobs:
 
   native:
     name: Native app
+    needs: scope
+    if: needs.scope.outputs.landing_only != 'true'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -79,14 +108,27 @@ jobs:
   required:
     name: Bun and Rust quality
     if: ${{ always() }}
-    needs: [quality, native]
+    needs: [scope, quality, native]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - name: Confirm required jobs passed
         env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          LANDING_ONLY: ${{ needs.scope.outputs.landing_only }}
           NATIVE_RESULT: ${{ needs.native.result }}
           QUALITY_RESULT: ${{ needs.quality.result }}
         run: |
-          test "$QUALITY_RESULT" = "success"
-          test "$NATIVE_RESULT" = "success"
+          if [[ "$SCOPE_RESULT" != success || "$QUALITY_RESULT" != success ]]; then
+            echo "::error::Check changed files: $SCOPE_RESULT. Code quality: $QUALITY_RESULT."
+            exit 1
+          fi
+          if [[ "$LANDING_ONLY" == true && "$NATIVE_RESULT" == skipped ]]; then
+            echo "::notice::Only the landing page changed. CI skipped the macOS checks."
+          elif [[ "$NATIVE_RESULT" == abandoned ]]; then
+            echo "::error::GitHub could not start the macOS job. Retry Native app."
+            exit 1
+          elif [[ "$NATIVE_RESULT" != success ]]; then
+            echo "::error::Native app: $NATIVE_RESULT. Check the macOS job."
+            exit 1
+          fi

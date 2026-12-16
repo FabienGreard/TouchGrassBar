@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import {
   publishedStableReleaseTags,
   releaseRepository,
+  successfulMainRun,
   verifyDatabaseFixtureCandidate,
 } from "./release-contract";
 import { createReleaseSummary } from "./release-notes";
@@ -105,44 +106,6 @@ function exactMainCommit() {
   return head;
 }
 
-function exactMainCiRun(commit: string) {
-  const output = command("gh", [
-    "run",
-    "list",
-    "--repo",
-    releaseRepository,
-    "--workflow",
-    ".github/workflows/ci.yml",
-    "--branch",
-    "main",
-    "--event",
-    "push",
-    "--commit",
-    commit,
-    "--status",
-    "success",
-    "--limit",
-    "1",
-    "--json",
-    "conclusion,databaseId,headSha",
-  ]);
-  const run = (
-    JSON.parse(output) as Array<{
-      conclusion?: unknown;
-      databaseId?: unknown;
-      headSha?: unknown;
-    }>
-  )[0];
-  if (
-    run?.conclusion !== "success" ||
-    run.headSha !== commit ||
-    typeof run.databaseId !== "number"
-  ) {
-    throw new Error("Release requires successful exact-head main CI.");
-  }
-  return String(run.databaseId);
-}
-
 function verifyGovernance() {
   command("bun", ["run", "release:governance", "--verify"]);
 }
@@ -163,7 +126,7 @@ function createAndPushTag(tag: string) {
 function release(argumentsList: string[]) {
   const options = parseReleaseArguments(argumentsList);
   const commit = exactMainCommit();
-  const ciRun = exactMainCiRun(commit);
+  const ciRun = successfulMainRun(releaseRepository, commit);
   verifyGovernance();
   const remoteTags = remoteStableTags();
   const current = latestStableTag(remoteTags);

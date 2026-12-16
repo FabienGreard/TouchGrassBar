@@ -457,6 +457,22 @@ function sourceIsOnMain(commit: string) {
   }
 }
 
+type CiStep = { name: string; conclusion: string };
+
+function assertNativeBundle(jobs: Array<CiStep & { steps?: CiStep[] }>) {
+  const native = jobs.find((job) => job.name === "Native app");
+  if (
+    native?.conclusion !== "success" ||
+    !native.steps?.some(
+      (step) => step.name === "Unsigned app smoke bundle" && step.conclusion === "success",
+    )
+  ) {
+    throw new Error(
+      "Release requires a successful native job and unsigned bundle for this commit.",
+    );
+  }
+}
+
 function successfulMainRun(repository: string, commit: string) {
   const result = spawnSync(
     "gh",
@@ -498,7 +514,10 @@ function successfulMainRun(repository: string, commit: string) {
   ) {
     throw new Error("Release tag commit has no successful exact-head main CI run.");
   }
-  return String(ciRun.databaseId);
+  const runId = String(ciRun.databaseId);
+  const details = run("gh", ["run", "view", runId, "--repo", repository, "--json", "jobs"]);
+  assertNativeBundle(JSON.parse(details).jobs);
+  return runId;
 }
 
 function assertReleaseDoesNotExist(repository: string, tag: string) {
@@ -640,6 +659,7 @@ if (import.meta.main) commandLine();
 
 export {
   assertDatabaseFixtureReleaseSet,
+  assertNativeBundle,
   createDatabaseCompatibilityEvidence,
   createLatestManifest,
   createPresenceReceipt,
@@ -652,5 +672,6 @@ export {
   releaseRepository,
   releaseSecrets,
   stableUpdaterEndpoint,
+  successfulMainRun,
   verifyDatabaseFixtureCandidate,
 };

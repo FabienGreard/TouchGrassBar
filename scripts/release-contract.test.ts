@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 
 import {
   assertDatabaseFixtureReleaseSet,
+  assertNativeBundle,
   createDatabaseCompatibilityEvidence,
   createLatestManifest,
   createPresenceReceipt,
@@ -45,6 +46,20 @@ const protectedStates = (present = true) =>
   );
 
 describe("release contract", () => {
+  test("requires a successful native job and unsigned bundle even when CI passed", () => {
+    const native = {
+      name: "Native app",
+      conclusion: "success",
+      steps: [{ name: "Unsigned app smoke bundle", conclusion: "success" }],
+    };
+    expect(() => assertNativeBundle([native])).not.toThrow();
+    expect(() => assertNativeBundle([])).toThrow("unsigned bundle");
+    expect(() => assertNativeBundle([{ ...native, conclusion: "skipped" }])).toThrow(
+      "unsigned bundle",
+    );
+    expect(() => assertNativeBundle([{ ...native, steps: [] }])).toThrow("unsigned bundle");
+  });
+
   test("accepts only exact stable tags", () => {
     expect(parseStableReleaseTag("v1.2.3")).toEqual({
       tag: "v1.2.3",

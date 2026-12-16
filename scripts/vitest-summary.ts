@@ -109,7 +109,7 @@ export function renderVitestSummary(summaries: VitestSuiteSummary[]): string {
 
   if (ordered.some((summary) => summary.id === "desktop" && summary.skipped)) {
     lines.push(
-      "> The Desktop suite does not run one macOS-only runner test on Ubuntu. The Native app job runs this test on macOS.",
+      "> The Desktop suite does not run one macOS-only runner test on Ubuntu. This test runs on macOS when CI requires the Native app job.",
       "",
     );
   }

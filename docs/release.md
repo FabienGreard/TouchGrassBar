@@ -80,7 +80,11 @@ configuration. It does not request or emit a protected value.
 
 Use an annotated tag with exact `vMAJOR.MINOR.PATCH` form. Leading zeroes,
 prerelease text, and build text are invalid. The tag commit must be a member of
-`main` and must have a successful exact-head `main` CI run.
+`main` and must have a successful `main` CI run for that exact commit.
+Both the **Native app** job and its **Unsigned app smoke bundle** step must pass.
+CI skips the native job when only files in `apps/landing/src` or
+`apps/landing/public` change. You cannot tag that commit for release.
+If necessary, push an empty commit to `main` to run all checks before you tag it.
 
 Preview the next governed version with one of these commands:
 
