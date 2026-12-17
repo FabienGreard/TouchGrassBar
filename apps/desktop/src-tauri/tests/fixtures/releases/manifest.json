@@ -5033,8 +5033,8 @@
       "tag": "v0.3.3",
       "database": "v0.3.3/touchgrassbar.sqlite3",
       "sha256": "e2dceca5253983610a22ef18b737cdc8e1cdada6ee3afbc76aceb6905367737a",
-      "sourceCommit": "candidate",
-      "releaseStatus": "candidate",
+      "sourceCommit": "8e06d0fd88118c806fc1833091140a7126867d31",
+      "releaseStatus": "official",
       "sourceSchema": {
         "databaseFormat": 10,
         "lifecycle": 7,
@@ -5106,6 +5106,87 @@
         },
         "automaticChecksEnabledAfterUpgrade": false,
         "lastAutomaticCheckAt": 1700000375,
+        "offeredVersion": "0.0.9",
+        "minimumRequiredVersion": "0.0.3"
+      }
+    },
+    {
+      "tag": "v0.3.4",
+      "database": "v0.3.4/touchgrassbar.sqlite3",
+      "sha256": "9f747ad31d89b852bc0a5b6fdb41bd3c78baa43fdcd1fb2fb8942c50ad5e1a74",
+      "sourceCommit": "candidate",
+      "releaseStatus": "candidate",
+      "sourceSchema": {
+        "databaseFormat": 10,
+        "lifecycle": 7,
+        "sanitizedDesktopState": 7,
+        "codexUsageIndex": 12,
+        "claudeUsageIndex": 8,
+        "updateState": 3,
+        "databaseCoordinator": 1
+      },
+      "sourceFeatures": {
+        "providerSettings": true,
+        "automaticUpdateChecks": true,
+        "claudeUsageIndex": true,
+        "retainedUsage": true,
+        "topModelUsage": true
+      },
+      "expectedState": {
+        "revision": "376",
+        "profile": {
+          "status": "ready",
+          "displayName": "Fixture Tokenmaxxer",
+          "touchGrassId": "fixture-public-0-3-4"
+        },
+        "providerSettingsAfterUpgrade": {
+          "codex": false,
+          "claude": true
+        },
+        "usage": {
+          "codex": [
+            {
+              "day": "2026-01-01",
+              "observedTokens": 1076,
+              "pricedTokens": 876,
+              "costUsd": 1.25,
+              "complete": true,
+              "pricingBasis": "synthetic-codex-catalog-v1",
+              "pricingFingerprint": "synthetic-codex-price-v1"
+            },
+            {
+              "day": "2026-01-02",
+              "observedTokens": 1276,
+              "pricedTokens": 976,
+              "costUsd": 1.5,
+              "complete": false,
+              "pricingBasis": "synthetic-codex-catalog-v1",
+              "pricingFingerprint": "synthetic-codex-price-v1"
+            }
+          ],
+          "claude": [
+            {
+              "day": "2026-01-01",
+              "observedTokens": 776,
+              "pricedTokens": 676,
+              "costUsd": 0.75,
+              "complete": true,
+              "pricingBasis": "synthetic-claude-catalog-v1",
+              "pricingFingerprint": "synthetic-claude-price-v1"
+            },
+            {
+              "day": "2026-01-02",
+              "observedTokens": 976,
+              "pricedTokens": 776,
+              "costUsd": 1,
+              "complete": false,
+              "pricingBasis": "synthetic-claude-catalog-v1",
+              "pricingFingerprint": "synthetic-claude-price-v1"
+            }
+          ]
+        },
+        "automaticChecksEnabledAfterUpgrade": false,
+        "lastAutomaticCheckAt": 1700000376,
         "offeredVersion": "0.0.9",
         "minimumRequiredVersion": "0.0.3"
       }
