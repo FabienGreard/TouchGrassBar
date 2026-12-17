@@ -1,40 +1,26 @@
-type AnalyticsEvent = "download clicked" | "outbound link clicked";
-
-type AnalyticsProperties = {
-  destination?: string;
-  placement: string;
-};
-
 const posthogKey = "phc_ocvsy75kVuyKwh8rstDHb2Tzw6WwRN75H85MrJuzf27D";
 const posthogHost = "https://eu.i.posthog.com";
+let installed = false;
 
-let analyticsPromise: Promise<typeof import("posthog-js/dist/module")> | undefined;
-
-function loadAnalytics() {
-  if (!posthogKey) return undefined;
-  analyticsPromise ??= import("posthog-js/dist/module").then((module) => {
-    module.default.init(posthogKey, {
-      api_host: posthogHost,
-      autocapture: false,
-      capture_exceptions: false,
-      capture_pageleave: false,
-      capture_pageview: false,
-      cookieless_mode: "always",
-      disable_session_recording: true,
-      person_profiles: "never",
-    });
-    module.default.capture("$pageview", {
-      page_type: document.body.dataset.page || "landing",
-    });
-    return module;
+async function loadAnalytics() {
+  const { default: posthog } = await import("posthog-js/dist/module");
+  posthog.init(posthogKey, {
+    api_host: posthogHost,
+    autocapture: false,
+    capture_exceptions: false,
+    capture_pageleave: true,
+    capture_pageview: false,
+    // PostHog drops these events unless Web analytics > Cookieless tracking is on.
+    cookieless_mode: "always",
+    disable_session_recording: true,
+    person_profiles: "never",
   });
-  return analyticsPromise;
-}
-
-function capture(event: AnalyticsEvent, properties: AnalyticsProperties) {
-  void loadAnalytics()?.then(({ default: posthog }) => {
-    posthog.capture(event, properties);
-  });
+  posthog.capture(
+    "$pageview",
+    { page_type: document.body.dataset.page || "landing" },
+    { send_instantly: true },
+  );
+  return posthog;
 }
 
 function analyticsTarget(target: EventTarget | null) {
@@ -42,8 +28,10 @@ function analyticsTarget(target: EventTarget | null) {
 }
 
 function installAnalytics() {
-  if (!posthogKey) return;
+  if (!posthogKey || installed) return;
+  installed = true;
 
+  const analytics = loadAnalytics().catch(() => undefined);
   document.addEventListener("click", (event) => {
     const target = analyticsTarget(event.target);
     if (!target) return;
@@ -52,20 +40,11 @@ function installAnalytics() {
     if (analyticsEvent !== "download clicked" && analyticsEvent !== "outbound link clicked") return;
 
     const destination = target instanceof HTMLAnchorElement ? target.href : undefined;
-    capture(analyticsEvent, {
-      ...(destination ? { destination } : {}),
-      placement: target.dataset.analyticsPlacement || "unknown",
+    const placement = target.dataset.analyticsPlacement || "unknown";
+    void analytics.then((posthog) => {
+      posthog?.capture(analyticsEvent, { ...(destination ? { destination } : {}), placement });
     });
   });
-
-  const loadAfterInitialExperience = () => {
-    window.setTimeout(() => void loadAnalytics(), 10_000);
-  };
-  if (document.readyState === "complete") {
-    loadAfterInitialExperience();
-  } else {
-    window.addEventListener("load", loadAfterInitialExperience, { once: true });
-  }
 }
 
 export { installAnalytics };

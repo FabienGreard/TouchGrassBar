@@ -1,9 +1,11 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+import posthog from "posthog-js/dist/module";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { readFileSync } from "node:fs";
 
 import LandingExperience from "./components/LandingExperience";
+import { installAnalytics } from "./lib/analytics";
 import {
   approvedDownloadFromRelease,
   downloadFallbackUrl,
@@ -12,6 +14,10 @@ import {
 import { gardenTimeForHour } from "./lib/garden-time";
 import { installInviteParallax } from "./lib/invite-parallax";
 import { installWebMcp } from "./lib/webmcp";
+
+vi.mock("posthog-js/dist/module", () => ({
+  default: { capture: vi.fn(), init: vi.fn() },
+}));
 
 function releaseAsset(name: string, tag = "v1.2.3") {
   return {
@@ -121,6 +127,58 @@ describe("production landing contract", () => {
     expect(setup).toContain("Weekly limit");
     expect(setup).toContain("5-hour limit");
     expect(setup).not.toContain("<form");
+  });
+
+  test("sends one cookieless page view before load or a click", async ({ onTestFinished }) => {
+    class DownloadLink {
+      dataset = { analyticsEvent: "download clicked", analyticsPlacement: "hero" };
+      href = downloadFallbackUrl;
+      closest() {
+        return this;
+      }
+    }
+
+    const addEventListener = vi.fn();
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    vi.stubGlobal("document", {
+      addEventListener,
+      body: { dataset: { page: "landing" } },
+      readyState: "interactive",
+    });
+    vi.stubGlobal("window", { addEventListener: vi.fn() });
+    vi.stubGlobal("Element", DownloadLink);
+    vi.stubGlobal("HTMLAnchorElement", DownloadLink);
+
+    installAnalytics();
+    installAnalytics();
+    await vi.dynamicImportSettled();
+    expect(posthog.capture).toHaveBeenCalledTimes(1);
+    expect(posthog.capture).toHaveBeenCalledWith(
+      "$pageview",
+      { page_type: "landing" },
+      { send_instantly: true },
+    );
+    expect(posthog.init).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        capture_pageleave: true,
+        capture_pageview: false,
+        cookieless_mode: "always",
+      }),
+    );
+
+    expect(addEventListener).toHaveBeenCalledExactlyOnceWith("click", expect.any(Function));
+    const click = addEventListener.mock.calls[0]![1];
+    click({ target: new DownloadLink() });
+    await vi.dynamicImportSettled();
+    expect(posthog.init).toHaveBeenCalledTimes(1);
+    expect(posthog.capture).toHaveBeenCalledTimes(2);
+    expect(posthog.capture).toHaveBeenLastCalledWith("download clicked", {
+      destination: downloadFallbackUrl,
+      placement: "hero",
+    });
   });
 
   test("marks conversion and outbound links for analytics", () => {
