@@ -1,4 +1,7 @@
-#![cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#![cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 
 use std::{
     collections::BTreeMap,
@@ -53,7 +56,7 @@ fn keychain_configuration(development_service: Option<&'static str>) -> Keychain
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn build_keychain_configuration() -> KeychainConfiguration {
     keychain_configuration(option_env!("TOUCHGRASS_DEV_KEYCHAIN_SERVICE"))
 }
@@ -319,6 +322,103 @@ impl SecretCustody for MacKeychain {
     }
 }
 
+/// Secret Service has no equivalent of the protected keychain, access groups or
+/// accessibility classes. Items stay in the default collection, which the
+/// session wallet locks and unlocks. A locked or unavailable collection is an
+/// error and never a missing secret.
+#[cfg(target_os = "linux")]
+pub(crate) struct LinuxSecretService;
+
+#[cfg(target_os = "linux")]
+impl LinuxSecretService {
+    const APPLICATION: &'static str = "app.touchgrass.bar";
+    const UNLOCK_PROMPT_SECONDS: u64 = 120;
+
+    fn with_collection<T>(
+        kind: SecretKind,
+        operation: impl FnOnce(
+            &dbus_secret_service::Collection<'_>,
+            std::collections::HashMap<&str, &str>,
+        ) -> Result<T, dbus_secret_service::Error>,
+    ) -> Result<T, ProfileError> {
+        use dbus_secret_service::{EncryptionType, SecretService};
+
+        if kind == SecretKind::ConvexJwt {
+            return Err(ProfileError::message(
+                "memory-only credential cannot be stored",
+            ));
+        }
+        let configuration = build_keychain_configuration();
+        let policy = keychain_policy(kind);
+        let attributes = std::collections::HashMap::from([
+            ("application", Self::APPLICATION),
+            ("service", configuration.service),
+            ("account", policy.account),
+        ]);
+        let unavailable = |_| ProfileError::message("secure custody unavailable");
+        let service = SecretService::connect_with_max_prompt_timeout(
+            EncryptionType::Dh,
+            Self::UNLOCK_PROMPT_SECONDS,
+        )
+        .map_err(unavailable)?;
+        let collection = service.get_default_collection().map_err(unavailable)?;
+        // A locked collection can hide its items from a search.
+        collection.ensure_unlocked().map_err(unavailable)?;
+        operation(&collection, attributes).map_err(unavailable)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SecretCustody for LinuxSecretService {
+    fn delete(&self, kind: SecretKind) -> Result<(), ProfileError> {
+        Self::with_collection(kind, |collection, attributes| {
+            for item in collection.search_items(attributes)? {
+                item.delete()?;
+            }
+            Ok(())
+        })
+    }
+
+    fn read(&self, kind: SecretKind) -> Result<Option<Secret>, ProfileError> {
+        let value = Self::with_collection(kind, |collection, attributes| {
+            match collection.search_items(attributes)?.first() {
+                Some(item) => {
+                    item.ensure_unlocked()?;
+                    item.get_secret().map(Some)
+                }
+                None => Ok(None),
+            }
+        })?;
+        value
+            .map(|bytes| {
+                String::from_utf8(bytes)
+                    .map(Secret::new)
+                    .map_err(|_| ProfileError::message("secure custody unavailable"))
+            })
+            .transpose()
+    }
+
+    fn write(&self, kind: SecretKind, value: &Secret) -> Result<(), ProfileError> {
+        let label = format!("TouchGrassBar {}", keychain_policy(kind).account);
+        Self::with_collection(kind, |collection, attributes| {
+            collection
+                .create_item(
+                    &label,
+                    attributes,
+                    value.expose().as_bytes(),
+                    true,
+                    "text/plain",
+                )
+                .map(|_| ())
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use LinuxSecretService as PlatformCustody;
+#[cfg(target_os = "macos")]
+pub(crate) use MacKeychain as PlatformCustody;
+
 fn visible_recovery_key(custody: &dyn SecretCustody) -> Result<Option<Secret>, ProfileError> {
     if custody.read(SecretKind::PendingMacRecoveryKey)?.is_some() {
         return Ok(None);
@@ -326,16 +426,16 @@ fn visible_recovery_key(custody: &dyn SecretCustody) -> Result<Option<Secret>, P
     custody.read(SecretKind::RecoveryKey)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn production_recovery_key_suffix(lifecycle: &DesktopLifecycle) -> Option<String> {
     lifecycle.ready_touch_grass_id()?;
-    visible_recovery_key(&MacKeychain)
+    visible_recovery_key(&PlatformCustody)
         .ok()
         .flatten()
         .map(|key| recovery_key_suffix(&key))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn production_recovery_key_suffix(_lifecycle: &DesktopLifecycle) -> Option<String> {
     None
 }
@@ -1221,6 +1321,8 @@ impl ProfileCoordinator {
     }
 
     /// Read credentials only if the verified Profile needs a new registration.
+    // Only the macOS diagnostics transport registers a reporter.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn diagnostic_registration_if_needed(
         &self,
         registered: Option<(&str, u64)>,
@@ -1484,11 +1586,11 @@ impl ProfileCoordinator {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn production_coordinator(lifecycle: DesktopLifecycle) -> ProfileCoordinator {
     ProfileCoordinator::new(
         lifecycle,
-        Arc::new(MacKeychain),
+        Arc::new(PlatformCustody),
         Arc::new(HttpProfileTransport::from_build_configuration()),
     )
 }
@@ -1526,7 +1628,7 @@ pub(crate) struct HttpProfileTransport {
 }
 
 impl HttpProfileTransport {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn from_build_configuration() -> Self {
         Self {
             auth_site_url: option_env!("CONVEX_SITE_URL").filter(|value| !value.is_empty()),

@@ -1642,7 +1642,7 @@ while :; do sleep 1; done
 
         assert!(matches!(result, Err(ProbeFailure::Cancelled)));
         assert!(
-            !Command::new("/bin/kill")
+            !Command::new("kill")
                 .args(["-0", &pid.to_string()])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

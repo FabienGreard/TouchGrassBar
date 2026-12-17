@@ -1,6 +1,6 @@
 use crate::providers::CodingProvider;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::process::{Command, Stdio};
 
 const UNAVAILABLE: &str = "installation guide unavailable";
@@ -19,14 +19,20 @@ pub(crate) fn open(provider: CodingProvider) -> Result<(), &'static str> {
         command.arg(guide_url(provider));
         run_opener(command)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let mut command = Command::new("xdg-open");
+        command.arg(guide_url(provider));
+        run_opener(command)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = guide_url(provider);
         Err(UNAVAILABLE)
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn run_opener(mut command: Command) -> Result<(), &'static str> {
     command
         .stdin(Stdio::null())
@@ -61,10 +67,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn reports_opener_exit_and_launch_failures() {
-        assert_eq!(run_opener(Command::new("/usr/bin/true")), Ok(()));
-        assert_eq!(run_opener(Command::new("/usr/bin/false")), Err(UNAVAILABLE));
+        assert_eq!(run_opener(Command::new("true")), Ok(()));
+        assert_eq!(run_opener(Command::new("false")), Err(UNAVAILABLE));
         assert_eq!(run_opener(Command::new("/dev/null")), Err(UNAVAILABLE));
     }
 }

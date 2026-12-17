@@ -131,7 +131,7 @@ pub(crate) fn install_tls_crypto_provider() {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) fn native_https_client() -> reqwest::blocking::Client {
     install_tls_crypto_provider();
     reqwest::blocking::Client::builder()
@@ -141,7 +141,7 @@ pub(crate) fn native_https_client() -> reqwest::blocking::Client {
         .expect("build the bounded native HTTPS client")
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) fn native_async_https_client() -> reqwest::Client {
     install_tls_crypto_provider();
     reqwest::Client::builder()
@@ -158,7 +158,7 @@ struct ProfileRetryMailbox {
 }
 
 impl ProfileRetryMailbox {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn new() -> (Self, mpsc::Receiver<()>) {
         let (wake, receiver) = mpsc::sync_channel(1);
         (
@@ -178,7 +178,7 @@ impl ProfileRetryMailbox {
         let _ = self.wake.try_send(());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn take(&self) -> bool {
         self.pending
             .lock()
@@ -297,7 +297,7 @@ impl Drop for ProfilePauseGuard<'_> {
 }
 
 impl ProfileRuntime {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn start(
         lifecycle: DesktopLifecycle,
         app: AppHandle,
@@ -335,17 +335,6 @@ impl ProfileRuntime {
                 }
             })?;
         Ok(runtime)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn start(
-        _lifecycle: DesktopLifecycle,
-        _app: AppHandle,
-        _online_gate: OnlineFeatureGate,
-    ) -> std::io::Result<Self> {
-        Err(std::io::Error::other(
-            "Profile runtime is available only on macOS",
-        ))
     }
 
     fn trigger(&self) {
@@ -1331,6 +1320,9 @@ fn launch_at_login_state(app: &AppHandle) -> LaunchAtLoginState {
     if dev_instance::DevelopmentInstance::from_environment().is_some() {
         return LaunchAtLoginState::Unavailable;
     }
+    if !login_startup::supported() {
+        return LaunchAtLoginState::Unavailable;
+    }
     match app.autolaunch().is_enabled() {
         Ok(false) => LaunchAtLoginState::Available { enabled: false },
         Ok(true) => {
@@ -1407,6 +1399,13 @@ fn set_launch_at_login(
     require_settings(&window)?;
     #[cfg(debug_assertions)]
     if dev_instance::DevelopmentInstance::from_environment().is_some() {
+        return Ok(settings_state_with_recovery_key_suffix(
+            &lifecycle,
+            LaunchAtLoginState::Unavailable,
+            &profile_runtime,
+        ));
+    }
+    if !login_startup::supported() {
         return Ok(settings_state_with_recovery_key_suffix(
             &lifecycle,
             LaunchAtLoginState::Unavailable,
@@ -1847,10 +1846,11 @@ pub fn run() {
             } else {
                 OnlineFeatureGate::paused()
             };
+            // Linux packages update through the system package manager.
             #[cfg(debug_assertions)]
-            let updater_available = development_instance.is_none();
+            let updater_available = development_instance.is_none() && cfg!(target_os = "macos");
             #[cfg(not(debug_assertions))]
-            let updater_available = true;
+            let updater_available = cfg!(target_os = "macos");
             app.manage(UpdateRuntime::open(
                 app.handle().clone(),
                 prepared_database.as_ref(),
@@ -1883,7 +1883,7 @@ pub fn run() {
                     &profile_coordinator,
                 )));
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             app.manage(doomerboard::production_runtime(
                 Arc::clone(&profile_coordinator),
                 online_gate.clone(),
@@ -1943,7 +1943,13 @@ pub fn run() {
             let quit_label = "Quit TouchGrassBar";
             let quit = MenuItemBuilder::with_id("quit", quit_label).build(app)?;
             let separator = PredefinedMenuItem::separator(app)?;
-            let menu = MenuBuilder::new(app)
+            let menu = MenuBuilder::new(app);
+            // Linux status indicators report no clicks, so the menu opens the panel.
+            #[cfg(target_os = "linux")]
+            let menu = menu
+                .item(&MenuItemBuilder::with_id("open", "Open TouchGrassBar").build(app)?)
+                .separator();
+            let menu = menu
                 .items(&[&refresh, &add_tokenmaxxer, &settings, &separator, &quit])
                 .build()?;
 
@@ -1981,6 +1987,10 @@ pub fn run() {
                         if fixture_active.is_none() {
                             let _ = request_native_refresh(app);
                         }
+                    }
+                    "open" => {
+                        cancel_pending_panel_open(app);
+                        let _ = show_panel(app, None, 0);
                     }
                     "add_tokenmaxxer" => {
                         let _ = show_panel_add_tokenmaxxer(app);

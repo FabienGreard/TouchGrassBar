@@ -6,7 +6,7 @@ TouchGrassBar is a Bun-managed Turborepo with one native desktop product, one st
 
 ### `apps/desktop`
 
-A Tauri macOS menu-bar application. Rust is the trusted native core; React and Vite render sanitized application state with Tailwind CSS.
+A Tauri menu-bar application for macOS and Linux. Rust is the trusted native core; React and Vite render sanitized application state with Tailwind CSS. [ADR 0023](adr/0023-run-on-linux-with-secret-service-custody.md) gives the Linux platform rules.
 
 Rust owns:
 
@@ -14,7 +14,7 @@ Rust owns:
 - Provider-native limit retrieval
 - Local usage parsing and historical aggregation
 - Model-aware API-equivalent cost estimation
-- Keychain credentials and session material
+- Keychain or Secret Service credentials and session material
 - Local caching and offline reconciliation
 - Background refresh
 - Bounded Failure Report capture and delivery

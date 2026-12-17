@@ -298,6 +298,22 @@ fn launch_command(provider: CodingProvider, root: &Path) -> Result<String, ()> {
     Ok(format!("/usr/bin/env {unset} {variable}='{quoted}' {cli}"))
 }
 
+#[cfg(target_os = "macos")]
+fn clipboard_command() -> Command {
+    Command::new("/usr/bin/pbcopy")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clipboard_command() -> Command {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        Command::new("wl-copy")
+    } else {
+        let mut command = Command::new("xclip");
+        command.args(["-selection", "clipboard"]);
+        command
+    }
+}
+
 // Only an explicit copy can move this local path to the system clipboard.
 // No account name, CLI output, or credential goes to the webview or clipboard.
 #[tauri::command]
@@ -313,7 +329,7 @@ pub(crate) async fn copy_provider_launch_command(
             return Err(());
         }
         let command = launch_command(provider, &root)?;
-        let mut child = Command::new("/usr/bin/pbcopy")
+        let mut child = clipboard_command()
             .stdin(Stdio::piped())
             .stderr(Stdio::null())
             .stdout(Stdio::null())

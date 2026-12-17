@@ -6,7 +6,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1060,7 +1060,15 @@ fn open_external_url(url: &str, unavailable: &'static str) -> Result<(), &'stati
             .map(|_| ())
             .map_err(|_| unavailable)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| unavailable)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = url;
         Err(unavailable)

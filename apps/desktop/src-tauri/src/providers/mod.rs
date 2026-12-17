@@ -977,7 +977,8 @@ impl ProviderObservationAdapter for DescendantHeldOutputAdapter {
         let mut command = process::ProviderCommand::new("/bin/sh");
         command.args([
             "-c",
-            "/bin/sh -c 'while [ \"$PPID\" -ne 1 ]; do sleep 0.01; done; printf \"orphaned\\n\"; sleep 30' & printf '%s %s\\n' \"$$\" \"$!\"; exit 0",
+            // Linux can reparent the orphan to a session subreaper and not to PID 1.
+            "/bin/sh -c 'while [ $(ps -o ppid= -p $$) -eq \"$1\" ]; do sleep 0.01; done; printf \"orphaned\\n\"; sleep 30' orphan \"$$\" & printf '%s %s\\n' \"$$\" \"$!\"; exit 0",
         ]);
         let child = self
             .processes
