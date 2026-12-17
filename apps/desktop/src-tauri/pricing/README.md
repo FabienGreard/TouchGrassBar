@@ -546,6 +546,32 @@ one million tokens:
 | Cache read           |  0.20 |
 | Output               | 10.00 |
 
+### Empty iteration arrays in Claude Code 2.1.345
+
+Keep a message with `iterations: []` partial and unpriced. Count its known
+outer tokens once. An empty array does not prove that the response had no
+other billable work. Anthropic excludes
+[compaction usage](https://platform.claude.com/docs/en/build-with-claude/compaction-threshold#understanding-usage)
+and [advisor tokens](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool#usage-and-billing)
+from the outer totals.
+
+On 2026-12-17, a controlled localhost test used the signed
+[2.1.345 native package](https://registry.npmjs.org/@anthropic-ai%2fclaude-code-darwin-arm64/2.1.345)
+in bare mode. Its npm integrity value was
+`sha512-fE5Cd9hVACGUHwWNV8/x1f94Zvxo7yyqc+ikFK/1cJ2yrgXVxtZGk6QjjMMaCDb2MdoM4BB8GTpIWzIrbM0Bfw==`.
+The test kept the request header, positive outer counters, and a single
+thinking block constant. An omitted, null, or empty breakdown produced an
+empty array. A final list with a compaction and a message kept both entries.
+When the test supplied both entries at the start and an empty array in the
+last update, the saved record lost both entries. This last case tests how
+the CLI handles conflicting input. It does not establish how often the
+service sends that input.
+
+A request ID and `end_turn` cannot resolve this ambiguity. A separate frame
+with the same message ID, compatible metadata and matching counters can
+restore coverage and pricing without increasing the token total. See
+`empty_iterations_need_an_independent_complete_copy_even_on_end_turn`.
+
 ### Claude parser fixture review
 
 The 2026-09-21 parser review adds Claude Code 2.1.272, 2.1.273, 2.1.274,

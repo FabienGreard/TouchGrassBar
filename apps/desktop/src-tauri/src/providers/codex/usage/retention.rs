@@ -5,6 +5,62 @@ pub(super) const TOKEN_HISTORY_RETENTION_DAYS: i64 = 60;
 pub(super) const COST_DETAIL_RETENTION_DAYS: i64 = 30;
 const PRUNE_ROWS_PER_PASS: usize = 1_000;
 
+// The day and timestamp indexes both start with path. On a dense history
+// seek to each distinct path and check its date bounds instead of reading
+// every event. A NULL path proves we reached the end (paths are NOT NULL).
+// A partial walk, an expired row or a small index uses the usual deletes.
+fn all_events_retained(
+    connection: &Connection,
+    cutoff_day: &str,
+    cutoff_ns: i64,
+    end_ns: i64,
+) -> rusqlite::Result<bool> {
+    const PATH_LIMIT: usize = 1_024;
+    // A row ID of 16,384 suggests the table is large enough to benefit.
+    // Use this only to choose the query, never to prove retention.
+    let dense = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_usage_file_work WHERE rowid >= 16384)
+            AND NOT EXISTS(SELECT 1 FROM codex_usage_files LIMIT 1 OFFSET ?1)",
+        [PATH_LIMIT],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !dense {
+        return Ok(false);
+    }
+    let work_retained = connection.query_row(
+        "WITH RECURSIVE paths(path) AS (
+           SELECT min(path) FROM codex_usage_file_work
+           UNION ALL
+           SELECT (SELECT min(path) FROM codex_usage_file_work WHERE path > p.path)
+           FROM paths p WHERE p.path IS NOT NULL LIMIT ?2
+         )
+         SELECT max(p.path IS NULL) AND NOT max(EXISTS(
+           SELECT 1 FROM codex_usage_file_work w WHERE w.path=p.path AND w.day < ?1
+         )) FROM paths p",
+        params![cutoff_day, PATH_LIMIT + 1],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !work_retained {
+        return Ok(false);
+    }
+    connection.query_row(
+        "WITH RECURSIVE paths(path) AS (
+           SELECT min(path) FROM codex_usage_token_snapshots
+           UNION ALL
+           SELECT (SELECT min(path) FROM codex_usage_token_snapshots WHERE path > p.path)
+           FROM paths p WHERE p.path IS NOT NULL LIMIT ?3
+         )
+         SELECT max(p.path IS NULL) AND NOT max(
+           EXISTS(SELECT 1 FROM codex_usage_token_snapshots s
+                  WHERE s.path=p.path AND s.timestamp_ns < ?1)
+           OR EXISTS(SELECT 1 FROM codex_usage_token_snapshots s
+                     WHERE s.path=p.path AND s.timestamp_ns >= ?2)
+         ) FROM paths p",
+        params![cutoff_ns, end_ns, PATH_LIMIT + 1],
+        |row| row.get(0),
+    )
+}
+
 pub(super) fn prune_expired_index(
     connection: &Connection,
     history_cutoff: Date,
@@ -21,30 +77,36 @@ pub(super) fn prune_expired_index(
     .map_err(|_| ())?;
     let transaction = connection.unchecked_transaction().map_err(|_| ())?;
     super::contributions::prune_expired(&transaction, "codex", history_cutoff)?;
-    transaction
-        .execute(
-            "DELETE FROM codex_usage_file_work WHERE rowid IN (
-             SELECT rowid FROM codex_usage_file_work WHERE day < ?1 LIMIT ?2
-         )",
-            params![history_cutoff.to_string(), PRUNE_ROWS_PER_PASS],
-        )
-        .map_err(|_| ())?;
-    let work_complete = transaction.changes() < PRUNE_ROWS_PER_PASS as u64;
-    transaction
-        .execute(
-            "DELETE FROM codex_usage_token_snapshots
-             WHERE rowid IN (
+    let cutoff_day = history_cutoff.to_string();
+    let events_complete = if all_events_retained(
+        &transaction,
+        &cutoff_day,
+        cutoff_modified_ns,
+        retention_end_ns,
+    )
+    .unwrap_or(false)
+    {
+        true
+    } else {
+        let work = transaction
+            .execute(
+                "DELETE FROM codex_usage_file_work WHERE rowid IN (
+               SELECT rowid FROM codex_usage_file_work WHERE day < ?1 LIMIT ?2
+             )",
+                params![cutoff_day, PRUNE_ROWS_PER_PASS],
+            )
+            .map_err(|_| ())?;
+        let snapshots = transaction
+            .execute(
+                "DELETE FROM codex_usage_token_snapshots WHERE rowid IN (
                SELECT rowid FROM codex_usage_token_snapshots
                WHERE timestamp_ns < ?1 OR timestamp_ns >= ?2 LIMIT ?3
              )",
-            params![
-                cutoff_modified_ns,
-                retention_end_ns,
-                i64::try_from(PRUNE_ROWS_PER_PASS).map_err(|_| ())?
-            ],
-        )
-        .map_err(|_| ())?;
-    let snapshots_complete = transaction.changes() < PRUNE_ROWS_PER_PASS as u64;
+                params![cutoff_modified_ns, retention_end_ns, PRUNE_ROWS_PER_PASS],
+            )
+            .map_err(|_| ())?;
+        work < PRUNE_ROWS_PER_PASS && snapshots < PRUNE_ROWS_PER_PASS
+    };
     transaction
         .execute(
             "DELETE FROM codex_usage_file_model_days
@@ -86,7 +148,7 @@ pub(super) fn prune_expired_index(
              )",
             params![
                 detail_cutoff.to_string(),
-                history_cutoff.to_string(),
+                cutoff_day,
                 i64::try_from(PRUNE_ROWS_PER_PASS).map_err(|_| ())?
             ],
         )
@@ -100,7 +162,7 @@ pub(super) fn prune_expired_index(
                WHERE day < ?1 OR day > ?2 LIMIT ?3
              )",
             params![
-                history_cutoff.to_string(),
+                cutoff_day,
                 today.to_string(),
                 i64::try_from(PRUNE_ROWS_PER_PASS).map_err(|_| ())?
             ],
@@ -128,7 +190,7 @@ pub(super) fn prune_expired_index(
              )",
             params![
                 cutoff_modified_ns,
-                history_cutoff.to_string(),
+                cutoff_day,
                 today.to_string(),
                 i64::try_from(PRUNE_ROWS_PER_PASS).map_err(|_| ())?
             ],
@@ -136,8 +198,7 @@ pub(super) fn prune_expired_index(
         .map_err(|_| ())?;
     let files_complete = transaction.changes() < PRUNE_ROWS_PER_PASS as u64;
     transaction.commit().map_err(|_| ())?;
-    Ok(work_complete
-        && snapshots_complete
+    Ok(events_complete
         && model_days_complete
         && model_hours_complete
         && cost_details_complete
@@ -176,4 +237,57 @@ pub(super) fn prune_stored_fast_turns_outside_detail_window(
             .map_err(|_| ())?;
     }
     transaction.commit().map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_check_requires_complete_path_walks_and_exact_boundaries() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE codex_usage_files(path TEXT PRIMARY KEY NOT NULL);
+             CREATE TABLE codex_usage_file_work(path TEXT NOT NULL, day TEXT NOT NULL,
+                key TEXT NOT NULL, PRIMARY KEY(path, day, key));
+             CREATE TABLE codex_usage_token_snapshots(path TEXT NOT NULL, timestamp_ns INTEGER NOT NULL);
+             CREATE INDEX by_path_timestamp ON codex_usage_token_snapshots(path, timestamp_ns);
+             INSERT INTO codex_usage_file_work(rowid,path,day,key)
+                VALUES (16384,'a','2026-01-02','first'), (16385,'z','2026-01-03','last');
+             INSERT INTO codex_usage_token_snapshots VALUES ('a',10), ('z',19);",
+        ).unwrap();
+        // Inspect both event tables directly. Even paths without a parent
+        // file must participate, and a high row ID proves nothing by itself.
+        let retained = || all_events_retained(&db, "2026-01-02", 10, 20).unwrap();
+        assert!(retained());
+        for (table, field, value, original) in [
+            ("codex_usage_file_work", "day", "2026-01-01", "2026-01-03"),
+            ("codex_usage_token_snapshots", "timestamp_ns", "9", "19"),
+            ("codex_usage_token_snapshots", "timestamp_ns", "20", "19"),
+        ] {
+            let sql = format!("UPDATE {table} SET {field}=?1 WHERE path='z'");
+            db.execute(&sql, [value]).unwrap();
+            assert!(!retained());
+            db.execute(&sql, [original]).unwrap();
+            assert!(retained());
+        }
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 1022)
+             INSERT INTO codex_usage_file_work SELECT 'b' || i,'2026-01-02','k' FROM n;",
+        )
+        .unwrap();
+        assert!(retained());
+        db.execute(
+            "INSERT INTO codex_usage_file_work VALUES ('more','2026-01-03','k')",
+            [],
+        )
+        .unwrap();
+        assert!(!retained());
+        db.execute_batch(
+            "INSERT INTO codex_usage_token_snapshots SELECT path, 12 FROM codex_usage_file_work;
+             DELETE FROM codex_usage_file_work WHERE path='more';",
+        )
+        .unwrap();
+        assert!(!retained());
+    }
 }

@@ -150,7 +150,9 @@ The usage chart defaults to Combined and Today. Today uses recorded hourly bucke
 
 Codex index version 12 stores independent response checkpoints and the dates of known response gaps. Parser version 28 replays older checkpoints. It counts each response once, including compaction, when a task resumes. It records accepted hourly and daily tokens in the same transaction. For pricing, the parser uses the model in the response record when available. It uses the turn model when the response omits the model. A verified Fast model with a published multiplier takes precedence. An unknown response model cannot borrow the turn model's price.
 
-The Codex scanner uses up to 2 MiB for 262,144 pairs of a 32-bit fingerprint and a 32-bit row ID. The fingerprint covers the UTC day and work key. SQLite checks the original keys for each repeated fingerprint. A collision can only add candidates. SQLite checks the full date range if a row ID does not fit, the pair limit is exceeded, or there are more than 4,096 candidates. Each chart uses one database snapshot and one check for copied work across daily, model, and hourly totals.
+The Codex scanner uses up to 2 MiB for 262,144 pairs of a 32-bit work key fingerprint and a 32-bit row ID. For larger sets, the scanner reuses the memory budget for a Bloom filter. If a key might repeat, a second read includes every occurrence. SQLite compares the original UTC day and work key. A collision can only add candidates. SQLite ranks the full date range if a row ID does not fit the pair buffer, more than 1,048,576 rows match the date range, or there are more than 4,096 candidates. Each chart uses one database snapshot and one check for copied work across daily, model, and hourly totals.
+
+On large Codex histories with up to 1,024 files, the scanner can check the retention limits for each path in the work and snapshot indexes. It skips both deletion queries only if it reaches the end of both indexes and finds no expired rows or future snapshots. An incomplete check uses the usual bounded cleanup in the same transaction.
 
 For reads of 30 days or more, Codex first checks that all complete priced rows in the range use the stored price catalog. If they do, one eligible priced row per day identifies the catalog for that day. Shorter reads and ranges with missing or mixed pricing evidence use the full daily check.
 
@@ -258,6 +260,10 @@ refresh uses the same set of validated messages for daily totals and the
 most used model today. The scan connection requests an 8 MiB SQLite page
 cache. It reads messages in message key order and calculates each distinct
 pricing rule fingerprint once per day. Each message keeps its own cost.
+In the same transaction, it compares up to 32,768 work keys with stored
+contributions. It skips a write only when provider, day, key and token count
+match. Missing or changed rows and rows outside this limit use the existing
+contribution rules.
 
 `bun run debug:claude-usage` runs the same scanner with an isolated private index. It reports scan state, Today, 7-day, and 30-day totals, model-day token categories, price coverage, and catalog fingerprints. It does not report transcript paths, provider message or session identifiers, credentials, or content.
 

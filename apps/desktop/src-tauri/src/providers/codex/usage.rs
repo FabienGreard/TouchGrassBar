@@ -5970,10 +5970,76 @@ struct CopiedWork {
 
 type CopiesByDay = BTreeMap<Date, BTreeMap<String, CopiedWork>>;
 
-// Two MiB for sorted (fingerprint, rowid) pairs. If either bound is
-// exceeded, SQLite ranks all rows, with the same eligibility and tie rules.
+// Use at most two MiB for sorted pairs or a Bloom filter, plus 4,096
+// candidate IDs. SQLite ranks the full range if a bound is exceeded.
 const MAX_WORK_FINGERPRINTS: usize = 262_144;
 const MAX_WORK_CANDIDATES: usize = 4_096;
+const MAX_FILTERED_WORK: usize = 1_048_576;
+
+// On a large index, identify possible repeats before collecting row IDs.
+// A repeat sets only bits already set by its first occurrence. False
+// positives add candidates, but only SQL compares the original day and key.
+fn large_duplicate_candidates(
+    statement: &mut rusqlite::Statement<'_>,
+    range: &[&dyn rusqlite::ToSql],
+    limit: usize,
+) -> Result<Option<Vec<i64>>, ()> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+
+    let hash = RandomState::new();
+    let fingerprint = |row: &rusqlite::Row<'_>| {
+        let key = row.get_ref(1).map_err(|_| ())?.as_bytes().map_err(|_| ())?;
+        Ok::<_, ()>(hash.hash_one(key))
+    };
+    let mut seen = vec![0_u64; MAX_WORK_FINGERPRINTS];
+    let mut repeats = Vec::new();
+    let mut rows = statement.query(range).map_err(|_| ())?;
+    let mut count = 0;
+    while let Some(row) = rows.next().map_err(|_| ())? {
+        if count == limit {
+            return Ok(None);
+        }
+        count += 1;
+        let key = fingerprint(row)?;
+        // Double hashing with an odd stride visits different bits in
+        // the power-of-two filter, even when both hash halves are zero.
+        let mut bit = key as usize;
+        let stride = ((key >> 32) as usize) | 1;
+        let mut possible_repeat = true;
+        for _ in 0..6 {
+            let word = &mut seen[(bit / 64) % MAX_WORK_FINGERPRINTS];
+            let mask = 1_u64 << (bit % 64);
+            possible_repeat &= *word & mask != 0;
+            *word |= mask;
+            bit = bit.wrapping_add(stride);
+        }
+        if possible_repeat {
+            if repeats.len() == MAX_WORK_CANDIDATES {
+                return Ok(None);
+            }
+            repeats.push(key);
+        }
+    }
+    drop(rows);
+    drop(seen);
+    if repeats.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    // Read the same snapshot again to include the first occurrence too.
+    repeats.sort_unstable();
+    let mut candidates = Vec::new();
+    let mut rows = statement.query(range).map_err(|_| ())?;
+    while let Some(row) = rows.next().map_err(|_| ())? {
+        if repeats.binary_search(&fingerprint(row)?).is_ok() {
+            if candidates.len() == MAX_WORK_CANDIDATES {
+                return Ok(None);
+            }
+            candidates.push(row.get(0).map_err(|_| ())?);
+        }
+    }
+    Ok(Some(candidates))
+}
 
 fn duplicate_candidates(
     connection: &Connection,
@@ -5987,27 +6053,28 @@ fn duplicate_candidates(
     // Include excluded files too. A collision can only add candidates.
     // The SQL query always compares the original day and key.
     let mut statement = connection
-        .prepare_cached(
-            "SELECT rowid, day, key FROM codex_usage_file_work WHERE day BETWEEN ?1 AND ?2",
-        )
+        .prepare_cached("SELECT rowid, key FROM codex_usage_file_work WHERE day BETWEEN ?1 AND ?2")
         .map_err(|_| ())?;
-    let mut rows = statement
-        .query(params![cutoff.to_string(), today.to_string()])
-        .map_err(|_| ())?;
+    let range = params![cutoff.to_string(), today.to_string()];
+    let mut rows = statement.query(range).map_err(|_| ())?;
     let hash = RandomState::new();
     let mut work = Vec::new();
     while let Some(row) = rows.next().map_err(|_| ())? {
         if work.len() == limit {
             return Ok(None);
         }
-        let day = row.get_ref(1).map_err(|_| ())?.as_bytes().map_err(|_| ())?;
-        let key = row.get_ref(2).map_err(|_| ())?.as_bytes().map_err(|_| ())?;
+        if work.len() == MAX_WORK_FINGERPRINTS {
+            drop(work);
+            drop(rows);
+            return large_duplicate_candidates(&mut statement, range, limit);
+        }
+        let key = row.get_ref(1).map_err(|_| ())?.as_bytes().map_err(|_| ())?;
         // Truncate only the candidate fingerprint. Every duplicate still
         // shares one fingerprint, and SQL verifies the original key.
         let Ok(id) = u32::try_from(row.get::<_, i64>(0).map_err(|_| ())?) else {
             return Ok(None);
         };
-        work.push((hash.hash_one((day, key)) as u32, id));
+        work.push((hash.hash_one(key) as u32, id));
     }
     work.sort_unstable_by_key(|item| item.0);
     let mut candidates = Vec::new();
@@ -6025,7 +6092,7 @@ fn duplicate_candidates(
 // Retain the largest observation of each response. File paths only break ties
 // locally and never become the identity of the response.
 fn copied_work(connection: &Connection, cutoff: Date, today: Date) -> Result<CopiesByDay, ()> {
-    let candidates = duplicate_candidates(connection, cutoff, today, MAX_WORK_FINGERPRINTS)?;
+    let candidates = duplicate_candidates(connection, cutoff, today, MAX_FILTERED_WORK)?;
     if candidates.as_ref().is_some_and(Vec::is_empty) {
         return Ok(CopiesByDay::new());
     }
@@ -9417,6 +9484,67 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn large_shortlist_includes_first_copy_and_keeps_days_separate() {
+        let db = Connection::open_in_memory().unwrap();
+        let today = parse_ranking_day("2026-08-06").unwrap();
+        let yesterday = today.previous_day().unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE codex_usage_file_work(path TEXT, day TEXT, key TEXT, tokens INTEGER);
+             CREATE TABLE codex_usage_files(path TEXT, parser_version INTEGER,
+                 accounting_ready INTEGER, usage_excluded INTEGER, completion_state TEXT);
+             CREATE TABLE codex_usage_file_days(path TEXT, day TEXT, observed_tokens INTEGER);
+             INSERT INTO codex_usage_files VALUES
+                ('a',{ROLLOUT_PARSER_VERSION},1,0,'complete'),
+                ('b',{ROLLOUT_PARSER_VERSION},1,0,'complete'),
+                ('c',{ROLLOUT_PARSER_VERSION},1,1,'complete');
+             INSERT INTO codex_usage_file_work VALUES ('a','2026-08-06','shared',7);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n
+                 WHERE i < {MAX_WORK_FINGERPRINTS})
+             INSERT INTO codex_usage_file_work SELECT 'a','2026-08-06','work-' || i,1 FROM n;
+             INSERT INTO codex_usage_file_work VALUES
+                ('b','2026-08-06','shared',12), ('c','2026-08-06','shared',99),
+                ('a','2026-08-05','shared',8);
+             INSERT INTO codex_usage_file_days
+                SELECT path,day,SUM(tokens) FROM codex_usage_file_work GROUP BY path,day;"
+        ))
+        .unwrap();
+        let candidates = duplicate_candidates(&db, yesterday, today, MAX_FILTERED_WORK)
+            .unwrap()
+            .unwrap();
+        assert!(candidates.contains(&1));
+        assert!(candidates.contains(&(MAX_WORK_FINGERPRINTS as i64 + 2)));
+        let copies = copied_work(&db, yesterday, today).unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[&today].len(), 1);
+        assert_eq!(copies[&today]["a"].duplicated, 7);
+        assert!(
+            duplicate_candidates(&db, yesterday, today, MAX_WORK_FINGERPRINTS + 2)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn large_shortlist_falls_back_when_too_many_rows_match() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE work(key TEXT);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < {})
+             INSERT INTO work SELECT i FROM n;
+             INSERT INTO work SELECT key FROM work;
+             INSERT INTO work VALUES ('1');",
+            MAX_WORK_CANDIDATES / 2
+        ))
+        .unwrap();
+        let mut statement = db.prepare("SELECT rowid, key FROM work").unwrap();
+        assert!(
+            large_duplicate_candidates(&mut statement, &[], MAX_FILTERED_WORK)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

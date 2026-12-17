@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt, fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -2937,6 +2937,53 @@ fn refresh_daily_aggregates(
     )
 }
 
+// Keep this check in the aggregate transaction. Sync can remove work between
+// scans. A missing or changed row must still go through the standard upsert.
+fn recorded_contributions(
+    connection: &Connection,
+    messages: &[StoredMessage],
+    cutoff: Date,
+    today: Date,
+) -> rusqlite::Result<Vec<bool>> {
+    // Limit both extra memory and the number of rows read. Replay any work
+    // outside this prefix as usual.
+    let limit = messages.len().min(32_768);
+    let mut recorded = vec![false; limit];
+    if limit == 0 {
+        return Ok(recorded);
+    }
+    let mut statement = connection.prepare(
+        "SELECT key, day, tokens FROM usage_contributions
+         WHERE provider = 'claude' AND day BETWEEN ?1 AND ?2 LIMIT ?3",
+    )?;
+    let mut rows = statement.query(params![cutoff.to_string(), today.to_string(), limit])?;
+    let mut by_key = HashMap::with_capacity(limit);
+    for (index, message) in messages[..limit].iter().enumerate() {
+        if let Some(key) = message.work_key.as_deref() {
+            by_key.insert(key, index);
+        }
+    }
+    let mut days = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let Ok(key) = row.get_ref(0)?.as_str() else {
+            continue;
+        };
+        let Some(&index) = by_key.get(key) else {
+            continue;
+        };
+        let message = &messages[index];
+        let day = days
+            .entry(message.day)
+            .or_insert_with(|| message.day.to_string());
+        if row.get_ref(1)?.as_str().ok() == Some(day.as_str())
+            && row.get::<_, u64>(2)? == message.observed_tokens
+        {
+            recorded[index] = true;
+        }
+    }
+    Ok(recorded)
+}
+
 fn refresh_daily_aggregates_with_catalog(
     connection: &Connection,
     cutoff: Date,
@@ -2971,11 +3018,14 @@ fn refresh_daily_aggregates_with_catalog(
     // Rank today only after resolving copies across the full retention window.
     // Use the same validated messages for the daily totals and the top model.
     let top_model_usage = top_model_usage(&provider_messages, today);
-    for message in provider_messages {
+    let recorded =
+        recorded_contributions(&transaction, &provider_messages, cutoff, today).unwrap_or_default();
+    for (index, message) in provider_messages.into_iter().enumerate() {
         let observed_tokens = message.observed_tokens;
         let day = message.day;
         if observed_tokens > 0
             && let Some(key) = &message.work_key
+            && recorded.get(index) != Some(&true)
         {
             contributions::record(
                 &transaction,
@@ -7579,6 +7629,55 @@ mod tests {
     }
 
     #[test]
+    fn empty_iterations_need_an_independent_complete_copy_even_on_end_turn() {
+        let fixture = FixtureRoot::new();
+        let config = fixture.config();
+        let path = config.join("projects/example/main.jsonl");
+        let mut record: serde_json::Value =
+            serde_json::from_str(&claude_code_2_1_258_transcript_line()).unwrap();
+        record["version"] = "2.1.345".into();
+        record["message"]["usage"]["fallback_credit"] = serde_json::Value::Null;
+        record["message"]["content"] = serde_json::json!([{
+            "type": "thinking", "thinking": "", "signature": "PRIVATE-SIGNATURE"
+        }]);
+        record["message"]["usage"]["output_tokens_details"]["thinking_tokens"] = 0.into();
+        let mut incomplete = record.clone();
+        incomplete["uuid"] = "partial-frame".into();
+        incomplete["message"]["usage"]["iterations"] = serde_json::json!([]);
+        let day = now().date();
+        let scan =
+            || index_local_usage_at(&fixture.database(), &config, &fixture.probe(), now()).unwrap();
+
+        // Claude Code 2.1.345 can write this shape with or without prior
+        // compaction data. A request ID and end_turn cannot distinguish them.
+        write_transcript(&path, &[incomplete.to_string()]);
+        let first = scan();
+        assert_eq!(first.scan_status, UsageScanStatus::Complete);
+        assert_eq!(first.daily_usage[&day].observed_tokens, 100);
+        assert_eq!(first.daily_usage[&day].coverage, UsageCoverage::Partial);
+        assert!(!first.daily_cost.contains_key(&day));
+        let revision = stored_daily_revision(&fixture.database(), day);
+        assert!(!scan().aggregate_changed);
+
+        // A new frame for the same provider message can supply the missing
+        // breakdown even when no further output tokens were generated.
+        write_transcript(&path, &[incomplete.to_string(), record.to_string()]);
+        let recovered = scan();
+        assert_eq!(recovered.daily_usage[&day].observed_tokens, 100);
+        assert_eq!(
+            recovered.daily_usage[&day].coverage,
+            UsageCoverage::Complete
+        );
+        assert_eq!(recovered.daily_cost[&day].priced_tokens, 100);
+        assert!(!scan().aggregate_changed);
+        assert_eq!(
+            stored_daily_revision(&fixture.database(), day),
+            revision + 1
+        );
+        assert_sqlite_artifacts_exclude(&fixture.database(), "PRIVATE-SIGNATURE");
+    }
+
+    #[test]
     fn pricing_recovers_when_a_final_stream_record_is_appended() {
         for layout in ["append", "copies", "reverse-copies", "same-time"] {
             let fixture = FixtureRoot::new();
@@ -8430,6 +8529,60 @@ mod tests {
                 days(&connection),
                 vec![(now().date() - Duration::days(first_day)).to_string()]
             );
+        }
+    }
+
+    #[test]
+    fn refresh_skips_identical_work_and_replays_changed_or_missing_contributions() {
+        let fixture = FixtureRoot::new();
+        let config = fixture.config();
+        write_transcript(
+            &config.join("projects/project-a/session.jsonl"),
+            &[transcript_line(
+                "fixture-work",
+                now() - Duration::minutes(10),
+                "claude-sonnet-4-20250514",
+                usage(100, 0, 0, 0),
+            )],
+        );
+        let refresh = || {
+            index_local_usage_at(&fixture.database(), &config, &fixture.probe(), now())
+                .expect("refresh must succeed")
+        };
+        let initial = refresh();
+        let connection = Connection::open(fixture.database()).unwrap();
+        connection
+            .execute_batch(
+                "UPDATE usage_contributions SET pending = 0;
+             CREATE TRIGGER reject_redundant_insert BEFORE INSERT ON usage_contributions
+             WHEN EXISTS (SELECT 1 FROM usage_contributions
+                WHERE provider = NEW.provider AND day = NEW.day
+                  AND key = NEW.key AND tokens = NEW.tokens)
+             BEGIN SELECT RAISE(ABORT, 'unexpected duplicate'); END;",
+            )
+            .unwrap();
+        for (change, expected) in [
+            ("SELECT 1", (100, 0)),
+            ("UPDATE usage_contributions SET tokens = 50", (100, 1)),
+            (
+                "UPDATE usage_contributions SET tokens = 150, pending = 0",
+                (150, 0),
+            ),
+            ("UPDATE usage_contributions SET tokens = 0", (0, 0)),
+            ("DELETE FROM usage_contributions", (100, 1)),
+        ] {
+            connection.execute_batch(change).unwrap();
+            let current = refresh();
+            assert_eq!(current.daily_usage, initial.daily_usage);
+            assert_eq!(current.daily_cost, initial.daily_cost);
+            let actual: (u64, u64) = connection
+                .query_row(
+                    "SELECT tokens, pending FROM usage_contributions WHERE provider = 'claude'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(actual, expected, "{change}");
         }
     }
 
