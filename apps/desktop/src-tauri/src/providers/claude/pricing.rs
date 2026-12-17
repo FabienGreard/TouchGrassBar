@@ -176,21 +176,81 @@ impl BillableUsage<'_> {
     }
 }
 
+// Keep the exact rate bits so the daily aggregate can hash each distinct
+// rule once, even when the messages have different token counts.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum PriceRule {
+    Unavailable(&'static str),
+    Priced {
+        geo_modeled: bool,
+        speed_modeled: bool,
+        input: Option<u64>,
+        cache_write_5m: Option<u64>,
+        cache_write_1h: Option<u64>,
+        cache_read: Option<u64>,
+        output: Option<u64>,
+        web_search: Option<u64>,
+    },
+}
+
+impl PriceRule {
+    pub(super) fn fingerprint(&self) -> String {
+        match self {
+            Self::Unavailable(reason) => stable_fingerprint(&format!("unavailable:{reason}")),
+            Self::Priced {
+                geo_modeled,
+                speed_modeled,
+                input,
+                cache_write_5m,
+                cache_write_1h,
+                cache_read,
+                output,
+                web_search,
+            } => {
+                let rate = |value: &Option<u64>| {
+                    value.map_or_else(|| "unused".to_owned(), |bits| format!("{bits:016x}"))
+                };
+                // Preserve the stored fingerprint format, including the optional
+                // suffix for assumed standard speed.
+                stable_fingerprint(&format!(
+                    "priced:geo={}:input={}:cache-write-5m={}:cache-write-1h={}:cache-read={}:output={}:web-search={}{}",
+                    if *geo_modeled {
+                        "assumed-global"
+                    } else {
+                        "reported"
+                    },
+                    rate(input),
+                    rate(cache_write_5m),
+                    rate(cache_write_1h),
+                    rate(cache_read),
+                    rate(output),
+                    rate(web_search),
+                    if *speed_modeled {
+                        ";speed=assumed-standard"
+                    } else {
+                        ""
+                    },
+                ))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct PriceDecision {
     pub(super) cost_usd: Option<f64>,
     pub(super) modeled: bool,
     pub(super) priced_tokens: u64,
-    pub(super) rule_fingerprint: String,
+    pub(super) rule: PriceRule,
 }
 
 impl PriceDecision {
-    fn unavailable(reason: &str) -> Self {
+    fn unavailable(reason: &'static str) -> Self {
         Self {
             cost_usd: None,
             modeled: false,
             priced_tokens: 0,
-            rule_fingerprint: stable_fingerprint(&format!("unavailable:{reason}")),
+            rule: PriceRule::Unavailable(reason),
         }
     }
 }
@@ -328,47 +388,28 @@ impl PricingCatalog {
         if !cost_usd.is_finite() {
             return Err("non-finite-cost");
         }
-        let applicable_rate = |tokens: u64, rate: f64| {
-            (tokens > 0).then(|| format!("{:016x}", (rate * token_factor).to_bits()))
-        };
-        let mut rule = format!(
-            "priced:geo={}:input={}:cache-write-5m={}:cache-write-1h={}:cache-read={}:output={}:web-search={}",
-            if geo_modeled {
-                "assumed-global"
-            } else {
-                "reported"
-            },
-            applicable_rate(usage.input_tokens, entry.input_usd_per_million)
-                .unwrap_or_else(|| "unused".to_owned()),
-            applicable_rate(cache_write_5m, entry.cache_write_5m_usd_per_million)
-                .unwrap_or_else(|| "unused".to_owned()),
-            applicable_rate(cache_write_1h, entry.cache_write_1h_usd_per_million)
-                .unwrap_or_else(|| "unused".to_owned()),
-            applicable_rate(
+        let applicable_rate =
+            |tokens: u64, rate: f64| (tokens > 0).then_some((rate * token_factor).to_bits());
+        let rule = PriceRule::Priced {
+            geo_modeled,
+            speed_modeled,
+            input: applicable_rate(usage.input_tokens, entry.input_usd_per_million),
+            cache_write_5m: applicable_rate(cache_write_5m, entry.cache_write_5m_usd_per_million),
+            cache_write_1h: applicable_rate(cache_write_1h, entry.cache_write_1h_usd_per_million),
+            cache_read: applicable_rate(
                 usage.cache_read_input_tokens,
                 entry.cache_read_usd_per_million,
-            )
-            .unwrap_or_else(|| "unused".to_owned()),
-            applicable_rate(usage.output_tokens, entry.output_usd_per_million)
-                .unwrap_or_else(|| "unused".to_owned()),
-            if web_search_requests > 0 {
-                format!("{:016x}", self.web_search_usd_per_thousand.to_bits())
-            } else {
-                "unused".to_owned()
-            },
-        );
-        // Keep existing explicit-speed fingerprints stable. Only a newly
-        // assumed standard speed changes this message's pricing evidence.
-        if speed_modeled {
-            rule.push_str(";speed=assumed-standard");
-        }
-        let rule_fingerprint = stable_fingerprint(&rule);
+            ),
+            output: applicable_rate(usage.output_tokens, entry.output_usd_per_million),
+            web_search: (web_search_requests > 0)
+                .then_some(self.web_search_usd_per_thousand.to_bits()),
+        };
         let _ = usage.web_fetch_requests;
         Ok(PriceDecision {
             cost_usd: Some(cost_usd),
             modeled,
             priced_tokens: observed_tokens,
-            rule_fingerprint,
+            rule,
         })
     }
 }
@@ -683,7 +724,49 @@ mod tests {
     fn assert_cost(decision: PriceDecision, expected: f64) {
         let actual = decision.cost_usd.expect("priced usage");
         assert!((actual - expected).abs() < 1e-10, "{actual} != {expected}");
-        assert!(decision.rule_fingerprint.starts_with("fnv1a64:"));
+        assert!(decision.rule.fingerprint().starts_with("fnv1a64:"));
+    }
+
+    #[test]
+    fn retained_rules_keep_the_existing_fingerprints_when_token_counts_change() {
+        let catalog = catalog().unwrap();
+        let day = date("2026-12-17");
+        let counters = BillableUsage {
+            input_tokens: 10,
+            cache_creation_input_tokens: 20,
+            cache_creation_5m_input_tokens: Some(20),
+            cache_read_input_tokens: 30,
+            output_tokens: 40,
+            inference_geo: None,
+            speed: None,
+            ..usage()
+        };
+        let sonnet = "claude-sonnet-4-5-20250929";
+        let first = catalog.price_message(sonnet, day, counters);
+        let second = catalog.price_message(
+            sonnet,
+            day,
+            BillableUsage {
+                output_tokens: 20,
+                ..counters
+            },
+        );
+        assert_ne!(first.cost_usd, second.cost_usd);
+        assert_eq!(first.rule, second.rule);
+        // These are the persisted fingerprints from the v0.4.1 index.
+        assert_eq!(first.rule.fingerprint(), "fnv1a64:0a77818157c473b1");
+        for (model, expected) in [
+            ("claude-opus-5-5", "fnv1a64:9f79ecbd8367f0ed"),
+            ("claude-unknown-model", "fnv1a64:0186d3afb05ff025"),
+        ] {
+            assert_eq!(
+                catalog
+                    .price_message(model, day, counters)
+                    .rule
+                    .fingerprint(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -1037,7 +1120,7 @@ mod tests {
                 manifest.price_message("claude-haiku-5-5", date("2026-10-07"), over_boundary);
             assert_cost(decision.clone(), expected);
             assert_eq!(decision.priced_tokens, 300_001);
-            assert_ne!(decision.rule_fingerprint, boundary.rule_fingerprint);
+            assert_ne!(decision.rule.fingerprint(), boundary.rule.fingerprint());
         }
         assert!(
             manifest
@@ -1113,7 +1196,7 @@ mod tests {
         assert_cost(before.clone(), 0.2);
         assert_cost(after.clone(), 0.1);
         assert_eq!(before.priced_tokens, after.priced_tokens);
-        assert_ne!(before.rule_fingerprint, after.rule_fingerprint);
+        assert_ne!(before.rule.fingerprint(), after.rule.fingerprint());
 
         // A dated cache-only change must not reprice a request without a hit.
         assert_eq!(
@@ -1245,7 +1328,7 @@ mod tests {
             let decision = manifest.price_message(model, day, usage);
             assert_eq!(decision.cost_usd, None);
             assert_eq!(decision.priced_tokens, 0);
-            assert!(decision.rule_fingerprint.starts_with("fnv1a64:"));
+            assert!(decision.rule.fingerprint().starts_with("fnv1a64:"));
         }
     }
 
@@ -1335,7 +1418,7 @@ mod tests {
         assert_cost(assumed.clone(), 24.0);
         assert!(assumed.modeled);
         assert_eq!(assumed.priced_tokens, 2_000_000);
-        assert_ne!(assumed.rule_fingerprint, standard.rule_fingerprint);
+        assert_ne!(assumed.rule.fingerprint(), standard.rule.fingerprint());
     }
 
     #[test]

@@ -304,9 +304,17 @@ invalid. Different field, problem, and counter-state combinations remain
 separate within the existing scan, queue, and upload limits. Old reports remain
 valid without this field. No usage acceptance rule changes.
 
-The `error_diagnostic_replay_v2` marker makes existing failed files eligible for
-one more bounded scan, including on clients that already ran v1. Complete-file
-checkpoints and retained usage stay in place. Check the updated app version,
-the new rejection evidence, and daily token/cost invariants before concluding
-that the rollout is complete. Deploy the additive backend validator before
-shipping the app.
+The `error_diagnostic_replay_v2` marker enabled one more scan of failed files
+when the client added rejection evidence. For changes to that evidence, deploy
+the additive backend validator before shipping the app. Check the app version,
+rejection evidence, and daily token and cost totals after deployment.
+
+## Claude synthetic notices
+
+The `error_diagnostic_replay_v3` marker makes failed files eligible for one
+bounded retry with the updated notice checks. This includes clients that
+already ran v2. Complete files keep their checkpoints. The scanner preserves
+stored messages and resumes an interrupted retry at its saved offset.
+Coverage can improve when the scanner verifies a zero-usage notice. A
+different invalid record still causes a failure. No quota values, notice
+text, or new diagnostic fields enter the report.

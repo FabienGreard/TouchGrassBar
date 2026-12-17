@@ -5972,7 +5972,7 @@ type CopiesByDay = BTreeMap<Date, BTreeMap<String, CopiedWork>>;
 
 // Two MiB for sorted (fingerprint, rowid) pairs. If either bound is
 // exceeded, SQLite ranks all rows, with the same eligibility and tie rules.
-const MAX_WORK_FINGERPRINTS: usize = 131_072;
+const MAX_WORK_FINGERPRINTS: usize = 262_144;
 const MAX_WORK_CANDIDATES: usize = 4_096;
 
 fn duplicate_candidates(
@@ -6002,10 +6002,12 @@ fn duplicate_candidates(
         }
         let day = row.get_ref(1).map_err(|_| ())?.as_bytes().map_err(|_| ())?;
         let key = row.get_ref(2).map_err(|_| ())?.as_bytes().map_err(|_| ())?;
-        work.push((
-            hash.hash_one((day, key)),
-            row.get::<_, i64>(0).map_err(|_| ())?,
-        ));
+        // Truncate only the candidate fingerprint. Every duplicate still
+        // shares one fingerprint, and SQL verifies the original key.
+        let Ok(id) = u32::try_from(row.get::<_, i64>(0).map_err(|_| ())?) else {
+            return Ok(None);
+        };
+        work.push((hash.hash_one((day, key)) as u32, id));
     }
     work.sort_unstable_by_key(|item| item.0);
     let mut candidates = Vec::new();
@@ -6014,7 +6016,7 @@ fn duplicate_candidates(
             if candidates.len() + group.len() > MAX_WORK_CANDIDATES {
                 return Ok(None);
             }
-            candidates.extend(group.iter().map(|item| item.1));
+            candidates.extend(group.iter().map(|item| i64::from(item.1)));
         }
     }
     Ok(Some(candidates))
@@ -6116,9 +6118,34 @@ fn read_indexed_usage(
     let cutoff_modified_ns =
         i64::try_from(cutoff.midnight().assume_utc().unix_timestamp_nanos()).map_err(|_| ())?;
     let mut stored_pricing_bases = BTreeMap::<Date, Option<String>>::new();
-    let mut basis_statement = connection
-        .prepare(
-            "SELECT d.day,
+    // A broad read usually spans one catalog. Verify that first with a
+    // sequential scan, then look up only one eligible priced row per day.
+    // During repricing, retain the exact per-day check for mixed bases.
+    let uniform_basis = today - cutoff >= Duration::days(COST_DETAIL_RETENTION_DAYS - 1)
+        && connection
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM codex_usage_index_meta m WHERE m.key='pricing_basis'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM codex_usage_file_model_days d NOT INDEXED
+                        WHERE d.pricing_basis IS NOT m.value
+                          AND d.day BETWEEN ?1 AND ?2 AND d.complete=1 AND d.cost_usd IS NOT NULL
+                    )
+                )",
+                params![cutoff.to_string(), today.to_string()],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|_| ())?;
+    let basis_sql = if uniform_basis {
+        "SELECT s.day, (
+             SELECT d.pricing_basis FROM codex_usage_file_model_days d
+             JOIN codex_usage_files f ON f.path = d.path
+             WHERE d.day = s.day AND f.parser_version = ?1 AND f.accounting_ready = 1
+               AND f.usage_excluded = 0 AND d.complete = 1 AND d.cost_usd IS NOT NULL
+             LIMIT 1
+         ) FROM (SELECT DISTINCT day FROM codex_usage_file_days WHERE day BETWEEN ?2 AND ?3) s"
+    } else {
+        "SELECT d.day,
                     CASE WHEN COUNT(*) = COUNT(d.pricing_basis)
                                   AND COUNT(DISTINCT d.pricing_basis) = 1
                          THEN MIN(d.pricing_basis) END
@@ -6127,9 +6154,9 @@ fn read_indexed_usage(
              WHERE f.parser_version = ?1 AND f.accounting_ready = 1
                AND f.usage_excluded = 0 AND d.day >= ?2 AND d.day <= ?3
                AND d.complete = 1 AND d.cost_usd IS NOT NULL
-             GROUP BY d.day ORDER BY d.day",
-        )
-        .map_err(|_| ())?;
+             GROUP BY d.day ORDER BY d.day"
+    };
+    let mut basis_statement = connection.prepare(basis_sql).map_err(|_| ())?;
     for row in basis_statement
         .query_map(
             params![
@@ -6306,13 +6333,27 @@ fn read_indexed_usage(
         rows.keys().copied().collect()
     } else {
         let mut days = BTreeSet::new();
-        let mut accounts = connection
-            .prepare_cached(
-                "SELECT day FROM usage_contributions
-                 WHERE provider='codex' AND account=1 AND day BETWEEN ?1 AND ?2
-                 GROUP BY day HAVING COUNT(*) > 1",
+        // A provider/day range that spans the whole table gains nothing
+        // from a separate table lookup for every work key. Probe both
+        // endpoints via the covering key before choosing a sequential read.
+        let whole_table = connection
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM usage_contributions WHERE (provider, day) < ('codex', ?1))
+                    AND NOT EXISTS(SELECT 1 FROM usage_contributions WHERE (provider, day) > ('codex', ?2))",
+                params![cutoff.to_string(), today.to_string()],
+                |row| row.get::<_, bool>(0),
             )
             .map_err(|_| ())?;
+        let accounts_sql = if whole_table {
+            "SELECT day FROM usage_contributions NOT INDEXED
+             WHERE account=1 AND provider='codex' AND day BETWEEN ?1 AND ?2
+             GROUP BY day HAVING COUNT(*) > 1"
+        } else {
+            "SELECT day FROM usage_contributions
+             WHERE provider='codex' AND account=1 AND day BETWEEN ?1 AND ?2
+             GROUP BY day HAVING COUNT(*) > 1"
+        };
+        let mut accounts = connection.prepare_cached(accounts_sql).map_err(|_| ())?;
         for day in accounts
             .query_map(params![cutoff.to_string(), today.to_string()], |row| {
                 row.get::<_, String>(0)
@@ -9338,7 +9379,7 @@ mod tests {
         let today = parse_ranking_day("2026-08-06").unwrap();
         let yesterday = today.previous_day().unwrap();
         assert_eq!(
-            duplicate_candidates(&db, yesterday, today, 2).unwrap(),
+            duplicate_candidates(&db, yesterday, yesterday, 2).unwrap(),
             Some(vec![])
         );
         assert_eq!(
@@ -9359,11 +9400,23 @@ mod tests {
             [],
         )
         .unwrap();
-        let mut ids = duplicate_candidates(&db, yesterday, today, 10)
+        let mut ids = duplicate_candidates(&db, yesterday, yesterday, 10)
             .unwrap()
             .unwrap();
         ids.sort_unstable();
         assert_eq!(ids, [1, 3, 4]);
+        for rowid in [-1, i64::from(u32::MAX) + 1] {
+            db.execute(
+                "UPDATE codex_usage_file_work SET rowid=?1 WHERE path='a'",
+                [rowid],
+            )
+            .unwrap();
+            assert!(
+                duplicate_candidates(&db, yesterday, today, 10)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -9402,6 +9455,22 @@ mod tests {
             assert_eq!(files["c"].duplicated, 5);
             assert!(!files["c"].unattributed);
         };
+        check();
+        // A BLOB and TEXT can share every byte of the fingerprint input.
+        // SQL still distinguishes the original keys, so neither is a copy.
+        db.execute_batch(
+            "INSERT INTO codex_usage_file_work VALUES
+               ('a','2026-08-06','different',10),
+               ('b','2026-08-06',CAST('different' AS BLOB),10);",
+        )
+        .unwrap();
+        assert_eq!(
+            duplicate_candidates(&db, today, today, 10)
+                .unwrap()
+                .unwrap()
+                .len(),
+            10
+        );
         check();
         // More possible copies than the bound, all from excluded files.
         db.execute(
@@ -13584,6 +13653,105 @@ mod tests {
         };
         assert_ne!(repriced_cost, previous_cost);
         assert_eq!(repriced_basis.as_deref(), Some("test-price-basis-v2"));
+    }
+
+    #[test]
+    fn broad_pricing_reads_match_exact_daily_checks_during_repricing() {
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        let today = now.date();
+        fs::write(&fixture.rollout, root_rollout(100)).unwrap();
+        fs::write(fixture.root.join("sessions/other.jsonl"), root_rollout(40)).unwrap();
+        index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
+        let db = Connection::open(&fixture.database).unwrap();
+        let check = |priced: u64| {
+            let read = |length: i64| {
+                read_indexed_usage(
+                    &db,
+                    today - Duration::days(length - 1),
+                    today,
+                    UsageScanStatus::Complete,
+                    true,
+                    None,
+                    UsageRead::History(None),
+                )
+                .unwrap()
+            };
+            let exact = read(1);
+            assert_eq!(read(30), exact);
+            assert_eq!(read(60), exact);
+            assert_eq!(exact.daily[&today].priced_tokens, priced);
+        };
+        check(140);
+        db.execute(
+            "UPDATE codex_usage_file_model_days SET pricing_basis='other' WHERE observed_tokens=40",
+            [],
+        )
+        .unwrap();
+        check(0);
+        db.execute(
+            "UPDATE codex_usage_file_model_days SET pricing_basis=NULL WHERE observed_tokens=40",
+            [],
+        )
+        .unwrap();
+        check(0);
+        db.execute(
+            "UPDATE codex_usage_files SET usage_excluded=1 WHERE path IN (
+            SELECT path FROM codex_usage_file_model_days WHERE observed_tokens=40)",
+            [],
+        )
+        .unwrap();
+        check(100);
+        // Only the excluded file still has complete pricing evidence.
+        db.execute_batch(
+            "UPDATE codex_usage_file_model_days
+            SET pricing_basis=(SELECT value FROM codex_usage_index_meta WHERE key='pricing_basis'),
+                complete=(observed_tokens=40)",
+        )
+        .unwrap();
+        check(0);
+    }
+
+    #[test]
+    fn account_overlap_ignores_local_work_and_other_providers() {
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        fs::write(&fixture.rollout, root_rollout(100)).unwrap();
+        index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
+        let db = Connection::open(&fixture.database).unwrap();
+        let overlap = || {
+            read_indexed_usage(
+                &db,
+                now.date(),
+                now.date(),
+                UsageScanStatus::Complete,
+                true,
+                None,
+                UsageRead::History(None),
+            )
+            .unwrap()
+            .multiple_account_days
+        };
+        let add = |provider: &str, key: &str| {
+            db.execute(
+                "INSERT INTO usage_contributions (provider, day, key, tokens, account)
+                 VALUES (?1, ?2, ?3, 100, 1)",
+                params![provider, now.date().to_string(), key.repeat(64)],
+            )
+            .unwrap();
+        };
+        add("codex", "a");
+        assert!(overlap().is_empty());
+        add("codex", "b");
+        assert_eq!(overlap(), BTreeSet::from([now.date()]));
+        add("claude", "c");
+        assert_eq!(overlap(), BTreeSet::from([now.date()]));
+        db.execute(
+            "DELETE FROM usage_contributions WHERE key=?1",
+            ["b".repeat(64)],
+        )
+        .unwrap();
+        assert!(overlap().is_empty());
     }
 
     #[test]

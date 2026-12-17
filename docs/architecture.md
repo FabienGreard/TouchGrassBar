@@ -150,7 +150,9 @@ The usage chart defaults to Combined and Today. Today uses recorded hourly bucke
 
 Codex index version 12 stores independent response checkpoints and the dates of known response gaps. Parser version 28 replays older checkpoints. It counts each response once, including compaction, when a task resumes. It records accepted hourly and daily tokens in the same transaction. For pricing, the parser uses the model in the response record when available. It uses the turn model when the response omits the model. A verified Fast model with a published multiplier takes precedence. An unknown response model cannot borrow the turn model's price.
 
-The Codex scanner checks up to 131,072 pairs of UTC day and work key in memory. For each repeated fingerprint, SQLite compares the original keys of all matching rows. If the scanner exceeds this limit or finds more than 4,096 possible matches, SQLite checks the full date range. Each chart uses one database snapshot and one check for copied work across daily, model, and hourly totals.
+The Codex scanner uses up to 2 MiB for 262,144 pairs of a 32-bit fingerprint and a 32-bit row ID. The fingerprint covers the UTC day and work key. SQLite checks the original keys for each repeated fingerprint. A collision can only add candidates. SQLite checks the full date range if a row ID does not fit, the pair limit is exceeded, or there are more than 4,096 candidates. Each chart uses one database snapshot and one check for copied work across daily, model, and hourly totals.
+
+For reads of 30 days or more, Codex first checks that all complete priced rows in the range use the stored price catalog. If they do, one eligible priced row per day identifies the catalog for that day. Shorter reads and ranges with missing or mixed pricing evidence use the full daily check.
 
 The scanner can skip path resolution for an expired file only if it has no stored entry, no parent lookup is pending, and the session folders do not overlap.
 
@@ -233,12 +235,14 @@ than `output_tokens`. These fields are breakdowns. The scanner does not add them
 to the top-level counters. Non-null `fallback_credit`, mismatched iterations,
 and other output-token detail shapes make a record partial and unpriced.
 
-The scanner can ignore a synthetic API-error record in either reviewed shape:
-the earlier shape that carries no HTTP status, error details, or request
-identifier, and the later shape that carries an HTTP error status, non-empty
-error details, and a non-empty request identifier. Its wrapper, message,
-content, and zero counters must match the reviewed shape, and its extended usage
-fields must be null. A different API-error shape fails closed.
+The Claude scanner ignores only reviewed synthetic notices. These include
+plain notices, failed responses without a tool call, and HTTP errors. The
+message must contain one text block. All token, cache, and tool counters must
+be present and zero. If present, `fallback_credit` must be null. For an HTTP
+429 notice with two copies of the rate limit data, all six fields must agree.
+The scanner discards this metadata. It does not update the quota from a
+transcript. Unknown fields or inconsistent counters prevent the scanner from
+ignoring a notice.
 
 The scanner reads approved wrapper, model, token, modifier, and paid-tool
 metadata only. It resolves `supersedes` before it groups files by the salted
@@ -251,7 +255,9 @@ The Claude scanner parses records before it starts a write transaction. It
 writes up to 64 records per transaction and saves the file offset only after
 all batches for that pass succeed. A retry uses the same frame keys. Each
 refresh uses the same set of validated messages for daily totals and the
-most used model today.
+most used model today. The scan connection requests an 8 MiB SQLite page
+cache. It reads messages in message key order and calculates each distinct
+pricing rule fingerprint once per day. Each message keeps its own cost.
 
 `bun run debug:claude-usage` runs the same scanner with an isolated private index. It reports scan state, Today, 7-day, and 30-day totals, model-day token categories, price coverage, and catalog fingerprints. It does not report transcript paths, provider message or session identifiers, credentials, or content.
 

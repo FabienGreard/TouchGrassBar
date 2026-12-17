@@ -793,11 +793,21 @@ impl Visitor<'_> for DiscardedStringVisitor {
 struct ReviewedApiErrorEnvelope {
     #[serde(rename = "apiError")]
     api_error: Option<DiscardedString>,
+    #[serde(rename = "apiErrorParams")]
+    api_error_params: Option<NoticeObject<RateLimitParams>>,
+    #[serde(rename = "apiErrorType")]
+    api_error_type: Option<String>,
     #[serde(rename = "apiErrorCode")]
     api_error_code: Option<DiscardedString>,
     #[serde(rename = "apiErrorStatus")]
     api_error_status: Option<u16>,
     cwd: DiscardedString,
+    #[serde(rename = "madeBy")]
+    made_by: Option<DiscardedString>,
+    #[serde(rename = "dataFlowOn")]
+    data_flow_on: Option<bool>,
+    #[serde(rename = "failedResponseHadNoToolCall")]
+    failed_without_tool: Option<bool>,
     entrypoint: DiscardedString,
     error: Option<DiscardedString>,
     #[serde(rename = "errorDetails")]
@@ -808,13 +818,14 @@ struct ReviewedApiErrorEnvelope {
     is_api_error_message: bool,
     #[serde(rename = "isSidechain")]
     is_sidechain: bool,
+    #[serde(deserialize_with = "notice_object")]
     message: ReviewedApiErrorMessage,
     #[serde(rename = "parentUuid")]
     parent_uuid: DiscardedString,
-    #[serde(default, rename = "perTurnEffort")]
-    _per_turn_effort: (),
+    #[serde(rename = "perTurnEffort")]
+    per_turn_effort: Option<String>,
     #[serde(rename = "quotaLimits")]
-    quota_limits: Option<ReviewedQuotaNotice>,
+    quota_limits: Option<NoticeObject<ReviewedQuotaNotice>>,
     #[serde(rename = "requestId")]
     request_id: Option<DiscardedString>,
     #[serde(rename = "sessionId")]
@@ -831,6 +842,45 @@ struct ReviewedApiErrorEnvelope {
 
 impl ReviewedApiErrorEnvelope {
     fn is_reviewed(&self) -> bool {
+        [
+            self.cwd,
+            self.entrypoint,
+            self.git_branch,
+            self.parent_uuid,
+            self.session_id_camel,
+            self.timestamp,
+            self.user_type,
+            self.uuid,
+            self.version,
+        ]
+        .into_iter()
+        .all(DiscardedString::is_non_empty)
+            && !self.is_sidechain
+            && self.record_type == "assistant"
+            && self.metadata_is_reviewed()
+            && self.session_id.is_none_or(DiscardedString::is_non_empty)
+            && self.message.is_reviewed()
+    }
+
+    fn metadata_is_reviewed(&self) -> bool {
+        if self.failed_without_tool.is_some() {
+            return self.is_reviewed_failure();
+        }
+        if self.api_error_params.is_some()
+            || self.api_error_type.is_some()
+            || self.per_turn_effort.is_some()
+            || self
+                .quota_limits
+                .as_ref()
+                .is_some_and(|NoticeObject(q)| !q.is_original())
+        {
+            return false;
+        }
+        if (self.made_by.is_some() || self.data_flow_on.is_some())
+            && (!self.has_notice_origin() || self.is_api_error_message)
+        {
+            return false;
+        }
         // Legacy records carry both session fields. Keep their original
         // error metadata checks, including the complete HTTP error tuple.
         let legacy_error_metadata_is_reviewed =
@@ -844,7 +894,7 @@ impl ReviewedApiErrorEnvelope {
         // Current synthetic notices omit session_id. They can be a plain
         // notice, a sparse HTTP error, or an error with the three extra string
         // fields. Their message and all usage counters still must be zero.
-        let metadata_is_reviewed = if self.session_id.is_some() {
+        if self.session_id.is_some() {
             self.is_api_error_message
                 && self.error.is_some_and(DiscardedString::is_non_empty)
                 && self.api_error.is_none()
@@ -870,49 +920,163 @@ impl ReviewedApiErrorEnvelope {
                 && self.api_error.is_none()
                 && self.api_error_code.is_none()
                 && self.quota_limits.is_none()
-        };
-        [
-            self.cwd,
-            self.entrypoint,
-            self.git_branch,
-            self.parent_uuid,
-            self.session_id_camel,
-            self.timestamp,
-            self.user_type,
-            self.uuid,
-            self.version,
-        ]
-        .into_iter()
-        .all(DiscardedString::is_non_empty)
-            && !self.is_sidechain
-            && self.record_type == "assistant"
-            && metadata_is_reviewed
-            && self.session_id.is_none_or(DiscardedString::is_non_empty)
-            && self.message.is_reviewed()
+        }
+    }
+
+    fn has_notice_origin(&self) -> bool {
+        self.session_id.is_none()
+            && self.made_by.is_some_and(DiscardedString::is_non_empty)
+            && self.data_flow_on == Some(true)
+    }
+
+    fn is_reviewed_failure(&self) -> bool {
+        if self.failed_without_tool != Some(true)
+            || !self.is_api_error_message
+            || !matches!(self.per_turn_effort.as_deref(), Some("medium" | "high"))
+            || !self.error.is_some_and(DiscardedString::is_non_empty)
+            || self.api_error_code.is_some()
+            || self.error_details.is_some()
+        {
+            return false;
+        }
+        match (&self.api_error_params, &self.quota_limits) {
+            (None, None) => {
+                self.has_notice_origin()
+                    && self.api_error.is_none_or(DiscardedString::is_non_empty)
+                    && self.api_error_status.is_none()
+                    && self.api_error_type.is_none()
+                    && self.request_id.is_none()
+            }
+            (Some(NoticeObject(params)), Some(NoticeObject(quota))) => {
+                self.api_error_status == Some(429)
+                    && self.request_id.is_some_and(DiscardedString::is_non_empty)
+                    && self.api_error.is_some_and(DiscardedString::is_non_empty)
+                    && quota.matches(&params.rate_limit_info)
+                    && if self.has_notice_origin() {
+                        self.api_error_type.as_deref() == Some("rate_limit_error")
+                            && params
+                                .plan_limit_line
+                                .is_some_and(DiscardedString::is_non_empty)
+                            && quota.no_priority_offer()
+                    } else {
+                        self.session_id.is_some()
+                            && self.made_by.is_none()
+                            && self.data_flow_on.is_none()
+                            && self.api_error_type.is_none()
+                            && params.plan_limit_line.is_none()
+                            && quota.has_priority_offer()
+                    }
+            }
+            _ => false,
+        }
     }
 }
 
-// Only the observed quota-notice shape is accepted. These values describe a
-// zero-usage error, not billable usage, and never enter the usage index.
+// Serde also accepts positional arrays for structs. A reviewed JSON object
+// must use field names, so keep the typed field and duplicate-key checks.
+fn notice_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+}
+
+#[derive(Deserialize)]
+#[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
+struct NoticeObject<T>(#[serde(deserialize_with = "notice_object")] T);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RateLimitParams {
+    plan_limit_line: Option<DiscardedString>,
+    #[serde(deserialize_with = "notice_object")]
+    rate_limit_info: RateLimitInfo,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RateLimitInfo {
+    is_using_overage: bool,
+    overage_disabled_reason: String,
+    overage_status: String,
+    rate_limit_type: String,
+    resets_at: u64,
+    status: String,
+}
+
+// The nested rate limit repeats six quota fields. Compare them before
+// discarding the notice. Neither copy is usage or a source of quota data.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ReviewedQuotaNotice {
-    #[serde(rename = "isUsingOverage")]
-    _is_using_overage: bool,
-    #[serde(rename = "overageDisabledReason")]
-    _overage_disabled_reason: DiscardedString,
-    #[serde(rename = "overageStatus")]
-    _overage_status: DiscardedString,
-    #[serde(rename = "rateLimitType")]
-    _rate_limit_type: DiscardedString,
-    #[serde(rename = "resetsAt")]
-    _resets_at: u64,
-    #[serde(rename = "status")]
-    _status: DiscardedString,
-    #[serde(rename = "unifiedRateLimitFallbackAvailable")]
-    _unified_rate_limit_fallback_available: bool,
-    #[serde(rename = "upgradePaths")]
-    _upgrade_paths: [DiscardedString; 1],
+    is_using_overage: bool,
+    overage_disabled_reason: String,
+    overage_status: String,
+    rate_limit_type: String,
+    resets_at: u64,
+    status: String,
+    unified_rate_limit_fallback_available: bool,
+    upgrade_paths: UpgradePaths,
+    low_priority_offer: Option<DiscardedString>,
+    low_priority_retry_after_seconds: Option<u64>,
+    low_priority_max_wait_seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UpgradePaths {
+    One([DiscardedString; 1]),
+    Two([DiscardedString; 2]),
+}
+
+impl ReviewedQuotaNotice {
+    fn no_priority_offer(&self) -> bool {
+        self.low_priority_offer.is_none()
+            && self.low_priority_retry_after_seconds.is_none()
+            && self.low_priority_max_wait_seconds.is_none()
+    }
+
+    fn has_priority_offer(&self) -> bool {
+        self.low_priority_offer
+            .is_some_and(DiscardedString::is_non_empty)
+            && self.low_priority_retry_after_seconds.is_some()
+            && self.low_priority_max_wait_seconds.is_some()
+    }
+
+    fn is_original(&self) -> bool {
+        matches!(self.upgrade_paths, UpgradePaths::One([_])) && self.no_priority_offer()
+    }
+
+    fn matches(&self, rate: &RateLimitInfo) -> bool {
+        matches!(self.upgrade_paths, UpgradePaths::Two(paths) if paths.into_iter().all(DiscardedString::is_non_empty))
+            && !self.unified_rate_limit_fallback_available
+            && !self.is_using_overage
+            && self.is_using_overage == rate.is_using_overage
+            && !self.overage_disabled_reason.is_empty()
+            && !self.overage_status.is_empty()
+            && !self.rate_limit_type.is_empty()
+            && !self.status.is_empty()
+            && self.overage_disabled_reason == rate.overage_disabled_reason
+            && self.overage_status == rate.overage_status
+            && self.rate_limit_type == rate.rate_limit_type
+            && self.resets_at == rate.resets_at
+            && self.status == rate.status
+    }
 }
 
 #[derive(Deserialize)]
@@ -920,7 +1084,7 @@ struct ReviewedQuotaNotice {
 struct ReviewedApiErrorMessage {
     #[serde(rename = "container")]
     _container: (),
-    content: [ReviewedApiErrorTextBlock; 1],
+    content: [NoticeObject<ReviewedApiErrorTextBlock>; 1],
     #[serde(rename = "context_management")]
     _context_management: (),
     #[serde(rename = "diagnostics")]
@@ -934,6 +1098,7 @@ struct ReviewedApiErrorMessage {
     stop_sequence: String,
     #[serde(rename = "type")]
     message_type: String,
+    #[serde(deserialize_with = "notice_object")]
     usage: ReviewedApiErrorUsage,
 }
 
@@ -945,7 +1110,7 @@ impl ReviewedApiErrorMessage {
             && self.stop_reason == "stop_sequence"
             && self.stop_sequence.is_empty()
             && self.message_type == "message"
-            && self.content[0].is_reviewed()
+            && self.content[0].0.is_reviewed()
             && self.usage.is_zero()
     }
 }
@@ -967,6 +1132,10 @@ impl ReviewedApiErrorTextBlock {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReviewedApiErrorUsage {
+    // When present this field must be JSON null, never a credit amount.
+    #[serde(default, rename = "fallback_credit")]
+    _fallback_credit: (),
+    #[serde(deserialize_with = "notice_object")]
     cache_creation: ReviewedApiErrorCacheCreation,
     cache_creation_input_tokens: u64,
     cache_read_input_tokens: u64,
@@ -978,6 +1147,7 @@ struct ReviewedApiErrorUsage {
     output_tokens: u64,
     #[serde(rename = "output_tokens_details")]
     _output_tokens_details: (),
+    #[serde(deserialize_with = "notice_object")]
     server_tool_use: ReviewedApiErrorServerToolUse,
     #[serde(rename = "service_tier")]
     _service_tier: (),
@@ -1023,8 +1193,8 @@ impl ReviewedApiErrorServerToolUse {
 }
 
 fn is_reviewed_zero_usage_api_error(line: &[u8]) -> bool {
-    serde_json::from_slice::<ReviewedApiErrorEnvelope>(line)
-        .is_ok_and(|envelope| envelope.is_reviewed())
+    serde_json::from_slice::<NoticeObject<ReviewedApiErrorEnvelope>>(line)
+        .is_ok_and(|NoticeObject(envelope)| envelope.is_reviewed())
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1766,12 +1936,12 @@ impl StoredFileSummary {
     }
 }
 
-// Reread retained failures once to obtain the more specific diagnostic codes.
+// Recheck rejected notices once, even on clients that already ran v2.
 // This only resets failed file cursors, not valid messages or daily totals.
 fn prepare_error_diagnostic_replay(connection: &mut Connection) -> Result<(), ()> {
     let transaction = connection.transaction().map_err(|_| ())?;
     let inserted = transaction.execute(
-        "INSERT OR IGNORE INTO claude_usage_index_meta(key, value) VALUES('error_diagnostic_replay_v2', '1')", [],
+        "INSERT OR IGNORE INTO claude_usage_index_meta(key, value) VALUES('error_diagnostic_replay_v3', '1')", [],
     ).map_err(|_| ())?;
     if inserted > 0 {
         transaction.execute(
@@ -2312,7 +2482,7 @@ struct DailyAccumulator {
     priced_tokens: u64,
     cost_usd: f64,
     modeled: bool,
-    pricing_rule_fingerprints: BTreeSet<String>,
+    pricing_rules: BTreeSet<super::pricing::PriceRule>,
 }
 
 fn is_earlier_output_snapshot(earlier: &StoredMessage, later: &StoredMessage) -> bool {
@@ -2367,6 +2537,8 @@ fn load_active_provider_messages(
     cutoff: Date,
     today: Date,
 ) -> Result<Vec<StoredMessage>, ()> {
+    // The scan reads the full retained window. Keep frames in message
+    // order so SQLite only sorts ties, without sorting all rows on disk.
     let mut statement = connection
         .prepare(
             "SELECT message_key, day, observed_at, model, input_tokens,
@@ -2375,7 +2547,7 @@ fn load_active_provider_messages(
                     service_tier, inference_geo, speed, web_search_requests,
                     web_fetch_requests, code_execution_requests, has_unknown_paid_server_tool,
                     observed_tokens, complete, work_key
-             FROM claude_usage_messages AS message
+             FROM claude_usage_messages AS message INDEXED BY claude_usage_messages_by_message
              WHERE parser_version = ?1 AND day >= ?2 AND day <= ?3
                AND NOT EXISTS (
                  SELECT 1 FROM claude_usage_message_supersedes AS supersedes
@@ -2393,6 +2565,7 @@ fn load_active_provider_messages(
                 today.to_string()
             ],
             |row| {
+                let model: String = row.get(3)?;
                 Ok((
                     row.get::<_, String>(0)?,
                     StoredMessage {
@@ -2401,7 +2574,8 @@ fn load_active_provider_messages(
                             .map_err(|_| rusqlite::Error::InvalidQuery)?,
                         observed_at: OffsetDateTime::parse(&row.get::<_, String>(2)?, &Rfc3339)
                             .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                        model: row.get(3)?,
+                        details_retained: !model.is_empty(),
+                        model,
                         usage: ClaudeTokenUsage {
                             input: from_i64(row.get(4)?)
                                 .map_err(|_| rusqlite::Error::InvalidQuery)?,
@@ -2445,7 +2619,6 @@ fn load_active_provider_messages(
                         },
                         observed_tokens: from_i64(row.get(17)?)
                             .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                        details_retained: !row.get::<_, String>(3)?.is_empty(),
                         complete: row.get(18)?,
                         conflicting_copies: false,
                     },
@@ -2830,9 +3003,7 @@ fn refresh_daily_aggregates_with_catalog(
             && let Some(catalog) = pricing_catalog
         {
             let decision = price_stored_message(catalog, &message);
-            entry
-                .pricing_rule_fingerprints
-                .insert(decision.rule_fingerprint);
+            entry.pricing_rules.insert(decision.rule);
             if let Some(cost_usd) = decision.cost_usd {
                 entry.priced_tokens = entry
                     .priced_tokens
@@ -2887,13 +3058,15 @@ fn refresh_daily_aggregates_with_catalog(
     for (day, candidate) in daily {
         let observed_through = candidate.observed_through.ok_or(())?;
         let candidate_pricing_fingerprint = pricing_catalog.and_then(|_| {
-            (!candidate.pricing_rule_fingerprints.is_empty()).then(|| {
-                candidate
-                    .pricing_rule_fingerprints
+            (!candidate.pricing_rules.is_empty()).then(|| {
+                let mut fingerprints = candidate
+                    .pricing_rules
                     .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(",")
+                    .map(super::pricing::PriceRule::fingerprint)
+                    .collect::<Vec<_>>();
+                fingerprints.sort_unstable();
+                fingerprints.dedup();
+                fingerprints.join(",")
             })
         });
         let candidate_pricing_basis = pricing_catalog
@@ -3647,7 +3820,7 @@ pub(super) fn debug_usage_report(
         if let Some(decision) = decision {
             entry
                 .pricing_rule_fingerprints
-                .insert(decision.rule_fingerprint);
+                .insert(decision.rule.fingerprint());
             if let Some(cost_usd) = decision.cost_usd {
                 entry.priced_tokens = entry
                     .priced_tokens
@@ -3761,6 +3934,9 @@ fn index_local_usage_roots(
     ensure_index_schema(&mut connection, database_path)
         .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
         .ok()?;
+    // Use an 8 MiB page cache for repeated message and contribution lookups.
+    // The setting expires with this scan connection. SQLite can use its default.
+    let _ = connection.pragma_update(None, "cache_size", -8192);
     prepare_error_diagnostic_replay(&mut connection)
         .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
         .ok()?;
@@ -6110,6 +6286,234 @@ mod tests {
         record.to_string()
     }
 
+    fn zero_notice() -> serde_json::Value {
+        let mut notice: serde_json::Value =
+            serde_json::from_str(&api_error_transcript_line()).unwrap();
+        let fields = notice.as_object_mut().unwrap();
+        fields.remove("session_id");
+        fields.remove("error");
+        notice["isApiErrorMessage"] = false.into();
+        notice["madeBy"] = "PRIVATE-ORIGIN".into();
+        notice["dataFlowOn"] = true.into();
+        notice["message"]["usage"]["fallback_credit"] = serde_json::Value::Null;
+        notice
+    }
+
+    fn failed_notice() -> serde_json::Value {
+        let mut notice = zero_notice();
+        notice["error"] = "PRIVATE-ERROR".into();
+        notice["perTurnEffort"] = "medium".into();
+        notice["failedResponseHadNoToolCall"] = true.into();
+        notice["isApiErrorMessage"] = true.into();
+        notice
+    }
+
+    fn rate_limit_notice(low_priority: bool) -> serde_json::Value {
+        let mut notice = failed_notice();
+        notice["apiErrorStatus"] = 429.into();
+        notice["apiError"] = "PRIVATE-API-ERROR".into();
+        notice["requestId"] = "PRIVATE-REQUEST".into();
+        let rate = serde_json::json!({
+            "status":"PRIVATE-STATUS", "resetsAt":1234, "rateLimitType":"PRIVATE-TYPE",
+            "isUsingOverage":false, "overageStatus":"PRIVATE-OVERAGE",
+            "overageDisabledReason":"PRIVATE-REASON"
+        });
+        notice["apiErrorParams"] = serde_json::json!({"rate_limit_info":rate});
+        notice["quotaLimits"] = rate;
+        notice["quotaLimits"]["unifiedRateLimitFallbackAvailable"] = false.into();
+        notice["quotaLimits"]["upgradePaths"] = serde_json::json!(["PRIVATE-A", "PRIVATE-B"]);
+        if low_priority {
+            notice.as_object_mut().unwrap().remove("madeBy");
+            notice.as_object_mut().unwrap().remove("dataFlowOn");
+            notice["session_id"] = notice["sessionId"].clone();
+            notice["quotaLimits"]["lowPriorityOffer"] = "PRIVATE-OFFER".into();
+            notice["quotaLimits"]["lowPriorityRetryAfterSeconds"] = 12.into();
+            notice["quotaLimits"]["lowPriorityMaxWaitSeconds"] = 30.into();
+        } else {
+            notice["perTurnEffort"] = "high".into();
+            notice["apiErrorType"] = "rate_limit_error".into();
+            notice["apiErrorParams"]["plan_limit_line"] = "PRIVATE-PLAN".into();
+        }
+        notice
+    }
+
+    #[test]
+    fn zero_notices_require_reviewed_metadata_and_explicit_zero_counters() {
+        let mut other = failed_notice();
+        other["apiError"] = "PRIVATE-API-ERROR".into();
+        let parse = |v: &serde_json::Value| parse_transcript_line(v.to_string().as_bytes(), &SALT);
+        for notice in [
+            zero_notice(),
+            failed_notice(),
+            other,
+            rate_limit_notice(false),
+            rate_limit_notice(true),
+        ] {
+            assert_eq!(parse(&notice), TranscriptLineOutcome::Ignored);
+            for (field, value) in [
+                ("/message/usage/input_tokens", serde_json::json!(1)),
+                (
+                    "/message/usage/cache_read_input_tokens",
+                    serde_json::json!(null),
+                ),
+                (
+                    "/message/usage/cache_creation/ephemeral_1h_input_tokens",
+                    serde_json::json!(1),
+                ),
+                (
+                    "/message/usage/server_tool_use/web_search_requests",
+                    serde_json::json!(1),
+                ),
+                (
+                    "/message/usage/fallback_credit",
+                    serde_json::json!({"amount":1}),
+                ),
+                ("/message/stop_reason", serde_json::json!("tool_use")),
+            ] {
+                let mut bad = notice.clone();
+                *bad.pointer_mut(field).unwrap() = value;
+                assert!(
+                    matches!(parse(&bad), TranscriptLineOutcome::FrameOnly(_)),
+                    "{field}"
+                );
+            }
+            for field in ["supersedes", "aborted", "futureField"] {
+                let mut bad = notice.clone();
+                bad[field] = match field {
+                    "supersedes" => serde_json::json!(["previous"]),
+                    _ => true.into(),
+                };
+                assert!(
+                    matches!(parse(&bad), TranscriptLineOutcome::FrameOnly(_)),
+                    "{field}"
+                );
+            }
+            let mut bad = notice;
+            bad["message"]["usage"]["futureTokens"] = 1.into();
+            assert!(matches!(parse(&bad), TranscriptLineOutcome::FrameOnly(_)));
+        }
+        for (field, value) in [
+            ("/apiErrorStatus", 200.into()),
+            ("/apiErrorType", "future".into()),
+            ("/perTurnEffort", "future".into()),
+            ("/perTurnEffort", serde_json::json!({"high":null})),
+            (
+                "/apiErrorType",
+                serde_json::json!({"rate_limit_error":null}),
+            ),
+            (
+                "/apiErrorParams/rate_limit_info",
+                serde_json::json!([
+                    false,
+                    "PRIVATE-REASON",
+                    "PRIVATE-OVERAGE",
+                    "PRIVATE-TYPE",
+                    1234,
+                    "PRIVATE-STATUS"
+                ]),
+            ),
+            ("/message/usage/cache_creation", serde_json::json!([0, 0])),
+            ("/message/usage/server_tool_use", serde_json::json!([0, 0])),
+            ("/failedResponseHadNoToolCall", false.into()),
+            ("/apiErrorParams/rate_limit_info/resetsAt", 5678.into()),
+            (
+                "/quotaLimits/upgradePaths",
+                serde_json::json!(["a", "b", "c"]),
+            ),
+        ] {
+            let mut bad = rate_limit_notice(false);
+            *bad.pointer_mut(field).unwrap() = value;
+            assert!(
+                matches!(parse(&bad), TranscriptLineOutcome::FrameOnly(_)),
+                "{field}"
+            );
+        }
+        let mut bad = rate_limit_notice(true);
+        bad["quotaLimits"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lowPriorityOffer");
+        assert!(matches!(parse(&bad), TranscriptLineOutcome::FrameOnly(_)));
+        for field in [
+            "/quotaLimits",
+            "/apiErrorParams",
+            "/apiErrorParams/rate_limit_info",
+        ] {
+            let mut bad = rate_limit_notice(false);
+            bad.pointer_mut(field).unwrap()["futureCost"] = 1.into();
+            assert!(matches!(parse(&bad), TranscriptLineOutcome::FrameOnly(_)));
+        }
+    }
+
+    #[test]
+    fn zero_notice_replay_restores_a_failed_checkpoint_without_duplicating_usage() {
+        let fixture = FixtureRoot::new();
+        let config = fixture.config();
+        let valid = claude_code_2_1_258_transcript_line();
+        write_transcript(
+            &config.join("projects/example/main.jsonl"),
+            &[
+                valid.clone(),
+                zero_notice().to_string(),
+                failed_notice().to_string(),
+                rate_limit_notice(false).to_string(),
+                rate_limit_notice(true).to_string(),
+            ],
+        );
+        let scan =
+            || index_local_usage_at(&fixture.database(), &config, &fixture.probe(), now()).unwrap();
+        let first = scan();
+        let mut db = Connection::open(fixture.database()).unwrap();
+        // The previous parser kept a rejected notice's frame but no message.
+        let salt = load_or_create_dedupe_salt(&db).unwrap();
+        let mut unrecognized = zero_notice();
+        unrecognized["unrecognized"] = true.into();
+        let TranscriptLineOutcome::FrameOnly(frame) =
+            parse_transcript_line(unrecognized.to_string().as_bytes(), &salt)
+        else {
+            panic!("expected an unrecognized synthetic frame");
+        };
+        let transaction = db.transaction().unwrap();
+        store_frame(&transaction, &frame).unwrap();
+        transaction.commit().unwrap();
+        db.execute_batch(
+            "DELETE FROM claude_usage_index_meta WHERE key = 'error_diagnostic_replay_v3';
+           INSERT OR IGNORE INTO claude_usage_index_meta VALUES('error_diagnostic_replay_v2','1');
+           UPDATE claude_usage_files SET completion_state='error';
+           UPDATE claude_usage_daily SET coverage='partial';",
+        )
+        .unwrap();
+        let initial_revision = stored_daily_revision(&fixture.database(), now().date());
+        let interrupted = index_local_usage_with_budget(
+            &fixture.database(),
+            &config,
+            &fixture.probe(),
+            now(),
+            ScanBudget {
+                max_bytes: valid.len() as u64 + 1,
+                ..DEFAULT_SCAN_BUDGET
+            },
+        )
+        .unwrap();
+        assert_eq!(interrupted.scan_status, UsageScanStatus::Indexing);
+        let recovered = scan();
+        assert_eq!(recovered.scan_status, UsageScanStatus::Complete);
+        assert_eq!(
+            recovered.daily_usage[&now().date()].coverage,
+            UsageCoverage::Complete
+        );
+        assert_eq!(recovered.daily_usage[&now().date()].observed_tokens, 100);
+        assert_eq!(first.daily_cost, recovered.daily_cost);
+        assert_eq!(stored_message_count(&fixture.database()), 1);
+        assert_eq!(stored_frame_count(&fixture.database()), 2);
+        assert!(!scan().aggregate_changed);
+        assert_eq!(
+            stored_daily_revision(&fixture.database(), now().date()),
+            initial_revision + 1
+        );
+        assert_sqlite_artifacts_exclude(&fixture.database(), "PRIVATE-PLAN");
+    }
+
     #[test]
     fn late_september_zero_usage_errors_do_not_mark_the_scan_unavailable() {
         let fixture = FixtureRoot::new();
@@ -7582,11 +7986,11 @@ mod tests {
         let mut connection = Connection::open(fixture.database()).unwrap();
         connection
             .execute(
-                "DELETE FROM claude_usage_index_meta WHERE key = 'error_diagnostic_replay_v2'",
+                "DELETE FROM claude_usage_index_meta WHERE key = 'error_diagnostic_replay_v3'",
                 [],
             )
             .unwrap();
-        connection.execute("INSERT OR IGNORE INTO claude_usage_index_meta(key, value) VALUES('error_diagnostic_replay_v1', '1')", []).unwrap();
+        connection.execute("INSERT OR IGNORE INTO claude_usage_index_meta(key, value) VALUES('error_diagnostic_replay_v2', '1')", []).unwrap();
         let good_offset: i64 = connection
             .query_row(
                 "SELECT parsed_offset FROM claude_usage_files WHERE completion_state = 'complete'",
