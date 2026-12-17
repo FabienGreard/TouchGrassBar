@@ -6,8 +6,10 @@ import { useCopyText } from "@/components/use-copy-text";
 import { RecoveryInstructions } from "@/components/recovery-instructions";
 
 import { ProfileAccessSettings, type ProfileAccess } from "./connected-macs";
-import { ProfileEditor } from "./profile-editor";
+import { ProfileEditor, ProfileIdentity } from "./profile-editor";
 import { focusAndSelectRecoveryInput, maskRecoveryKeySuffix } from "./recovery-key-input";
+
+const profileCardClass = "border-sheet-row-border bg-sheet-row py-3.5 shadow-none";
 
 type SettingsProfile = {
   access?: ProfileAccess;
@@ -40,7 +42,6 @@ function ProfileSettings({
   revealingRecoveryKey?: boolean | undefined;
 }) {
   const pendingName = pendingDisplayName?.trim() || "Your Profile";
-  const pendingInitial = pendingName.slice(0, 1).toUpperCase();
   const recoveryInput = useRef<HTMLTextAreaElement>(null);
   const recoveryKeyVisible = recoveryKey !== null;
   const outdated = profile?.access?.macs?.some((mac) => mac.current && !mac.hasCurrentKey);
@@ -65,19 +66,21 @@ function ProfileSettings({
     <div className="grid gap-6" data-slot="profile-settings">
       {profile === null ? (
         profileProvisioning === "profile-pending" ? (
-          <ProfileCard
-            avatarLabel={pendingInitial}
-            data-profile-state="profile-pending"
-            displayName={
-              <strong className="mt-0.5 block truncate text-[13px]">{pendingName}</strong>
-            }
-            touchGrassId={
-              <strong className="mt-1 block font-mono text-[10px]">Profile Pending</strong>
-            }
-            touchGrassIdDescription="Assigned automatically when Profile services are available. Local provider utility remains available."
-          />
+          <ProfileCard className={profileCardClass} data-profile-state="profile-pending">
+            <div className="flex items-center gap-3">
+              <ProfileIdentity displayName={pendingName}>
+                <small className="mt-0.5 block text-[12px] leading-[18px] text-sheet-muted">
+                  TouchGrass ID · Profile Pending
+                </small>
+              </ProfileIdentity>
+            </div>
+            <p className="mt-3 mb-0 border-t border-sheet-row-border pt-3 text-[12px] leading-[18px] text-sheet-muted">
+              Assigned automatically when Profile services are available. Local provider utility
+              remains available.
+            </p>
+          </ProfileCard>
         ) : (
-          <ProfileCard data-profile-state="unavailable">
+          <ProfileCard className={profileCardClass} data-profile-state="unavailable">
             <strong className="block text-[13px] font-semibold">Profile unavailable</strong>
             <small className="mt-1 block text-[12px] leading-[18px] text-sheet-muted">
               Reopen Settings to check this Profile.
@@ -86,6 +89,7 @@ function ProfileSettings({
         )
       ) : (
         <ProfileEditor
+          className={profileCardClass}
           displayName={profile.displayName}
           key={profile.touchGrassId}
           onDisplayNameChange={onDisplayNameChange}

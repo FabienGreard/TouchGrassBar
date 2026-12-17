@@ -21,7 +21,7 @@ export function EditableAccountName({ label, onSave, disabled }: Props) {
         size="quiet"
         variant="ghost"
         disabled={disabled}
-        className="-mx-1 h-6 min-w-0 shrink cursor-text justify-start px-1 text-[13px] text-inherit disabled:opacity-100"
+        className="-mx-1 h-6 min-w-0 shrink cursor-text justify-start px-1 text-[13px] font-medium text-inherit disabled:opacity-100"
         onClick={() => setEditing(true)}
       >
         <span className="truncate">{label}</span>
@@ -34,7 +34,7 @@ export function EditableAccountName({ label, onSave, disabled }: Props) {
       aria-label="Account name"
       autoFocus
       autoComplete="off"
-      className="-mx-1 h-6 w-52 min-w-0 rounded px-1 text-[13px] font-semibold text-sheet-ink"
+      className="-mx-1 h-6 w-52 min-w-0 rounded px-1 text-[13px] font-medium text-sheet-ink"
       maxLength={32}
       defaultValue={label}
       onFocus={(event) => event.currentTarget.select()}

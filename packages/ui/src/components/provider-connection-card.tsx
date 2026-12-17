@@ -61,14 +61,19 @@ function ProviderConnectionCard({
       data-slot="provider-connection-card"
       {...props}
     >
-      <span className="grid size-11 place-items-center rounded-[11px] border border-sheet-line bg-white/75">
+      <span
+        className={cn(
+          "grid place-items-center rounded-[11px] border border-sheet-line bg-white/75",
+          controls ? "size-10" : "size-11",
+        )}
+      >
         <ProviderMark provider={provider} size="large" />
       </span>
       <div className="flex h-full min-w-0 flex-col justify-center">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             {controls ? (
-              <h2 className="m-0 text-[15px] font-semibold">{label}</h2>
+              <h2 className="m-0 text-[13px] font-medium">{label}</h2>
             ) : (
               <strong className="text-[13px]">{label}</strong>
             )}
@@ -82,7 +87,7 @@ function ProviderConnectionCard({
           <small
             className={cn(
               "mt-1.5 block w-full text-[10px] leading-4 text-sheet-muted",
-              controls && "text-[12px] leading-5",
+              controls && "mt-0.5 text-[12px] leading-[18px]",
             )}
           >
             {description}

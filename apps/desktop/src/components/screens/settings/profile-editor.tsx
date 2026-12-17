@@ -1,5 +1,5 @@
 import { Button, ProfileCard } from "@touchgrass/ui";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 import { DisplayNameInput } from "@/components/display-name-input";
 import { useCopyText } from "@/components/use-copy-text";
@@ -11,6 +11,24 @@ type ProfileEditorProps = {
   touchGrassId: string;
 };
 
+function ProfileIdentity({ displayName, children }: { displayName: string; children: ReactNode }) {
+  const initialLetter = displayName.trim().slice(0, 1).toUpperCase() || "?";
+  return (
+    <>
+      <span className="grid size-10 shrink-0 place-items-center rounded-full bg-action text-[13px] font-medium text-accent-foreground">
+        {initialLetter}
+      </span>
+      <div className="min-w-0 flex-1">
+        <strong className="block truncate text-[13px] font-medium">
+          <span className="sr-only">Display name </span>
+          {displayName}
+        </strong>
+        {children}
+      </div>
+    </>
+  );
+}
+
 function ProfileEditor(props: ProfileEditorProps) {
   const [editing, setEditing] = useState(false);
   const [draftDisplayName, setDraftDisplayName] = useState(props.displayName);
@@ -18,7 +36,6 @@ function ProfileEditor(props: ProfileEditorProps) {
   const [saving, setSaving] = useState(false);
   const { copyStatus, copyText } = useCopyText(props.touchGrassId);
   const visibleName = saving ? draftDisplayName.trim() : props.displayName;
-  const initialLetter = visibleName.trim().slice(0, 1).toUpperCase() || "?";
 
   function beginEditing() {
     setDraftDisplayName(props.displayName);
@@ -73,6 +90,7 @@ function ProfileEditor(props: ProfileEditorProps) {
             <small className="mb-1.5 block text-[13px] font-semibold">Display name</small>
             <DisplayNameInput
               aria-label="Display name"
+              className="text-[13px] font-medium"
               autoFocus
               disabled={saving}
               maxLength={40}
@@ -117,19 +135,12 @@ function ProfileEditor(props: ProfileEditorProps) {
   return (
     <ProfileCard className={props.className} data-profile-state={saving ? "saving" : "saved"}>
       <div className="flex items-center gap-3">
-        <span className="grid size-10 shrink-0 place-items-center rounded-full bg-action text-[15px] font-bold text-accent-foreground">
-          {initialLetter}
-        </span>
-        <div className="min-w-0 flex-1">
-          <strong className="block truncate text-[15px] font-semibold">
-            <span className="sr-only">Display name </span>
-            {visibleName}
-          </strong>
+        <ProfileIdentity displayName={visibleName}>
           <div className="mt-0.5 flex flex-wrap items-center gap-x-1 text-[12px] text-sheet-muted">
             <span>TouchGrass ID</span>
             <Button
               aria-label={`Copy TouchGrass ID ${props.touchGrassId}`}
-              className="max-w-full px-1 font-mono text-[12px] text-sheet-ink"
+              className="h-[18px] max-w-full px-1 font-mono text-[12px] font-normal text-sheet-ink"
               data-copy-status={copyStatus}
               onClick={() => void copyText()}
               size="quiet"
@@ -157,7 +168,7 @@ function ProfileEditor(props: ProfileEditorProps) {
                   : ""}
             </span>
           </div>
-        </div>
+        </ProfileIdentity>
         {props.onDisplayNameChange ? (
           <Button
             className="-mr-3"
@@ -175,5 +186,5 @@ function ProfileEditor(props: ProfileEditorProps) {
   );
 }
 
-export { ProfileEditor };
+export { ProfileEditor, ProfileIdentity };
 export type { ProfileEditorProps };

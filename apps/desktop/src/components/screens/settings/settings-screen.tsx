@@ -148,7 +148,7 @@ function SettingsScreen({
               {sectionLabels[section]}
             </h1>
             {section === "providers" ? (
-              <p className="mt-1 mb-0 text-[12px] leading-5 text-sheet-muted">
+              <p className="mt-1 mb-0 text-[12px] leading-[18px] text-sheet-muted">
                 Choose which providers count toward your usage and quota totals.
               </p>
             ) : null}
@@ -235,7 +235,7 @@ function SettingsScreen({
             </div>
           ) : null}
           {section === "providers" ? (
-            <div className="grid gap-4">
+            <div className="grid gap-6">
               {providers.map((provider) => (
                 <SettingsProviderCard
                   key={provider.provider}

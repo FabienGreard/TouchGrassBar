@@ -96,7 +96,7 @@ function AccountRow({
       aria-label={label}
     >
       <div className="flex min-w-0 items-center gap-2 text-[11px]">
-        <div className="flex min-w-0 font-semibold text-sheet-ink">
+        <div className="flex min-w-0 text-sheet-ink">
           <EditableAccountName
             disabled={busy || pendingName !== undefined}
             label={label}

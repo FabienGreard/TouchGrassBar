@@ -90,9 +90,9 @@ function ProfileAccessSettings({
           {access.macs ? (
             <ul className="m-0 grid list-none divide-y divide-sheet-line rounded-[12px] border border-sheet-row-border bg-sheet-row px-4">
               {access.macs.map((mac) => (
-                <li className="flex items-center justify-between gap-2 py-3" key={mac.generation}>
+                <li className="flex items-center justify-between gap-2 py-3.5" key={mac.generation}>
                   <span>
-                    <strong className="mb-1 block text-[13px] font-semibold">
+                    <strong className="mb-0.5 block text-[13px] font-medium">
                       Mac {mac.generation}
                       {mac.current ? " (This Mac)" : ""}
                     </strong>

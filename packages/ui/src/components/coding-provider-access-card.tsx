@@ -42,7 +42,7 @@ function CodingProviderAccessCard({
   state: CodingProviderAccessState;
 }) {
   const settings = enabled !== undefined;
-  const detailTitle = settings ? "block text-[12px]" : "block text-[10px]";
+  const detailTitle = settings ? "block text-[12px] font-medium" : "block text-[10px]";
   const detailText = settings
     ? "mt-1 block text-[11px] leading-4"
     : "mt-1 block text-[9px] leading-4";
@@ -97,7 +97,11 @@ function CodingProviderAccessCard({
     <ProviderConnectionCard
       action={checkAction}
       aria-label={settings ? label : undefined}
-      className={settings ? "gap-x-3 border-sheet-row-border bg-sheet-row px-4" : undefined}
+      className={
+        settings
+          ? "gap-x-3 border-sheet-row-border bg-sheet-row px-4 py-3.5 shadow-none"
+          : undefined
+      }
       controls={controls}
       data-coding-provider-access-state={state}
       data-provider-enabled={enabled}

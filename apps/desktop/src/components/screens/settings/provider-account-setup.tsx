@@ -105,7 +105,7 @@ export function ProviderAccountSetup({
           trigger.focus();
         }}
       >
-        <DialogTitle className="m-0 text-[15px] font-bold">
+        <DialogTitle className="m-0 text-[15px] font-semibold">
           {waiting ? `Waiting for ${tool}` : titles[step]}
         </DialogTitle>
         <DialogDescription className="mt-1 mb-4 text-[12px] leading-[18px] text-sheet-muted">
