@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 
-import type { SanitizedDesktopState } from "@touchgrass/contracts";
+import type { DoomerboardRowV1, SanitizedDesktopState } from "@touchgrass/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -1151,4 +1151,329 @@ test("Add Tokenmaxxer ignores a Profile change while Mine cancellation is pendin
     [],
   );
   expect(screen.getByRole("tab", { name: "Global" }).getAttribute("data-state")).toBe("active");
+});
+
+const selfRow = { displayName: "You", touchGrassId: "TG-7K4P9D", rank: 1 };
+
+async function renderSyncingPanel(native: DoomerboardPort) {
+  const browser = createBrowserSanitizedDesktopStateAdapter(
+    "current",
+    () => new Date(),
+    undefined,
+    "pending",
+  );
+  const initial = await browser.readSnapshot();
+  if (!initial.ok) throw new Error("Missing browser snapshot");
+  const snapshot = initial.value as SanitizedDesktopState;
+  const state = mutableStateDelivery(snapshot);
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <PanelScreen doomerboardPort={native} hasNativeRuntime stateDelivery={state.delivery} />
+    </QueryClientProvider>,
+  );
+  return { snapshot, state };
+}
+
+test.each(["server", "local"] as const)(
+  "a delayed refresh keeps the %s price and its original format until recovery",
+  async (source) => {
+    const native = doomerboardPort();
+    let price: number | null = source === "server" ? 663.65 : null;
+    let tokenScore = 1_200_000_000;
+    let delay: Promise<void> | undefined;
+    native.read = vi.fn(async () => {
+      await delay;
+      return {
+        ok: true as const,
+        value: {
+          contractVersion: 1,
+          status: "ready",
+          rows: [{ ...selfRow, tokenScore, apiEquivalentCostUsd: price }],
+        },
+      };
+    });
+    const { snapshot, state } = await renderSyncingPanel(native);
+    const today = snapshot.combinedUsage.today;
+    if (today.availability === "unavailable") throw new Error("Missing usage");
+    const total = { ...today, observedTokens: tokenScore, apiEquivalentCostUsd: 663.65 };
+    await act(async () =>
+      state.publish({
+        ...snapshot,
+        combinedUsage: { ...snapshot.combinedUsage, today: total },
+      }),
+    );
+    const card = within(await screen.findByRole("article"));
+    expect(await card.findByText("≈ $663.65")).toBeTruthy();
+    await waitFor(() => expect(native.read).toHaveBeenCalledTimes(18));
+    let finish!: () => void;
+    delay = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    tokenScore = 1_900_000_000;
+    price = null;
+    const refresh = vi.spyOn(state.delivery, "requestRefresh").mockImplementation(async () => {
+      native.changed();
+    });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open panel menu" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Refresh now" }));
+    await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+    await waitFor(() => expect(native.read).toHaveBeenCalledTimes(19));
+    expect(card.getByText("1.2B")).toBeTruthy();
+    expect(card.getByText("≈ $663.65")).toBeTruthy();
+    finish();
+    expect(await card.findByText("1.9B")).toBeTruthy();
+    expect(card.getByText("≈ $663.65")).toBeTruthy();
+    expect(card.getByLabelText("Estimated API-equivalent cost ≈ $663.65")).toBeTruthy();
+    tokenScore = 1_200_000_000;
+    await act(async () => native.changed());
+    expect(await card.findByText("1.2B")).toBeTruthy();
+    expect(card.getByText("≈ $663.65")).toBeTruthy();
+    price = 664.25;
+    await act(async () => native.changed());
+    expect(await card.findByText("≈ $664.25")).toBeTruthy();
+    expect(card.queryByText("≈ $663.65")).toBeNull();
+  },
+);
+
+test("partial public prices cannot displace a complete price before a new full price arrives", async () => {
+  const native = doomerboardPort();
+  let apiEquivalentCostUsd: number | null = 663.65;
+  let apiEquivalentCostCoveragePercent: number | null = null;
+  let tokenScore = 1_200_000_000;
+  native.read = vi.fn(async () => ({
+    ok: true as const,
+    value: {
+      contractVersion: 1,
+      status: "ready",
+      rows: [{ ...selfRow, tokenScore, apiEquivalentCostUsd, apiEquivalentCostCoveragePercent }],
+    },
+  }));
+  const { snapshot, state } = await renderSyncingPanel(native);
+  expect(await screen.findByText("≈ $663.65")).toBeTruthy();
+  await waitFor(() => expect(native.read).toHaveBeenCalledTimes(18));
+  apiEquivalentCostUsd = 90.47;
+  apiEquivalentCostCoveragePercent = 14.25;
+  tokenScore = 1_900_000_000;
+  await act(async () => native.changed());
+  const card = within(screen.getByRole("article"));
+  expect(await card.findByText("1.9B")).toBeTruthy();
+  expect(card.getByText("≈ $663.65")).toBeTruthy();
+  await act(async () => native.changed());
+  await waitFor(() => expect(native.read).toHaveBeenCalledTimes(20));
+  expect(card.getByText("≈ $663.65")).toBeTruthy();
+  const settled = { ...snapshot, sync: { ...snapshot.sync, status: "synced" as const } };
+  await act(async () => state.publish(settled));
+  expect(card.getByText("≈ $663.65")).toBeTruthy();
+  expect(card.queryByText(/90\.47|14%/)).toBeNull();
+  tokenScore = 14_800_000;
+  await act(async () => native.changed());
+  expect(await card.findByText("≈ $44.86")).toBeTruthy();
+  apiEquivalentCostCoveragePercent = 100;
+  apiEquivalentCostUsd = 45;
+  await act(async () => native.changed());
+  expect(await card.findByText("≈ $45.00")).toBeTruthy();
+});
+
+test("matching local and public daily prices replace a cached estimate even with unpriced days", async () => {
+  const native = doomerboardPort();
+  let row: DoomerboardRowV1 = {
+    ...selfRow,
+    tokenScore: 200,
+    apiEquivalentCostUsd: 52,
+    apiEquivalentCostCoveragePercent: 100,
+  };
+  native.read = vi.fn(async () => ({
+    ok: true as const,
+    value: { contractVersion: 1, status: "ready", rows: [row] },
+  }));
+  const { snapshot, state } = await renderSyncingPanel(native);
+  const today = snapshot.combinedUsage.today;
+  if (today.availability === "unavailable") throw new Error("Missing usage");
+  const card = within(await screen.findByRole("article"));
+  expect(await card.findByText("≈ $52.00")).toBeTruthy();
+  await waitFor(() => expect(native.read).toHaveBeenCalledTimes(18));
+  row = {
+    ...row,
+    tokenScore: 400,
+    apiEquivalentCostUsd: 75.14,
+    apiEquivalentCostCoveragePercent: 80,
+  };
+  const total = {
+    ...today,
+    observedTokens: 400,
+    apiEquivalentCostUsd: 75.14,
+    apiEquivalentCostQuality: "modeled" as const,
+    apiEquivalentCostCoveragePercent: 80,
+  };
+  await act(async () =>
+    state.publish({ ...snapshot, combinedUsage: { ...snapshot.combinedUsage, today: total } }),
+  );
+  await act(async () => native.changed());
+  expect(await card.findByText("≈ $75.14")).toBeTruthy();
+
+  // A later read can lose its price before either score changes.
+  row = {
+    ...row,
+    displayName: "Updated",
+    apiEquivalentCostUsd: null,
+    apiEquivalentCostCoveragePercent: null,
+  };
+  await act(async () => native.changed());
+  expect(await card.findByText("Updated")).toBeTruthy();
+  expect(card.getByText("≈ $75.14")).toBeTruthy();
+  await act(async () =>
+    state.publish({
+      ...snapshot,
+      combinedUsage: {
+        ...snapshot.combinedUsage,
+        today: { ...total, observedTokens: 500, apiEquivalentCostUsd: 82 },
+      },
+    }),
+  );
+  expect(card.getByText("≈ $75.14")).toBeTruthy();
+  row = {
+    ...row,
+    tokenScore: 500,
+    apiEquivalentCostUsd: 82,
+    apiEquivalentCostCoveragePercent: 100,
+  };
+  await act(async () => native.changed());
+  expect(await card.findByText("≈ $82.00")).toBeTruthy();
+});
+
+test("a partial estimate keeps the same format and never borrows another person's price", async () => {
+  const native = doomerboardPort();
+  let price: number | null = 8.26;
+  native.read = vi.fn(async () => ({
+    ok: true as const,
+    value: {
+      contractVersion: 1,
+      status: "ready",
+      rows: [
+        {
+          ...selfRow,
+          tokenScore: 14_800_000,
+          apiEquivalentCostUsd: price,
+          apiEquivalentCostCoveragePercent: price == null ? null : 14.25,
+        },
+        {
+          ...selfRow,
+          rank: 2,
+          touchGrassId: "TG-234567",
+          tokenScore: 14_800_000,
+          apiEquivalentCostUsd: price,
+          apiEquivalentCostCoveragePercent: price == null ? null : 99.96,
+        },
+      ],
+    },
+  }));
+  await renderSyncingPanel(native);
+  expect(await screen.findByText("≈ $44.86")).toBeTruthy();
+  expect(screen.getByText("≈ $8.26")).toBeTruthy();
+  await waitFor(() => expect(native.read).toHaveBeenCalledTimes(18));
+  price = null;
+  await act(async () => native.changed());
+  await waitFor(() => expect(native.read).toHaveBeenCalledTimes(19));
+  expect(screen.getByText("≈ $8.26")).toBeTruthy();
+});
+
+test("only the current profile can use an exact local price while sync is pending", async () => {
+  const native = doomerboardPort();
+  const row = { ...selfRow, tokenScore: 14_800_000 };
+  native.read = vi.fn(async () => ({
+    ok: true as const,
+    value: {
+      contractVersion: 1,
+      status: "ready",
+      rows: [row, { ...row, rank: 2, touchGrassId: "TG-234567" }],
+    },
+  }));
+  const { snapshot, state } = await renderSyncingPanel(native);
+  expect(await screen.findByText("≈ $44.86")).toBeTruthy();
+  await waitFor(() => expect(native.read).toHaveBeenCalledTimes(18));
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  vi.mocked(native.read).mockImplementationOnce(async () => {
+    await pending;
+    return {
+      ok: true,
+      value: {
+        contractVersion: 1,
+        status: "ready",
+        rows: [{ ...row, apiEquivalentCostUsd: 45 }],
+      },
+    };
+  });
+  await act(async () => native.changed());
+  await waitFor(() => expect(native.read).toHaveBeenCalledTimes(19));
+  const today = snapshot.combinedUsage.today;
+  if (today.availability === "unavailable") throw new Error("Missing usage");
+  const mismatch = { ...today, observedTokens: row.tokenScore - 1, apiEquivalentCostUsd: 99.99 };
+  await act(async () =>
+    state.publish({ ...snapshot, combinedUsage: { ...snapshot.combinedUsage, today: mismatch } }),
+  );
+  expect(screen.getByText("≈ $44.86")).toBeTruthy();
+  expect(screen.queryByText("≈ $99.99")).toBeNull();
+  await act(async () => state.publish(snapshot));
+  expect(screen.getByText("≈ $44.86")).toBeTruthy();
+  await act(async () =>
+    state.publish({
+      ...snapshot,
+      generatedAt: "2000-01-01T00:00:00.000Z",
+      usageHistory: null,
+      combinedUsage: {
+        ...snapshot.combinedUsage,
+        today: { ...today, apiEquivalentCostUsd: 99.99 },
+      },
+    }),
+  );
+  expect(screen.getByText("≈ $44.86")).toBeTruthy();
+  expect(screen.queryByText("≈ $99.99")).toBeNull();
+  await act(async () => state.publish(snapshot));
+  expect(screen.getByText("≈ $44.86")).toBeTruthy();
+  finish();
+  expect(await screen.findByText("≈ $45.00")).toBeTruthy();
+  expect(screen.queryByText("≈ $44.86")).toBeNull();
+});
+
+async function selectLeaderboard(option: "provider" | "period", value: string) {
+  fireEvent.pointerDown(screen.getByRole("button", { name: `Select Leaderboard ${option}` }), {
+    button: 0,
+    ctrlKey: false,
+    pointerType: "mouse",
+  });
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: value }));
+}
+
+test("the local estimate follows the leaderboard provider and period independently of the chart", async () => {
+  const native = doomerboardPort();
+  native.read = vi.fn(async (_profileKey, selection) => {
+    const score =
+      selection.scope === "claude"
+        ? selection.windowDays === 7
+          ? 8_000_000
+          : 2_000_000
+        : 14_800_000;
+    return {
+      ok: true as const,
+      value: {
+        contractVersion: 1,
+        status: "ready",
+        rows: [{ ...selfRow, tokenScore: score }],
+      },
+    };
+  });
+  await renderSyncingPanel(native);
+  expect(await screen.findByText("≈ $44.86")).toBeTruthy();
+  await selectLeaderboard("provider", "Claude");
+  expect(await screen.findByText("≈ $6.25")).toBeTruthy();
+  await selectLeaderboard("period", "7 days");
+  expect(await screen.findByText("≈ $24.50")).toBeTruthy();
+  await selectLeaderboard("provider", "Codex");
+  expect(within(screen.getByRole("article")).queryByText(/≈/)).toBeNull();
 });

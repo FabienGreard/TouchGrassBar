@@ -1,5 +1,6 @@
 import { usePanelWindowSize } from "@/components/panel/use-panel-window-size";
 import { invoke } from "@tauri-apps/api/core";
+import type { SanitizedDesktopState } from "@touchgrass/contracts";
 import { focusManager, type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
@@ -17,12 +18,15 @@ import {
   createDoomerboardQueryOptions,
   currentRankingDay,
   defaultDoomerboardQuery,
+  doomerboardPrice,
   doomerboardProfileAudienceFilter,
   doomerboardRankingDayKey,
   prefetchDoomerboardSelections,
   removeTokenmaxxerAndRefresh,
+  type CachedDoomerboard,
   type DoomerboardPort,
   type DoomerboardPortOutcome,
+  type DoomerboardPrice,
   type DoomerboardQuery,
 } from "@/native-state/doomerboard-query";
 import type { SanitizedDesktopStateDelivery } from "@/native-state/sanitized-desktop-state-delivery";
@@ -82,6 +86,99 @@ const apiEquivalentCost = new Intl.NumberFormat("en-US", {
   minimumFractionDigits: 2,
   style: "currency",
 });
+
+function matchingLocalPrice(
+  snapshot: SanitizedDesktopState,
+  selection: DoomerboardQuery,
+  rankingDay: string,
+  tokenScore: number,
+) {
+  const snapshotDay = snapshot.usageHistory?.today ?? snapshot.generatedAt.slice(0, 10);
+  if (snapshotDay !== rankingDay) return null;
+  const usage =
+    selection.scope === "combined"
+      ? snapshot.combinedUsage
+      : snapshot.providers.find(({ provider }) => provider === selection.scope)?.usage;
+  const period =
+    selection.windowDays === 1 ? "today" : selection.windowDays === 7 ? "sevenDays" : "thirtyDays";
+  const total = usage?.[period];
+  return total?.availability === "current" && total.observedTokens === tokenScore
+    ? doomerboardPrice(total)
+    : null;
+}
+
+// A combined read can still have a price for just one provider after the
+// sync status clears. A complete estimate wins over a temporary fraction.
+function leaderboardPrice(
+  remote: DoomerboardPrice | undefined,
+  last: DoomerboardPrice | undefined,
+) {
+  if (remote?.coverage === 100) return remote;
+  if (last?.coverage === 100) return last;
+  return remote ?? last;
+}
+
+function useDoomerboardRows({
+  board,
+  priceKey,
+  profileKey,
+  rankingDay,
+  selection,
+  snapshot,
+}: {
+  board: CachedDoomerboard | undefined;
+  priceKey: string;
+  profileKey: string | null;
+  rankingDay: string;
+  selection: DoomerboardQuery;
+  snapshot: SanitizedDesktopState | null;
+}) {
+  const [lastLocal, setLastLocal] = useState<{ key: string; price: DoomerboardPrice } | null>(null);
+  const ownRow =
+    board?.status === "ready"
+      ? board.rows.find((row) => row.touchGrassId === profileKey)
+      : undefined;
+  const remote = ownRow && doomerboardPrice(ownRow);
+  const needsLocalPrice = ownRow !== undefined && remote?.coverage !== 100;
+  const local =
+    needsLocalPrice && snapshot
+      ? matchingLocalPrice(snapshot, selection, rankingDay, ownRow.tokenScore)
+      : null;
+  const previousLocal = lastLocal?.key === priceKey ? lastLocal.price : undefined;
+  const previousPublic = ownRow && board?.previousPrices?.[ownRow.touchGrassId];
+  const previous = previousLocal ?? previousPublic;
+
+  // A window can include days without price data. When both sources agree
+  // on the score and amount, that price also replaces the old fallback.
+  const agree = remote && local && Math.round(remote.usd * 1e6) === Math.round(local.usd * 1e6);
+  const current = local?.coverage === 100 ? local : agree ? remote : undefined;
+  const ownPrice = current ?? leaderboardPrice(remote, previous) ?? local;
+  const remember = current ?? (!remote && previous?.coverage !== 100 ? local : undefined);
+  if (!needsLocalPrice && lastLocal !== null) {
+    setLastLocal(null);
+  } else if (
+    remember &&
+    (remember.usd !== previousLocal?.usd || remember.coverage !== previousLocal.coverage)
+  ) {
+    setLastLocal({ key: priceKey, price: remember });
+  }
+  if (board?.status !== "ready") return undefined;
+  return board.rows.map((row) => {
+    const presentedRow: NonNullable<PanelViewProps["doomerboardRows"]>[number] = {
+      displayName: row.displayName,
+      rank: row.rank,
+      tokenScore: compactTokenScore.format(row.tokenScore),
+      touchGrassId: `#${row.touchGrassId}`,
+    };
+    const isSelf = profileKey === row.touchGrassId;
+    if (isSelf) presentedRow.note = "YOU";
+    const price = isSelf
+      ? ownPrice
+      : leaderboardPrice(doomerboardPrice(row), board.previousPrices?.[row.touchGrassId]);
+    if (price) presentedRow.apiEquivalentCost = `≈ ${apiEquivalentCost.format(price.usd)}`;
+    return presentedRow;
+  });
+}
 
 function retainAsyncSubscription(start: () => Promise<DoomerboardPortOutcome<() => void>>) {
   let disposed = false;
@@ -274,13 +371,14 @@ function PanelScreen({
       setAddTokenmaxxerOpen(false);
     });
   }, [addTokenmaxxerRequests, stateDelivery]);
+  const boardOptions = createDoomerboardQueryOptions({
+    native: doomerboard,
+    profileKey: profileKey ?? "profile-unavailable",
+    rankingDay,
+    selection: doomerboardSelection,
+  });
   const doomerboardView = useQuery({
-    ...createDoomerboardQueryOptions({
-      native: doomerboard,
-      profileKey: profileKey ?? "profile-unavailable",
-      rankingDay,
-      selection: doomerboardSelection,
-    }),
+    ...boardOptions,
     enabled: hasNativeRuntime && profileKey !== null,
   });
   useDoomerboardCache({
@@ -363,27 +461,14 @@ function PanelScreen({
       : null;
   const currentProfile =
     presentation.currentProfile === undefined ? nativeProfile : presentation.currentProfile;
-  const nativeDoomerboardRows =
-    doomerboardView.data?.status === "ready"
-      ? doomerboardView.data.rows.map((row) => {
-          const presentedRow: NonNullable<PanelViewProps["doomerboardRows"]>[number] = {
-            displayName: row.displayName,
-            rank: row.rank,
-            tokenScore: compactTokenScore.format(row.tokenScore),
-            touchGrassId: `#${row.touchGrassId}`,
-          };
-          if (row.apiEquivalentCostUsd !== null && row.apiEquivalentCostUsd !== undefined) {
-            presentedRow.apiEquivalentCost = `≈ ${apiEquivalentCost.format(row.apiEquivalentCostUsd)}`;
-          }
-          if (
-            deliveryView.snapshot?.profile?.status === "ready" &&
-            deliveryView.snapshot.profile.touchGrassId === row.touchGrassId
-          ) {
-            presentedRow.note = "YOU";
-          }
-          return presentedRow;
-        })
-      : undefined;
+  const nativeDoomerboardRows = useDoomerboardRows({
+    board: doomerboardView.data,
+    priceKey: JSON.stringify(boardOptions.queryKey),
+    profileKey,
+    rankingDay,
+    selection: doomerboardSelection,
+    snapshot: deliveryView.snapshot,
+  });
   const updateActionsAvailable = hasNativeRuntime || presentation.updateState !== undefined;
   const updateState = presentation.updateState ?? updateView.state;
   const runUpdateAction = (action: () => Promise<boolean>) => {

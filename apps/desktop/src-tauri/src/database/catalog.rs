@@ -1,6 +1,6 @@
 use crate::{lifecycle, providers, sanitized, updater};
 
-pub(super) const DATABASE_FORMAT_VERSION: i64 = 10;
+pub(super) const DATABASE_FORMAT_VERSION: i64 = 11;
 pub(super) const COORDINATOR_SCHEMA_MODULE: &str = "database-coordinator";
 pub(super) const COORDINATOR_SCHEMA_VERSION: i64 = 1;
 
@@ -31,12 +31,14 @@ pub(super) const MODULES: &[(&str, i64)] = &[
 pub(super) const TABLES: &[&str] = &[
     "claude_usage_daily",
     "claude_usage_files",
+    "claude_usage_frame_sources",
     "claude_usage_frames",
     "claude_usage_index_meta",
     "claude_usage_message_supersedes",
     "claude_usage_messages",
     "codex_account_usage_days",
     "codex_account_usage_meta",
+    "codex_usage_account_sources",
     "codex_usage_fast_turns",
     "codex_usage_file_days",
     "codex_usage_file_model_days",
@@ -82,6 +84,8 @@ pub(super) const INDEXES: &[&str] = &[
 pub(super) const VIEWS: &[&str] = &["touchgrassbar_update_state"];
 
 pub(super) const STRICT_TABLES: &[&str] = &[
+    "claude_usage_frame_sources",
+    "codex_usage_account_sources",
     "provider_accounts",
     "usage_contributions",
     "usage_sync_correction_lineage",
@@ -99,6 +103,15 @@ pub(super) const STRICT_TABLES: &[&str] = &[
 // v0.0.3 through v0.0.9. Case and whitespace do not affect a definition. Any
 // other SQL is a new database shape and needs an explicit migration contract.
 pub(super) const KNOWN_OBJECT_DEFINITIONS: &[&str] = &[
+    concat!(
+        "createtableclaude_usage_frame_sources(frame_keytextnotnull,pathtextnotnull,",
+        "primarykey(frame_key,path),foreignkey(frame_key)",
+        "referencesclaude_usage_frames(frame_key)ondeletecascade)strict"
+    ),
+    concat!(
+        "createtablecodex_usage_account_sources(slotintegernotnull,daytextnotnull,",
+        "keytextnotnull,primarykey(slot,day,key))strict"
+    ),
     concat!(
         "createtablecodex_usage_file_work(pathtextnotnull,daytextnotnull,",
         "keytextnotnull,tokensintegernotnull,primarykey(path,day,key),",
@@ -705,6 +718,8 @@ pub(super) const KNOWN_OBJECT_DEFINITIONS: &[&str] = &[
 ];
 
 pub(super) const PRIMARY_KEYS: &[(&str, &[&str])] = &[
+    ("claude_usage_frame_sources", &["frame_key", "path"]),
+    ("codex_usage_account_sources", &["slot", "day", "key"]),
     ("usage_contributions", &["provider", "day", "key"]),
     ("codex_usage_file_work", &["path", "day", "key"]),
     (
@@ -905,6 +920,13 @@ pub(super) const COLUMN_DEFAULTS: &[(&str, &str, &str)] = &[
 ];
 
 pub(super) const FOREIGN_KEYS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "claude_usage_frame_sources",
+        "frame_key",
+        "claude_usage_frames",
+        "frame_key",
+        "CASCADE",
+    ),
     (
         "codex_usage_file_work",
         "path",
@@ -1294,6 +1316,8 @@ pub(super) const TABLE_CHECKS: &[(&str, &[&str])] = &[
 ];
 
 pub(super) const TABLE_COLUMNS: &[(&str, &[&str])] = &[
+    ("claude_usage_frame_sources", &["frame_key", "path"]),
+    ("codex_usage_account_sources", &["slot", "day", "key"]),
     (
         "usage_contributions",
         &["provider", "day", "key", "tokens", "account", "pending"],

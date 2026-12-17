@@ -79,7 +79,7 @@ A summary of Observed Usage for one Coding Provider, one Tokenmaxxer, and one Ra
 _Avoid_: Raw usage, usage log
 
 **Usage Contribution**:
-A private token count for one piece of work or one account total. Its key lets Macs identify copies within one Profile, Coding Provider and Ranking Day. A higher count replaces a lower count for the same key. An explicit Claude replacement retires the old message key.
+A private token count for one piece of work or one account total. Its key lets Macs identify copies within one Profile, Coding Provider and Ranking Day. A higher count replaces a lower count for the same key. An explicit Claude replacement retires the old message key. A proven duplicate of a Codex response retires the legacy work key. A later upload cannot restore a retired key.
 _Avoid_: Raw activity, quota, public score
 
 **Usage Snapshot**:

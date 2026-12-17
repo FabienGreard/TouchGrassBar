@@ -174,7 +174,7 @@ pub(super) fn inspect_registered_modules(connection: &Connection) -> Result<(), 
         "codex_usage_file_days",
     ];
     let codex_table_count = count_tables(connection, &codex_tables)?;
-    if !matches!(codex_version, 0 | 2 | 3 | 6 | 7 | 8 | 9 | 10 | 11 | 12)
+    if !matches!(codex_version, 0 | 2 | 3 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13)
         || (codex_version == 0 && codex_table_count != 0)
         || (codex_version >= 2 && codex_table_count != codex_tables.len())
     {
@@ -197,7 +197,7 @@ pub(super) fn inspect_registered_modules(connection: &Connection) -> Result<(), 
         "claude_usage_daily",
     ];
     let claude_table_count = count_tables(connection, &claude_tables)?;
-    if !matches!(claude_version, 0 | 3 | 4 | 7 | 8)
+    if !matches!(claude_version, 0 | 3 | 4 | 7 | 8 | 9)
         || (claude_version == 0 && claude_table_count != 0)
         || (claude_version >= 3 && claude_table_count != claude_tables.len())
     {
@@ -567,6 +567,12 @@ fn inspect_known_object_definitions(
             ("index", "codex_usage_unpriced_model_days"),
         ]);
     }
+    if versions.codex >= 13 {
+        expected_objects.push(("table", "codex_usage_account_sources"));
+    }
+    if versions.claude >= 9 {
+        expected_objects.push(("table", "claude_usage_frame_sources"));
+    }
     if versions.codex >= 12 {
         expected_objects.push(("table", "codex_usage_file_work"));
     }
@@ -672,12 +678,12 @@ fn inspect_known_object_definitions(
             },
             ("table", "codex_account_usage_days") => match versions.codex {
                 2 | 3 | 6 | 7 => !definition.contains("observed_attextnotnull"),
-                8..=12 => definition.contains("observed_attextnotnull"),
+                8..=13 => definition.contains("observed_attextnotnull"),
                 _ => false,
             },
             ("table", "codex_account_usage_meta") => match versions.codex {
                 2 | 3 | 6 | 7 => definition.contains("observed_attextnotnull"),
-                8..=12 => definition.contains("refreshed_attextnotnull"),
+                8..=13 => definition.contains("refreshed_attextnotnull"),
                 _ => false,
             },
             ("table", "touchgrassbar_update_state") => match versions.update {

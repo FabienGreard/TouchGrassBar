@@ -5,6 +5,7 @@ import { diagnosticReportValidator } from "./model/diagnosticValues";
 
 import {
   apiEquivalentCostValidator as apiEquivalentCost,
+  apiEquivalentCostValueValidator,
   correctionReasonValidator as correctionReason,
   coverageValidator as coverage,
   evidenceBasisValidator as evidenceBasis,
@@ -137,6 +138,7 @@ export default defineSchema({
     revision: v.number(),
     observedTokens: v.number(),
     apiEquivalentCost,
+    retainedApiEquivalentCost: v.optional(apiEquivalentCostValueValidator),
     coverage,
     evidenceBasis,
     correctionReason: v.union(correctionReason, v.null()),

@@ -877,6 +877,59 @@ fn combined_basis(totals: &[AvailableTotal<'_>]) -> Option<String> {
     (!bases.is_empty()).then(|| bases.into_iter().collect::<Vec<_>>().join(" + "))
 }
 
+/// Use the same priced UTC days and integer micros as the leaderboard. Keep
+/// the cached estimate if a scan has not supplied matching daily totals yet.
+pub(crate) fn align_window_price<'a>(
+    window: &mut UsageTotal,
+    days: impl Iterator<Item = &'a UsageTotal>,
+) {
+    let (UsageTotal::Current {
+        observed_tokens,
+        api_equivalent_cost_usd,
+        api_equivalent_cost_basis,
+        api_equivalent_cost_quality,
+        api_equivalent_cost_coverage_percent,
+        ..
+    }
+    | UsageTotal::Stale {
+        observed_tokens,
+        api_equivalent_cost_usd,
+        api_equivalent_cost_basis,
+        api_equivalent_cost_quality,
+        api_equivalent_cost_coverage_percent,
+        ..
+    }) = window
+    else {
+        return;
+    };
+    let mut parts = days
+        .filter_map(available_total)
+        .filter(|day| day.observed_tokens > 0)
+        .collect::<Vec<_>>();
+    if parts
+        .iter()
+        .try_fold(0u64, |sum, day| sum.checked_add(day.observed_tokens))
+        != Some(*observed_tokens)
+    {
+        return;
+    }
+    // A modeled daily rate is valid for its own day. Do not apply it to
+    // an unpriced day elsewhere in the window.
+    for day in &mut parts {
+        day.api_equivalent_cost_usd = day
+            .api_equivalent_cost_usd
+            .map(|usd| (usd * 1_000_000.0).round());
+    }
+    if let Some(price) = combined_cost(&parts)
+        && let Some(basis) = combined_basis(&parts).filter(|basis| basis.len() <= 256)
+    {
+        *api_equivalent_cost_usd = Some(price.usd / 1_000_000.0);
+        *api_equivalent_cost_basis = Some(basis);
+        *api_equivalent_cost_quality = Some(price.quality);
+        *api_equivalent_cost_coverage_percent = price.coverage_percent;
+    }
+}
+
 pub(crate) fn combine_total(totals: &[&UsageTotal]) -> UsageTotal {
     if totals.len() == 1 {
         return totals[0].clone();

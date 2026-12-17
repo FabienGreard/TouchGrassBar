@@ -530,6 +530,21 @@ impl PendingUsageBatch {
         self.contributions.is_some()
     }
 
+    pub(crate) fn contributions_ahead_of_snapshot(
+        &self,
+        connection: &Connection,
+        now: OffsetDateTime,
+    ) -> Result<bool, UsageSyncError> {
+        let Some(changes) = &self.contributions else {
+            return Ok(false);
+        };
+        changes.ahead_of_snapshot(
+            connection,
+            self.active_mac_generation,
+            &now.to_offset(UtcOffset::UTC).date().to_string(),
+        )
+    }
+
     pub(crate) fn requires_usage_mutation(&self) -> bool {
         self.has_usage_snapshots()
             || self.profile_backfill_anchor.is_some()
@@ -5307,6 +5322,59 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn synced_codex_work_can_retire_without_retiring_zero_account_usage() {
+        let mut connection = connection();
+        crate::providers::contributions::install_schema(&connection).unwrap();
+        let tx = connection.transaction().unwrap();
+        activate_generation(&tx, 2).unwrap();
+        let yesterday = now() - Duration::days(1);
+        capture_generation_baselines(
+            &tx,
+            2,
+            &crate::sanitized::unavailable_state(1),
+            yesterday,
+            yesterday,
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO usage_contributions(provider, day, key, tokens, account)
+             VALUES ('codex', '2026-08-08', ?1, 0, 0), ('codex', '2026-08-08', ?2, 0, 1)",
+            params!["b".repeat(64), "a".repeat(64)],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let next = |conn: &Connection| {
+            load_next_pending_usage_batch(conn, 2, now(), &enabled_providers()).unwrap()
+        };
+        let mut pending = next(&connection).unwrap();
+        pending.scope_to_profile("TG-ABC234");
+        let body = serde_json::to_value(
+            pending
+                .mutation_args(INSTALLATION_CREDENTIAL, now())
+                .unwrap(),
+        )
+        .unwrap();
+        let changes = &body["contributions"];
+        assert_eq!(changes["provider"], "codex");
+        assert_eq!(changes["rankingDay"], "2026-08-08");
+        assert!(changes.get("completedTotal").is_none());
+        let entries = changes["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["account"], false);
+        assert_eq!(entries[0]["tokens"], 0);
+        assert_eq!(entries[0]["superseded"], true);
+        assert_ne!(entries[0]["key"], "b".repeat(64));
+        assert_eq!(entries[1]["account"], true);
+        assert!(entries[1].get("superseded").is_none());
+
+        let tx = connection.transaction().unwrap();
+        apply_usage_acknowledgements(&tx, &pending, &[]).unwrap();
+        tx.commit().unwrap();
+        assert!(next(&connection).is_none());
     }
 
     #[test]

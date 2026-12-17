@@ -1,14 +1,19 @@
 //! Claude daily totals, model counts, and hourly chart detail from the local index.
 use super::super::{current_pricing_basis, pricing};
 use super::{
-    ScanSummary, StoredMessage, TOKEN_HISTORY_RETENTION_DAYS, load_active_provider_messages,
+    COST_DETAIL_RETENTION_DAYS, LocalUsageObservation, ScanSummary, StoredMessage,
+    TOKEN_HISTORY_RETENTION_DAYS, accumulate_message, chart_root_key, load_provider_messages,
     price_stored_message, provider_usage_evidence, read_indexed_daily,
 };
-use crate::daily_usage_aggregate::calculate_daily_usage_aggregates;
-use crate::providers::{
-    CodingProvider, ProviderCorrection, normalized_model_display_name, select_top_model_usage,
+use crate::daily_usage_aggregate::{
+    DailyCostEvidence, DailyUsageEvidence, calculate_daily_usage_aggregates,
+    calculate_usage_periods,
 };
-use crate::sanitized::{TopModelUsage, UsageTotal};
+use crate::providers::{
+    CodingProvider, ProviderCorrection, accounts, normalized_model_display_name,
+    select_top_model_usage,
+};
+use crate::sanitized::{TopModelUsage, UsageCoverage, UsageTotal, unavailable_periods};
 use crate::usage_history::{HourPart, ModelDay, ProviderHistoryDetail};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
@@ -19,27 +24,59 @@ pub(crate) fn load_daily_usage_history(
     now: OffsetDateTime,
     anchor_day: Date,
     length: i64,
-    detail: Option<&mut ProviderHistoryDetail>,
+    mut detail: Option<&mut ProviderHistoryDetail>,
 ) -> Result<Vec<(Date, UsageTotal, Option<ProviderCorrection>)>, ()> {
     if !(1..=60).contains(&length) {
         return Err(());
     }
+    let roots = if detail.is_some() {
+        accounts::connected_chart_roots(connection, CodingProvider::Claude).map_err(|_| ())?
+    } else {
+        None
+    };
+    if let (Some(roots), Some(detail)) = (&roots, detail.as_deref_mut())
+        && roots.is_empty()
+    {
+        detail
+            .connected_periods
+            .insert(CodingProvider::Claude, unavailable_periods());
+        return Ok(Vec::new());
+    }
+    let sources = roots
+        .map(|roots| {
+            let keys = roots
+                .iter()
+                .map(|(_, root)| chart_root_key(root))
+                .collect::<Vec<_>>();
+            serde_json::to_string(&keys)
+        })
+        .transpose()
+        .map_err(|_| ())?;
     let cutoff = anchor_day
         .checked_sub(Duration::days(length - 1))
         .ok_or(())?;
-    let local = read_indexed_daily(
+    // Resolve copies across 60 days for corrections and the prior 30-day trend.
+    let retained = anchor_day - Duration::days(TOKEN_HISTORY_RETENTION_DAYS - 1);
+    let mut local = read_indexed_daily(
         connection,
-        cutoff,
+        if sources.is_some() { retained } else { cutoff },
         anchor_day,
         ScanSummary::COMPLETE_UNCHANGED,
     )?;
-    // Validate all retained messages for sync. The chart uses the same validated
-    // messages to resolve copies that span the start of its 30-day window.
-    let messages = load_retained_messages(connection, anchor_day)?;
-    if let Some(detail) = detail {
-        append_history_detail(detail, messages, anchor_day);
+    let messages = load_provider_messages(connection, retained, anchor_day, sources.as_deref())?;
+    if sources.is_some() {
+        project_connected_days(&mut local, &messages, anchor_day)?;
     }
     let evidence = provider_usage_evidence(Some(&local), now);
+    if let Some(detail) = detail {
+        if sources.is_some() {
+            detail.connected_periods.insert(
+                CodingProvider::Claude,
+                calculate_usage_periods(&evidence, now),
+            );
+        }
+        append_history_detail(detail, messages, anchor_day);
+    }
     Ok(calculate_daily_usage_aggregates(
         &evidence,
         anchor_day.midnight().assume_utc(),
@@ -54,12 +91,61 @@ pub(crate) fn load_daily_usage_history(
     .collect())
 }
 
-fn load_retained_messages(connection: &Connection, today: Date) -> Result<Vec<StoredMessage>, ()> {
-    load_active_provider_messages(
-        connection,
-        today - Duration::days(TOKEN_HISTORY_RETENTION_DAYS - 1),
-        today,
-    )
+// A retained day can include disconnected work or a replacement written by
+// another account. Only scan status and completeness carry over to the chart.
+fn project_connected_days(
+    local: &mut LocalUsageObservation,
+    messages: &[StoredMessage],
+    today: Date,
+) -> Result<(), ()> {
+    let catalog = pricing::catalog();
+    let cost_cutoff = today - Duration::days(COST_DETAIL_RETENTION_DAYS - 1);
+    let mut daily = BTreeMap::new();
+    for message in messages {
+        accumulate_message(&mut daily, message, cost_cutoff, catalog)?;
+    }
+
+    let retained = std::mem::take(&mut local.daily_usage);
+    local.daily_cost.clear();
+    local.daily_corrections.clear();
+    local.correction = None;
+    local.pricing_basis = current_pricing_basis().map(str::to_owned);
+    for (day, entry) in daily {
+        let coverage = if entry.complete
+            && retained
+                .get(&day)
+                .is_none_or(|day| day.coverage == UsageCoverage::Complete)
+        {
+            UsageCoverage::Complete
+        } else {
+            UsageCoverage::Partial
+        };
+        local.daily_usage.insert(
+            day,
+            DailyUsageEvidence {
+                unresolved_overlap: false,
+                observed_tokens: entry.observed_tokens,
+                coverage,
+                observed_through: entry.observed_through,
+            },
+        );
+        if entry.priced_tokens > 0 {
+            local.daily_cost.insert(
+                day,
+                DailyCostEvidence {
+                    observed_tokens: entry.observed_tokens,
+                    priced_tokens: entry.priced_tokens,
+                    api_equivalent_cost_usd: Some(entry.cost_usd),
+                    modeled: entry.modeled,
+                    complete: entry.priced_tokens == entry.observed_tokens,
+                    observed_through: entry.observed_through,
+                    priced_observed_through: entry.observed_through,
+                    pricing_basis: local.pricing_basis.clone(),
+                },
+            );
+        }
+    }
+    Ok(())
 }
 
 fn append_history_detail(

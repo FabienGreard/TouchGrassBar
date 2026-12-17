@@ -70,6 +70,13 @@ describe("public contracts", () => {
       status: "ready",
     } as const;
     expect(doomerboardViewSchema.parse(view)).toEqual(view);
+    const withCoverage = (apiEquivalentCostCoveragePercent: number | null) =>
+      doomerboardViewSchema.safeParse({
+        ...view,
+        rows: [{ ...view.rows[0], apiEquivalentCostCoveragePercent }],
+      }).success;
+    for (const coverage of [null, 0, 14.25, 100]) expect(withCoverage(coverage)).toBe(true);
+    for (const coverage of [-1, 100.1]) expect(withCoverage(coverage)).toBe(false);
     expect(
       doomerboardViewSchema.parse({
         contractVersion: 1,

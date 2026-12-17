@@ -60,6 +60,10 @@ function dailyUsageFor(
     .unique();
 }
 
+function snapshotCost(bucket: Doc<"usageBuckets">) {
+  return bucket.apiEquivalentCost ?? bucket.retainedApiEquivalentCost ?? null;
+}
+
 async function upsertDailyUsage(
   ctx: MutationCtx,
   tokenmaxxerId: GenericId<"tokenmaxxers">,
@@ -111,16 +115,19 @@ async function upsertDailyUsage(
   // A full recovery ends every previous session. Its first partial
   // snapshot adds to the total from all previous Macs, including pairs.
   const baseline = existing?.recoveryBaseline;
-  const intervals = baseline
-    ? [
-        { ...snapshot, ...baseline },
-        ...segments.filter((segment) => segment.deviceId === baseline.deviceId),
-      ]
-    : segments;
+  const intervals = segments
+    .filter((segment) => !baseline || segment.deviceId === baseline.deviceId)
+    .map((segment) => ({
+      provider: segment.provider,
+      rankingDay: segment.rankingDay,
+      observedTokens: segment.observedTokens,
+      apiEquivalentCost: snapshotCost(segment),
+    }));
+  if (baseline) intervals.unshift({ ...snapshot, ...baseline });
   let dailyUsage = calculateScore(intervals, snapshot.provider, 1, snapshot.rankingDay);
   for (const copy of [largestCopy, keyedCopy]) {
     if (copy && !includesRetiredWork(copy) && copy.observedTokens > dailyUsage.tokenScore) {
-      dailyUsage = { tokenScore: copy.observedTokens, apiEquivalentCost: copy.apiEquivalentCost };
+      dailyUsage = { tokenScore: copy.observedTokens, apiEquivalentCost: snapshotCost(copy) };
     }
   }
   // An account report can include any of the local work. Keep the larger
@@ -176,8 +183,12 @@ export async function freezeTransferDayUsage(
           query.eq("deviceId", device._id).eq("provider", provider).eq("rankingDay", transferDay),
         )
         .unique();
-      if (segment && segment.coverage !== "partial")
-        await ctx.db.patch(segment._id, { coverage: "partial" });
+      if (segment && (segment.coverage !== "partial" || segment.retainedApiEquivalentCost)) {
+        await ctx.db.patch(segment._id, {
+          coverage: "partial",
+          retainedApiEquivalentCost: undefined,
+        });
+      }
       if (segment || !settings || settings[`${provider}Enabled`])
         affected.set(provider, device._id);
     }
@@ -650,8 +661,20 @@ async function commitSnapshot(
   };
   let bucketId: GenericId<"usageBuckets">;
   if (existing) {
+    // Keep an estimate for this exact device snapshot while contributions
+    // catch up. The original payload must still match on a revision retry.
+    const keepEstimate =
+      !costUnavailable &&
+      !correctionAudit &&
+      snapshot.apiEquivalentCost === null &&
+      existing.observedTokens === snapshot.observedTokens &&
+      existing.evidenceBasis === snapshot.evidenceBasis &&
+      existing.coverage === snapshot.coverage &&
+      existing.correctionReason === snapshot.correctionReason &&
+      existing.correctionRevision === snapshot.correctionRevision;
     await ctx.db.patch(existing._id, {
       ...values,
+      retainedApiEquivalentCost: keepEstimate ? (snapshotCost(existing) ?? undefined) : undefined,
       keyed: existing.observedTokens === snapshot.observedTokens ? existing.keyed : undefined,
     });
     bucketId = existing._id;

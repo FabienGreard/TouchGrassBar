@@ -9,7 +9,7 @@ use std::{
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::Deserialize;
 
-use super::super::{migration::coordinator_backup_path, prepare};
+use super::super::{DatabaseOpenError, migration::coordinator_backup_path, prepare};
 use crate::{
     lifecycle::DesktopLifecycle,
     providers::{CodingProvider, accounts},
@@ -19,10 +19,10 @@ use crate::{
     updater,
 };
 
-const CURRENT_DATABASE_FORMAT: i64 = 10;
+const CURRENT_DATABASE_FORMAT: i64 = 11;
 const CURRENT_MODULE_VERSIONS: &[(&str, i64)] = &[
-    ("claude-usage-index", 8),
-    ("codex-usage-index", 12),
+    ("claude-usage-index", 9),
+    ("codex-usage-index", 13),
     ("database-coordinator", 1),
     ("desktop-lifecycle", 7),
     ("sanitized-desktop-state", 7),
@@ -31,12 +31,14 @@ const CURRENT_MODULE_VERSIONS: &[(&str, i64)] = &[
 const CURRENT_TABLES: &[&str] = &[
     "claude_usage_daily",
     "claude_usage_files",
+    "claude_usage_frame_sources",
     "claude_usage_frames",
     "claude_usage_index_meta",
     "claude_usage_message_supersedes",
     "claude_usage_messages",
     "codex_account_usage_days",
     "codex_account_usage_meta",
+    "codex_usage_account_sources",
     "codex_usage_fast_turns",
     "codex_usage_file_days",
     "codex_usage_file_model_days",
@@ -276,6 +278,62 @@ fn v031_preserves_additional_accounts_and_uses_the_first_connected_quota() {
     }
 }
 
+fn v043_with_codex_work(key: &str) -> FixtureCopy {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/releases/v0.4.3/touchgrassbar.sqlite3");
+    let working = FixtureCopy::new("v0.4.3", &source);
+    let connection = Connection::open(&working.database).unwrap();
+    let inserted = connection
+        .execute(
+            "INSERT INTO codex_usage_file_work(path, day, key, tokens)
+         SELECT path, day, ?1, observed_tokens FROM codex_usage_file_days ORDER BY day LIMIT 1",
+            [key],
+        )
+        .unwrap();
+    assert_eq!(inserted, 1);
+    working
+}
+
+#[test]
+fn v043_codex_work_keys_survive_upgrade_and_reopen() {
+    for key in ["a".repeat(64), format!("unattributed:{}", "b".repeat(64))] {
+        let working = v043_with_codex_work(&key);
+        for _ in 0..2 {
+            let prepared = prepare(&working.database).unwrap();
+            let connection =
+                Connection::open_with_flags(prepared.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            let stored: String = connection
+                .query_row("SELECT key FROM codex_usage_file_work", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(stored, key);
+        }
+    }
+}
+
+#[test]
+fn v043_rejects_malformed_codex_work_keys() {
+    for key in [
+        "a".repeat(63),
+        format!("Unattributed:{}", "a".repeat(64)),
+        format!("unattributed:{}", "a".repeat(63)),
+        format!("unattributed:{}", "a".repeat(65)),
+        format!("unattributed:{}", "A".repeat(64)),
+        format!("unattributed:{}\0x", "a".repeat(64)),
+    ] {
+        let working = v043_with_codex_work(&key);
+        assert_eq!(
+            prepare(&working.database).unwrap_err(),
+            DatabaseOpenError::InvariantFailed {
+                invariant: "usage-contribution-values"
+            },
+            "{key:?}"
+        );
+    }
+}
+
 #[test]
 fn every_release_fixture_upgrades_and_reopens_without_loss() {
     let fixtures_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -384,8 +442,8 @@ fn source_requires_upgrade(source: &SourceSchema) -> bool {
     source.database_format != CURRENT_DATABASE_FORMAT
         || source.lifecycle != 7
         || source.sanitized_desktop_state != 7
-        || source.codex_usage_index != 12
-        || source.claude_usage_index != Some(8)
+        || source.codex_usage_index != 13
+        || source.claude_usage_index != Some(9)
         || source.update_state != 3
         || source.database_coordinator != Some(1)
 }
@@ -444,6 +502,11 @@ fn assert_source_provider_concepts(source: &[ProviderTableFacts], fixture: &Rele
     );
     if fixture.release_status == "candidate" {
         assert!(
+            !source_requires_upgrade(&fixture.source_schema),
+            "{} must use the current database format and module versions",
+            fixture.tag
+        );
+        assert!(
             CURRENT_TABLES
                 .iter()
                 .filter(|table| table.starts_with("codex_"))
@@ -452,9 +515,30 @@ fn assert_source_provider_concepts(source: &[ProviderTableFacts], fixture: &Rele
             fixture.tag
         );
     }
+    for (table, supported, days) in [
+        (
+            "codex_usage_account_sources",
+            fixture.source_schema.codex_usage_index >= 13,
+            fixture.expected_state.usage.codex.len(),
+        ),
+        (
+            "claude_usage_frame_sources",
+            fixture
+                .source_schema
+                .claude_usage_index
+                .is_some_and(|version| version >= 9),
+            fixture.expected_state.usage.claude.len(),
+        ),
+    ] {
+        let rows = source
+            .iter()
+            .find(|facts| facts.table == table)
+            .map(|facts| facts.rows.len());
+        assert_eq!(rows, supported.then_some(days), "{} {table}", fixture.tag);
+    }
     let mut claude_tables = CURRENT_TABLES
         .iter()
-        .filter(|table| table.starts_with("claude_"));
+        .filter(|table| table.starts_with("claude_") && **table != "claude_usage_frame_sources");
     if fixture.source_features.claude_usage_index {
         assert!(
             claude_tables.clone().all(has_table),
@@ -606,7 +690,8 @@ fn provider_table_names(connection: &Connection) -> Vec<String> {
         .prepare(
             "SELECT name FROM sqlite_schema
              WHERE type = 'table'
-               AND (name GLOB 'codex_*' OR name GLOB 'claude_*' OR name = 'provider_accounts')
+               AND (name GLOB 'codex_*' OR name GLOB 'claude_*'
+                    OR name IN ('provider_accounts', 'usage_contributions'))
              ORDER BY name",
         )
         .expect("prepare provider table query")

@@ -239,26 +239,29 @@ pub(super) fn active(path: &Path, provider: CodingProvider) -> Result<Vec<Accoun
 
 fn connected(path: &Path, provider: CodingProvider) -> Result<Vec<Account>, ()> {
     let connection = open(path)?;
-    let mut statement = connection
-        .prepare(
-            "SELECT slot, root, generation, managed FROM provider_accounts
+    connected_accounts(&connection, provider).map_err(|_| ())
+}
+
+fn connected_accounts(
+    connection: &Connection,
+    provider: CodingProvider,
+) -> rusqlite::Result<Vec<Account>> {
+    let mut statement = connection.prepare(
+        "SELECT slot, root, generation, managed FROM provider_accounts
              WHERE provider = ?1 AND connected = 1 ORDER BY slot",
-        )
-        .map_err(|_| ())?;
-    let rows = statement
-        .query_map([provider_storage_key(provider)], |row| {
-            let root = row.get::<_, String>(1)?;
-            Ok(Account {
-                slot: row.get(0)?,
-                root: PathBuf::from(root),
-                generation: row.get(2)?,
-                managed: row.get(3)?,
-            })
+    )?;
+    let rows = statement.query_map([provider_storage_key(provider)], |row| {
+        let root = row.get::<_, String>(1)?;
+        Ok(Account {
+            slot: row.get(0)?,
+            root: PathBuf::from(root),
+            generation: row.get(2)?,
+            managed: row.get(3)?,
         })
-        .map_err(|_| ())?;
+    })?;
     let mut accounts = Vec::new();
     for row in rows {
-        let mut account = row.map_err(|_| ())?;
+        let mut account = row?;
         if account.slot == 1 {
             let Some(root) = default_root(provider) else {
                 continue;
@@ -268,6 +271,29 @@ fn connected(path: &Path, provider: CodingProvider) -> Result<Vec<Account>, ()> 
         accounts.push(account);
     }
     Ok(accounts)
+}
+
+/// A missing filter means the retained index covers the connected set.
+/// An empty filter means that the user disconnected every account.
+pub(crate) fn connected_chart_roots(
+    connection: &Connection,
+    provider: CodingProvider,
+) -> rusqlite::Result<Option<Vec<(u32, PathBuf)>>> {
+    if !connection.table_exists(None, "provider_accounts")?
+        || !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_accounts WHERE provider=?1 AND connected=0)",
+            [provider_storage_key(provider)],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        connected_accounts(connection, provider)?
+            .into_iter()
+            .map(|account| (account.slot, account.root))
+            .collect(),
+    ))
 }
 
 pub(super) fn active_roots(path: &Path, provider: CodingProvider) -> Vec<PathBuf> {
@@ -883,6 +909,9 @@ mod tests {
             assert_eq!(active_roots(&db, provider), default);
             add(&db, provider, Some(&folder)).unwrap();
             add(&db, provider, Some(&folder)).unwrap();
+            let connection = open(&db).unwrap();
+            let chart = || connected_chart_roots(&connection, provider).unwrap();
+            assert!(chart().is_none());
             let both = active_roots(&db, provider);
             assert_eq!(both.len(), 2);
             assert!(both.contains(&folder.canonicalize().unwrap()));
@@ -903,13 +932,18 @@ mod tests {
             set_connected(&db, provider, 2, false).unwrap();
             crate::database::prepare(&db).unwrap();
             assert_eq!(active_roots(&db, provider), default);
+            assert_eq!(chart(), Some(vec![(1, default[0].clone())]));
             set_connected(&db, provider, 2, true).unwrap();
             assert_eq!(active_roots(&db, provider), both);
+            assert!(chart().is_none());
             set_connected(&db, provider, 1, false).unwrap();
             assert_eq!(
                 active_roots(&db, provider),
                 [folder.canonicalize().unwrap()]
             );
+            assert_eq!(chart(), Some(vec![(2, folder.canonicalize().unwrap())]));
+            set_connected(&db, provider, 2, false).unwrap();
+            assert_eq!(chart(), Some(Vec::new()));
         }
     }
 

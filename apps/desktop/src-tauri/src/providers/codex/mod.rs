@@ -648,6 +648,7 @@ impl CodexProviderObservationAdapter {
         }
         store_account_usage(
             self.database_path.as_deref(),
+            Some((account.slot, account.generation)),
             identity,
             &observation,
             observed_at,

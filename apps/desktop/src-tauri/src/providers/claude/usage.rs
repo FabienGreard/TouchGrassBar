@@ -55,7 +55,7 @@ const MAX_PRICING_BASIS_BYTES: usize = 256;
 const INVALID_PRICING_MODIFIER: &str = "__invalid__";
 const TRANSCRIPT_PARSER_VERSION: i64 = 17;
 pub(crate) const USAGE_INDEX_SCHEMA_MODULE: &str = "claude-usage-index";
-pub(crate) const USAGE_INDEX_SCHEMA_VERSION: i64 = 8;
+pub(crate) const USAGE_INDEX_SCHEMA_VERSION: i64 = 9;
 const USAGE_AGGREGATE_PARSER_VERSION_KEY: &str = "usage_aggregate_parser_version";
 const PARSER_CORRECTION_PROVENANCE: &str = "parser-correction";
 
@@ -1656,7 +1656,17 @@ fn ensure_index_schema(connection: &mut Connection, database_path: &Path) -> Res
             .execute_batch("ALTER TABLE claude_usage_messages ADD COLUMN work_key TEXT;")
             .map_err(|_| ())?;
     }
-    if source_version == 7 {
+    transaction
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS claude_usage_frame_sources (
+                frame_key TEXT NOT NULL,
+                path TEXT NOT NULL,
+                PRIMARY KEY(frame_key, path),
+                FOREIGN KEY(frame_key) REFERENCES claude_usage_frames(frame_key) ON DELETE CASCADE
+             ) STRICT;",
+        )
+        .map_err(|_| ())?;
+    if matches!(source_version, 7 | 8) {
         transaction
             .execute(
                 "UPDATE touchgrassbar_schema_versions SET version = ?2 WHERE module = ?1",
@@ -1936,16 +1946,25 @@ impl StoredFileSummary {
     }
 }
 
-// Recheck rejected notices once, even on clients that already ran v2.
-// This only resets failed file cursors, not valid messages or daily totals.
-fn prepare_error_diagnostic_replay(connection: &mut Connection) -> Result<(), ()> {
+fn prepare_transcript_replay(connection: &mut Connection) -> Result<(), ()> {
     let transaction = connection.transaction().map_err(|_| ())?;
+    // Recheck rejected notices once, even on clients that already ran v2.
     let inserted = transaction.execute(
         "INSERT OR IGNORE INTO claude_usage_index_meta(key, value) VALUES('error_diagnostic_replay_v3', '1')", [],
     ).map_err(|_| ())?;
     if inserted > 0 {
         transaction.execute(
             "UPDATE claude_usage_files SET parsed_offset = 0, resume_anchor = NULL, completion_state = 'indexing' WHERE completion_state = 'error'", [],
+        ).map_err(|_| ())?;
+    }
+    // Replay old files once under the normal scan budget. Keep offsets and
+    // parser versions so a missing file cannot invalidate retained totals.
+    let inserted = transaction.execute(
+        "INSERT OR IGNORE INTO claude_usage_index_meta(key, value) VALUES('frame_source_replay_v1', '1')", [],
+    ).map_err(|_| ())?;
+    if inserted > 0 {
+        transaction.execute(
+            "UPDATE claude_usage_files SET file_identity = 'source-replay', resume_anchor = NULL", [],
         ).map_err(|_| ())?;
     }
     transaction.commit().map_err(|_| ())
@@ -2121,7 +2140,16 @@ fn execute_transcript_write(
         })
 }
 
-fn store_frame(transaction: &rusqlite::Transaction<'_>, frame: &NormalizedFrame) -> Result<(), ()> {
+fn chart_root_key(root: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()))
+}
+
+fn store_frame(
+    transaction: &rusqlite::Transaction<'_>,
+    frame: &NormalizedFrame,
+    source: &str,
+) -> Result<(), ()> {
     let changed = execute_transcript_write(
         transaction,
         "INSERT INTO claude_usage_frames(frame_key, day, observed_at, parser_version)
@@ -2137,6 +2165,12 @@ fn store_frame(transaction: &rusqlite::Transaction<'_>, frame: &NormalizedFrame)
             frame.observed_at.format(&Rfc3339).map_err(|_| ())?,
             TRANSCRIPT_PARSER_VERSION,
         ],
+    )?;
+    // A copy can add a new account even when the frame already exists.
+    execute_transcript_write(
+        transaction,
+        "INSERT OR IGNORE INTO claude_usage_frame_sources(frame_key, path) VALUES(?1, ?2)",
+        params![frame.frame_key, source],
     )?;
     if changed == 0 {
         return Ok(());
@@ -2173,7 +2207,11 @@ enum PendingFrame {
 
 // Keep file I/O and parsing outside the write transaction. Only advance the
 // file checkpoint after every batch is durable. Replays use stable frame keys.
-fn flush_frames(connection: &Connection, pending: &mut Vec<PendingFrame>) -> Result<(), ()> {
+fn flush_frames(
+    connection: &Connection,
+    source: &str,
+    pending: &mut Vec<PendingFrame>,
+) -> Result<(), ()> {
     if pending.is_empty() {
         return Ok(());
     }
@@ -2186,8 +2224,8 @@ fn flush_frames(connection: &Connection, pending: &mut Vec<PendingFrame>) -> Res
     })?;
     for item in pending.drain(..) {
         match item {
-            PendingFrame::Frame(frame) => store_frame(&transaction, &frame)?,
-            PendingFrame::Message(message) => store_message(&transaction, *message)?,
+            PendingFrame::Frame(frame) => store_frame(&transaction, &frame, source)?,
+            PendingFrame::Message(message) => store_message(&transaction, *message, source)?,
         }
     }
     transaction.commit().map_err(|error| {
@@ -2202,6 +2240,7 @@ fn flush_frames(connection: &Connection, pending: &mut Vec<PendingFrame>) -> Res
 fn store_message(
     transaction: &rusqlite::Transaction<'_>,
     message: NormalizedMessage,
+    source: &str,
 ) -> Result<(), ()> {
     let observed_tokens = message.usage.observed_tokens().ok_or(())?;
     store_frame(
@@ -2212,6 +2251,7 @@ fn store_message(
             day: message.day,
             observed_at: message.observed_at,
         },
+        source,
     )?;
     execute_transcript_write(
         transaction,
@@ -2309,6 +2349,7 @@ struct FileScanContext<'a> {
 fn index_file(
     context: &FileScanContext<'_>,
     path: &Path,
+    source: &str,
     stored: Option<&StoredFileSummary>,
     remaining_bytes: &mut u64,
 ) -> Result<bool, ()> {
@@ -2431,10 +2472,10 @@ fn index_file(
             }
         }
         if pending.len() == TRANSCRIPT_WRITE_BATCH_SIZE {
-            flush_frames(context.connection, &mut pending)?;
+            flush_frames(context.connection, source, &mut pending)?;
         }
     }
-    flush_frames(context.connection, &mut pending)?;
+    flush_frames(context.connection, source, &mut pending)?;
     let completed = parsed_offset == size;
     // A byte or time boundary cannot erase a rejected record from the prefix.
     // The existing error state also records an unfinished file with a rejection.
@@ -2537,6 +2578,15 @@ fn load_active_provider_messages(
     cutoff: Date,
     today: Date,
 ) -> Result<Vec<StoredMessage>, ()> {
+    load_provider_messages(connection, cutoff, today, None)
+}
+
+fn load_provider_messages(
+    connection: &Connection,
+    cutoff: Date,
+    today: Date,
+    sources: Option<&str>,
+) -> Result<Vec<StoredMessage>, ()> {
     // The scan reads the full retained window. Keep frames in message
     // order so SQLite only sorts ties, without sorting all rows on disk.
     let mut statement = connection
@@ -2549,10 +2599,19 @@ fn load_active_provider_messages(
                     observed_tokens, complete, work_key
              FROM claude_usage_messages AS message INDEXED BY claude_usage_messages_by_message
              WHERE parser_version = ?1 AND day >= ?2 AND day <= ?3
+               AND (?4 IS NULL OR EXISTS (
+                 SELECT 1 FROM claude_usage_frame_sources s
+                 WHERE s.frame_key = message.frame_key AND s.path IN (SELECT value FROM json_each(?4))
+               ))
                AND NOT EXISTS (
                  SELECT 1 FROM claude_usage_message_supersedes AS supersedes
                  WHERE supersedes.superseded_frame_key = message.frame_key
                    AND supersedes.parser_version = ?1
+                   AND (?4 IS NULL OR EXISTS (
+                     SELECT 1 FROM claude_usage_frame_sources s
+                     WHERE s.frame_key = supersedes.replacement_frame_key
+                       AND s.path IN (SELECT value FROM json_each(?4))
+                   ))
                )
              ORDER BY message_key, frame_key",
         )
@@ -2562,7 +2621,8 @@ fn load_active_provider_messages(
             params![
                 TRANSCRIPT_PARSER_VERSION,
                 cutoff.to_string(),
-                today.to_string()
+                today.to_string(),
+                sources
             ],
             |row| {
                 let model: String = row.get(3)?;
@@ -2984,6 +3044,49 @@ fn recorded_contributions(
     Ok(recorded)
 }
 
+fn accumulate_message(
+    daily: &mut BTreeMap<Date, DailyAccumulator>,
+    message: &StoredMessage,
+    cost_cutoff: Date,
+    pricing_catalog: Option<&super::pricing::PricingCatalog>,
+) -> Result<(), ()> {
+    let observed_tokens = message.observed_tokens;
+    let day = message.day;
+    let observed_at = message.observed_at;
+    let complete = message.complete;
+    let entry = daily.entry(day).or_insert_with(|| DailyAccumulator {
+        complete: true,
+        ..DailyAccumulator::default()
+    });
+    entry.observed_tokens = entry
+        .observed_tokens
+        .checked_add(observed_tokens)
+        .ok_or(())?;
+    entry.complete &= complete;
+    if complete
+        && message.details_retained
+        && day >= cost_cutoff
+        && let Some(catalog) = pricing_catalog
+    {
+        let decision = price_stored_message(catalog, message);
+        entry.pricing_rules.insert(decision.rule);
+        if let Some(cost_usd) = decision.cost_usd {
+            entry.priced_tokens = entry
+                .priced_tokens
+                .checked_add(decision.priced_tokens)
+                .ok_or(())?;
+            entry.cost_usd += cost_usd;
+            entry.modeled |= decision.modeled;
+        }
+    }
+    entry.observed_through = Some(
+        entry
+            .observed_through
+            .map_or(observed_at, |current| current.max(observed_at)),
+    );
+    Ok(())
+}
+
 fn refresh_daily_aggregates_with_catalog(
     connection: &Connection,
     cutoff: Date,
@@ -2991,13 +3094,18 @@ fn refresh_daily_aggregates_with_catalog(
     scan_can_prove_complete: bool,
     pricing_catalog: Option<&super::pricing::PricingCatalog>,
 ) -> Result<RefreshedAggregates, ()> {
-    let transaction = connection.unchecked_transaction().map_err(|error| {
-        failure_capture::database_connection_failure_with_error(
-            connection,
-            "claude-usage-index",
-            &error,
-        )
-    })?;
+    // A concurrent sync can commit while this pass reads the message index.
+    // In WAL mode SQLite cannot promote that older read snapshot to a writer.
+    // Reserve the writer before the first read so the busy timeout can apply.
+    let transaction =
+        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| {
+                failure_capture::database_connection_failure_with_error(
+                    connection,
+                    "claude-usage-index",
+                    &error,
+                )
+            })?;
     let provider_messages = load_active_provider_messages(&transaction, cutoff, today)?;
     let existing_daily = load_stored_daily_aggregates(&transaction, cutoff, today)?;
     let stored_parser_version = stored_usage_aggregate_parser_version(&transaction)?;
@@ -3036,38 +3144,7 @@ fn refresh_daily_aggregates_with_catalog(
                 contributions::Source::LocalWork,
             )?;
         }
-        let observed_at = message.observed_at;
-        let complete = message.complete;
-        let entry = daily.entry(day).or_insert_with(|| DailyAccumulator {
-            complete: true,
-            ..DailyAccumulator::default()
-        });
-        entry.observed_tokens = entry
-            .observed_tokens
-            .checked_add(observed_tokens)
-            .ok_or(())?;
-        entry.complete &= complete;
-        if complete
-            && message.details_retained
-            && day >= cost_cutoff
-            && let Some(catalog) = pricing_catalog
-        {
-            let decision = price_stored_message(catalog, &message);
-            entry.pricing_rules.insert(decision.rule);
-            if let Some(cost_usd) = decision.cost_usd {
-                entry.priced_tokens = entry
-                    .priced_tokens
-                    .checked_add(decision.priced_tokens)
-                    .ok_or(())?;
-                entry.cost_usd += cost_usd;
-                entry.modeled |= decision.modeled;
-            }
-        }
-        entry.observed_through = Some(
-            entry
-                .observed_through
-                .map_or(observed_at, |current| current.max(observed_at)),
-        );
+        accumulate_message(&mut daily, &message, cost_cutoff, pricing_catalog)?;
     }
     if scan_can_prove_complete {
         for (day, observed_at) in &explicit_corrections {
@@ -3987,7 +4064,7 @@ fn index_local_usage_roots(
     // Use an 8 MiB page cache for repeated message and contribution lookups.
     // The setting expires with this scan connection. SQLite can use its default.
     let _ = connection.pragma_update(None, "cache_size", -8192);
-    prepare_error_diagnostic_replay(&mut connection)
+    prepare_transcript_replay(&mut connection)
         .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
         .ok()?;
     let dedupe_salt = load_or_create_dedupe_salt(&connection)
@@ -4020,13 +4097,18 @@ fn index_local_usage_roots(
         let mut discovered = Vec::new();
         traversal_complete &=
             collect_transcript_files(&transcripts, &mut discovered, started, max_millis).is_ok();
-        files.extend(discovered.into_iter().filter(|path| match &exclusion {
-            super::cli_probe::ProbeTranscriptExclusion::None => true,
-            super::cli_probe::ProbeTranscriptExclusion::Exact(excluded) => path != excluded,
-            super::cli_probe::ProbeTranscriptExclusion::UnsafeProject(project) => {
-                !path.starts_with(project)
-            }
-        }));
+        files.extend(
+            discovered
+                .into_iter()
+                .filter(|path| match &exclusion {
+                    super::cli_probe::ProbeTranscriptExclusion::None => true,
+                    super::cli_probe::ProbeTranscriptExclusion::Exact(excluded) => path != excluded,
+                    super::cli_probe::ProbeTranscriptExclusion::UnsafeProject(project) => {
+                        !path.starts_with(project)
+                    }
+                })
+                .map(|path| (path, config_root)),
+        );
     }
     if available_roots == 0 {
         connection
@@ -4065,7 +4147,7 @@ fn index_local_usage_roots(
     let cutoff_modified_ns =
         i64::try_from(cutoff.midnight().assume_utc().unix_timestamp_nanos()).ok()?;
     let mut ordered_files = Vec::with_capacity(files.len());
-    for path in files {
+    for (path, root) in files {
         let metadata = fs::metadata(&path)
             .inspect_err(|_| {
                 failure_capture::parser(
@@ -4082,13 +4164,13 @@ fn index_local_usage_roots(
             && stored_files
                 .get(path_value.as_ref())
                 .is_none_or(|stored| stored.needs_work(&identity, metadata.len(), modified_ns));
-        ordered_files.push((needs_work, modified_ns, path));
+        ordered_files.push((needs_work, modified_ns, path, root));
     }
     ordered_files.sort_by_key(|entry| (!entry.0, std::cmp::Reverse(entry.1)));
     if traversal_complete {
         let present = ordered_files
             .iter()
-            .map(|(_, _, path)| path.to_string_lossy().into_owned())
+            .map(|(_, _, path, _)| path.to_string_lossy().into_owned())
             .collect::<BTreeSet<_>>();
         for missing in stored_files.keys().filter(|path| !present.contains(*path)) {
             connection
@@ -4117,8 +4199,7 @@ fn index_local_usage_roots(
         started,
         max_millis,
     };
-    for (needs_work, _, path) in ordered_files.iter().filter(|entry| entry.0) {
-        let _ = needs_work;
+    for (_, _, path, root) in ordered_files.iter().filter(|entry| entry.0) {
         if started.elapsed().as_millis() >= max_millis || remaining_bytes == 0 {
             all_complete = false;
             break;
@@ -4129,6 +4210,7 @@ fn index_local_usage_roots(
         match index_file(
             &file_scan_context,
             path,
+            &chart_root_key(root),
             stored_files.get(path_value.as_ref()),
             &mut file_remaining,
         ) {
@@ -4267,6 +4349,211 @@ fn stored_daily_revision(database_path: &Path, day: Date) -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn version_eight_replays_files_once_without_losing_retained_days() {
+        let fixture = FixtureRoot::new();
+        let db = fixture.database();
+        let root = fixture.config();
+        let file = root.join("projects/example/main.jsonl");
+        let roots = [(root.clone(), fixture.probe())];
+        write_transcript(
+            &file,
+            &[transcript_line(
+                "before-upgrade",
+                now(),
+                "claude-sonnet-4-5-20250929",
+                usage(123, 0, 0, 0),
+            )],
+        );
+        let scan = || index_local_usage_roots(&db, &roots, now(), DEFAULT_SCAN_BUDGET).unwrap();
+        scan();
+        let connection = Connection::open(&db).unwrap();
+        let sync = || load_daily_usage_history(&connection, now(), now().date(), 1, None).unwrap();
+        let before = sync();
+        let revision = stored_daily_revision(&db, now().date());
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+             DROP TABLE claude_usage_frame_sources;
+             DELETE FROM claude_usage_index_meta WHERE key='frame_source_replay_v1';
+             UPDATE touchgrassbar_schema_versions SET version=8 WHERE module='claude-usage-index';",
+            )
+            .unwrap();
+
+        prepare_database(&db).unwrap();
+        let sources = || {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM claude_usage_frame_sources",
+                    [],
+                    |row| row.get::<_, u64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(sources(), 0);
+        assert_eq!(sync(), before);
+        assert_eq!(stored_message_count(&db), 1);
+
+        assert_eq!(scan().scan_status, UsageScanStatus::Complete);
+        assert_eq!(sources(), 1);
+        assert_eq!(
+            connection
+                .query_row("SELECT path FROM claude_usage_frame_sources", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            chart_root_key(&root)
+        );
+        assert_eq!(stored_daily_revision(&db, now().date()), revision);
+        assert_eq!(sync(), before);
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_replay BEFORE INSERT ON claude_usage_frame_sources
+             BEGIN SELECT RAISE(ABORT, 'unexpected duplicate scan'); END;",
+            )
+            .unwrap();
+        assert_eq!(scan().scan_status, UsageScanStatus::Complete);
+        assert_eq!(sources(), 1);
+        prune_expired_index(
+            &connection,
+            now().date() + Duration::days(1),
+            now().date() + Duration::days(60),
+        )
+        .unwrap();
+        assert_eq!(sources(), 0);
+    }
+
+    #[test]
+    fn chart_filters_accounts_before_supersession_and_dedup_without_changing_sync() {
+        use crate::usage_history::ProviderHistoryDetail;
+
+        let first = FixtureRoot::new();
+        let other = FixtureRoot::new();
+        let db = first.database();
+        let roots = [
+            (first.config(), first.probe()),
+            (other.config(), other.probe()),
+        ];
+        let work = |id, tokens, hour| {
+            transcript_line(
+                id,
+                now() - Duration::hours(hour),
+                "claude-sonnet-4-5-20250929",
+                usage(tokens, 0, 0, 0),
+            )
+        };
+        let shared = work("shared", 100, 1);
+        let replacement = work("replacement", 40, 2).replacen(
+            r#""timestamp""#,
+            r#""supersedes":["frame-original"],"timestamp""#,
+            1,
+        );
+        let first_file = roots[0].0.join("projects/example/main.jsonl");
+        let other_file = roots[1].0.join("projects/example/copy.jsonl");
+        write_transcript(
+            &first_file,
+            &[
+                shared.clone(),
+                work("original", 30, 3),
+                work("first", 10, 4),
+                work("previous-first", 17, 24 * 59),
+            ],
+        );
+        write_transcript(
+            &other_file,
+            &[
+                shared,
+                replacement,
+                work("second", 20, 5),
+                work("previous-second", 23, 24 * 30),
+            ],
+        );
+        index_local_usage_roots(&db, &roots, now(), DEFAULT_SCAN_BUDGET).unwrap();
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE provider_accounts (provider TEXT, slot INTEGER, root TEXT,
+                generation INTEGER, managed INTEGER, connected INTEGER);",
+            )
+            .unwrap();
+        for (index, (root, _)) in roots.iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO provider_accounts VALUES ('claude', ?1, ?2, 1, 0, 1)",
+                    params![index + 2, root.to_str().unwrap()],
+                )
+                .unwrap();
+        }
+        let sync = || load_daily_usage_history(&connection, now(), now().date(), 1, None).unwrap();
+        let before = sync();
+        let revision = stored_daily_revision(&db, now().date());
+        // The chart can still reconstruct every retained account without opening a file.
+        fs::remove_file(first_file).unwrap();
+        fs::remove_file(other_file).unwrap();
+        for (a, b, expected, hours) in [
+            (true, true, 170, vec![7, 8, 10, 11]),
+            (true, false, 140, vec![8, 9, 11]),
+            (false, true, 160, vec![7, 10, 11]),
+            (false, false, 0, vec![]),
+            (true, true, 170, vec![7, 8, 10, 11]),
+        ] {
+            connection
+                .execute(
+                    "UPDATE provider_accounts SET connected=CASE slot WHEN 2 THEN ?1 ELSE ?2 END",
+                    params![a, b],
+                )
+                .unwrap();
+            let mut detail = ProviderHistoryDetail::default();
+            let daily =
+                load_daily_usage_history(&connection, now(), now().date(), 1, Some(&mut detail))
+                    .unwrap();
+            assert_eq!(sync(), before);
+            assert_eq!(stored_daily_revision(&db, now().date()), revision);
+            assert_eq!(
+                detail.models.iter().map(|m| m.tokens).sum::<u64>(),
+                expected
+            );
+            assert_eq!(detail.hours.iter().map(|h| h.tokens).sum::<u64>(), expected);
+            let mut found = detail.hours.iter().map(|h| h.hour).collect::<Vec<_>>();
+            found.sort_unstable();
+            assert_eq!(found, hours);
+            if a && b {
+                assert!(detail.connected_periods.is_empty());
+            } else if expected == 0 {
+                assert_eq!(
+                    detail.connected_periods[&CodingProvider::Claude],
+                    crate::sanitized::unavailable_periods()
+                );
+            } else {
+                let periods = &detail.connected_periods[&CodingProvider::Claude];
+                let prior = if a { 17 } else { 23 };
+                assert!(matches!(periods.thirty_days,
+                    UsageTotal::Current {trend_previous_tokens: Some(tokens), .. } if tokens == prior));
+                for total in [&periods.today, &periods.seven_days, &periods.thirty_days] {
+                    assert!(
+                        matches!(total, UsageTotal::Current { observed_tokens, .. } if *observed_tokens == expected)
+                    );
+                }
+            }
+            if expected == 0 {
+                assert!(daily.is_empty());
+            } else {
+                let UsageTotal::Current {
+                    observed_tokens,
+                    api_equivalent_cost_usd: Some(cost),
+                    ..
+                } = daily[0].1
+                else {
+                    panic!("priced daily usage expected {daily:?}");
+                };
+                assert_eq!(observed_tokens, expected);
+                assert!((cost - expected as f64 * 3e-6).abs() < 1e-12);
+                assert!(
+                    (cost - detail.hours.iter().filter_map(|h| h.cost).sum::<f64>()).abs() < 1e-12
+                );
+            }
+        }
+    }
 
     #[test]
     fn claude_account_folders_keep_distinct_work_after_disconnect_and_reconnect() {
@@ -6524,7 +6811,7 @@ mod tests {
             panic!("expected an unrecognized synthetic frame");
         };
         let transaction = db.transaction().unwrap();
-        store_frame(&transaction, &frame).unwrap();
+        store_frame(&transaction, &frame, "test-source").unwrap();
         transaction.commit().unwrap();
         db.execute_batch(
             "DELETE FROM claude_usage_index_meta WHERE key = 'error_diagnostic_replay_v3';
@@ -8097,7 +8384,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        prepare_error_diagnostic_replay(&mut connection).unwrap();
+        prepare_transcript_replay(&mut connection).unwrap();
         assert_eq!(connection.query_row("SELECT parsed_offset FROM claude_usage_files WHERE completion_state = 'indexing'", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(connection.query_row("SELECT parsed_offset FROM claude_usage_files WHERE completion_state = 'complete'", [], |row| row.get::<_, i64>(0)).unwrap(), good_offset);
         drop(connection);
@@ -10238,7 +10525,7 @@ mod tests {
             panic!("the new price-book message must parse");
         };
         let transaction = connection.unchecked_transaction().unwrap();
-        store_message(&transaction, *message).unwrap();
+        store_message(&transaction, *message, "test-source").unwrap();
         transaction.commit().unwrap();
         let new_catalog = pricing_catalog_with_basis(NEW_BASIS);
         let cutoff = now().date() - Duration::days(TOKEN_HISTORY_RETENTION_DAYS - 1);
@@ -10426,6 +10713,67 @@ mod tests {
             Authorization::Allow
         }));
         reads
+    }
+
+    #[test]
+    fn concurrent_sync_cannot_leave_the_claude_header_behind_the_message_index() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+
+        let fixture = FixtureRoot::new();
+        let config = fixture.config();
+        write_transcript(
+            &config.join("projects/project-a/session.jsonl"),
+            &[transcript_line(
+                "work",
+                now(),
+                "claude-sonnet-4-5-20250929",
+                usage(120, 0, 0, 0),
+            )],
+        );
+        index_local_usage_at(&fixture.database(), &config, &fixture.probe(), now()).unwrap();
+        let connection = Connection::open(fixture.database()).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+            CREATE TABLE sync_progress(value INTEGER);
+            UPDATE claude_usage_daily SET coverage='partial';",
+            )
+            .unwrap();
+        let path = fixture.database();
+        let attempted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let triggered = Arc::clone(&attempted);
+        // Try a sync commit after the scan has read its first table, before
+        // the transaction writes the aggregate. No timer or scheduling race.
+        connection.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "claude_usage_daily",
+                    ..
+                }
+            ) && !triggered.swap(true, Ordering::Relaxed)
+            {
+                let other = Connection::open(&path).unwrap();
+                other.busy_timeout(std::time::Duration::ZERO).unwrap();
+                let _ = other.execute("INSERT INTO sync_progress VALUES(1)", []);
+            }
+            Authorization::Allow
+        }));
+        let today = now().date();
+        let result = refresh_daily_aggregates(&connection, today - Duration::days(59), today, true);
+        assert!(attempted.load(Ordering::Relaxed));
+        assert!(result.is_ok());
+        let today_row: (u64, String, u64) = connection.query_row(
+            "SELECT observed_tokens, coverage, priced_tokens FROM claude_usage_daily WHERE day=?1",
+            [today.to_string()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
+        ).unwrap();
+        assert_eq!(today_row, (120, "complete".into(), 120));
+        // A waiting upload can continue after the aggregate commits.
+        Connection::open(fixture.database())
+            .unwrap()
+            .execute("INSERT INTO sync_progress VALUES(2)", [])
+            .unwrap();
     }
 
     #[test]

@@ -46,7 +46,7 @@ The usage summary shows **Usage** as its section title. When recognized model ev
 
 An estimate uses an immutable, effective-dated pricing-catalog version applicable on the usage date and records that basis. A semantic catalog change recomputes only affected model-days still retained locally and records the new basis; it never changes Observed Tokens or rank. An unknown model or token-category price leaves only that local detail unpriced. When other priced local evidence supplies a defensible average rate, TouchGrassBar can apply that rate to the authoritative token total and report the priced-detail coverage as a Modeled estimate. Combined shows the sum of valid provider estimates as soon as they are available. An unpriced provider does not hide another provider's valid estimate, and TouchGrassBar does not use one provider's rate to invent the other provider's cost. The Combined estimate reports priced-token coverage as Modeled until all contributing provider tokens have valid price evidence. Without usable priced evidence, it shows the tokens without a monetary estimate.
 
-Doomerboard periods use UTC boundaries. “Today” is the current UTC day; 7-day and 30-day rankings include the current Ranking Day and the preceding 6 or 29 complete Ranking Days. Every Tokenmaxxer is therefore measured over the same interval. Provider quota reset times remain provider-defined and are displayed in the Mac's local time.
+The 7-day and 30-day views add the available daily prices. Days without a price still contribute tokens. Doomerboard periods use UTC boundaries. “Today” is the current UTC day; 7-day and 30-day rankings include the current Ranking Day and the preceding 6 or 29 complete Ranking Days. Every Tokenmaxxer is therefore measured over the same interval. Provider quota reset times remain provider-defined and are displayed in the Mac's local time.
 
 ## Provider limits
 
@@ -73,7 +73,11 @@ In **Settings → Providers**, select **Manage accounts** for Claude or Codex. S
 
 In Settings, click an account name to edit it on this Mac. Click outside the name or press Return to save. Press Escape to cancel. **Disconnect** stops refreshes for that account and keeps its history and sign-in. If you disconnect the selected account, the first remaining connected account supplies the quota.
 
-If a provider has more than one connected account, the menu bar panel shows dots below its quota. Select a dot or swipe horizontally on the provider card to change accounts. With a dot in focus, use the left and right arrow keys. The panel remembers one selection per provider on this Mac. This changes the quota in the panel and the menu bar meter. The coding tool keeps its current sign-in. Usage totals still include all connected accounts.
+If a provider has more than one connected account, the menu bar panel shows dots below its quota. Select a dot or swipe horizontally on the provider card to change accounts. With a dot in focus, use the left and right arrow keys. The panel remembers one selection per provider on this Mac. This changes the quota in the panel and the menu bar meter. The coding tool keeps its current sign-in. The chart includes every account connected on this Mac. The selection only changes the quota. Disconnecting an account removes its activity from the chart. Reconnecting the account restores the activity that the Mac can still verify.
+
+The leaderboard includes recorded work from all accounts and Macs on your Profile. It counts shared work once. A disconnect keeps work that the Profile already recorded. This can make the leaderboard total higher than the chart total.
+
+During sync, the leaderboard keeps the previous price until a new estimate is available. For your row, it can use an estimate from this Mac when the UTC day, provider selection, period and token count match.
 
 Settings shows the available limits for each account. If Claude Code reports only one limit, Settings identifies the other limit as unavailable. A missing limit does not indicate a failed sign-in. A quota reset leaves recorded usage unchanged.
 

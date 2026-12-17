@@ -4053,3 +4053,412 @@ test("an incomplete set of message keys cannot lower a snapshot without an expli
     observedTokens: 100,
   });
 });
+
+function localWork(symbol: string, tokens: number) {
+  return { account: false, key: symbol.repeat(64), tokens };
+}
+
+function pricedUsage(
+  provider: UsageSnapshot["provider"],
+  observedTokens: number,
+  micros: number,
+  revision = 1,
+) {
+  const snapshot = usageSnapshot({ provider, observedTokens, revision });
+  return { ...snapshot, apiEquivalentCost: { ...snapshot.apiEquivalentCost!, micros } };
+}
+
+test("Codex retires a duplicated legacy count and restores the price of the matching snapshot", async () => {
+  const t = testBackend();
+  const credential = installationCredential("A");
+  const { authenticated, touchGrassId } = await createProfile(t, credential, "Fabien");
+  const first = { activeMacGeneration: 1, installationCredential: credential };
+  const legacy = localWork("a", 100);
+  const responses = [localWork("b", 60), localWork("c", 40)];
+  const send = (
+    entries: (typeof legacy & { superseded?: true })[],
+    snapshots: UsageSnapshot[] = [],
+  ) =>
+    authenticated.mutation(api.sync.dailyUsage, {
+      ...first,
+      profileBackfillAnchor: null,
+      snapshots,
+      contributions: { provider: "codex", rankingDay: TODAY, entries },
+    });
+  const read = (scope: "codex" | "combined", windowDays: 1 | 7 | 30 = 1) =>
+    authenticated.query(api.doomerboards.currentGlobal, { rankingDay: TODAY, scope, windowDays });
+  const snapshots = [usageSnapshot(), usageSnapshot({ provider: "claude", observedTokens: 20 })];
+  await send([legacy], snapshots);
+  await send(responses);
+  expect(await read("codex")).toMatchObject([{ tokenScore: 200, apiEquivalentCost: null }]);
+  expect(await read("combined")).toMatchObject([
+    { tokenScore: 220, apiEquivalentCost: { micros: 1_000, quality: "modeled" } },
+  ]);
+
+  const retired = { ...legacy, tokens: 0, superseded: true as const };
+  expect(await send([retired])).toEqual([]);
+  expect(await read("combined")).toMatchObject([
+    { tokenScore: 120, apiEquivalentCost: { micros: 2_000 } },
+  ]);
+  expect(await send([retired], snapshots)).toMatchObject([
+    { outcome: "idempotent" },
+    { outcome: "idempotent" },
+  ]);
+
+  // An older installation can still send the original count after the repair.
+  const { connect, session, second, pairingCode } = macPairing(t, touchGrassId);
+  await authenticated.mutation(api.tokenmaxxers.createMacPairing, { ...first, pairingCode });
+  const linked = await session(
+    (await json(await connect(second.installationCredential, pairingCode))).token,
+  );
+  await linked.mutation(api.sync.dailyUsage, {
+    ...second,
+    profileBackfillAnchor: null,
+    snapshots: [usageSnapshot()],
+    contributions: { provider: "codex", rankingDay: TODAY, entries: [legacy, ...responses] },
+  });
+  for (const days of [1, 7, 30] as const) {
+    expect(await read("codex", days)).toMatchObject([
+      { rank: 1, tokenScore: 100, apiEquivalentCost: { micros: 1_000 } },
+    ]);
+    expect(await read("combined", days)).toMatchObject([
+      { rank: 1, tokenScore: 120, apiEquivalentCost: { micros: 2_000, quality: "local-only" } },
+    ]);
+  }
+});
+
+test("Codex retirement cannot reduce an account total or an accepted snapshot", async () => {
+  const t = testBackend();
+  const credential = installationCredential("A");
+  const { authenticated } = await createProfile(t, credential, "Fabien");
+  const user = { activeMacGeneration: 1, installationCredential: credential };
+  const old = { key: "a".repeat(64), account: false, tokens: 100 };
+  const account = { key: "b".repeat(64), account: true, tokens: 120 };
+  const retired = { ...old, tokens: 0, superseded: true as const };
+  const upload = (entries: (typeof old & { superseded?: true })[], completedTotal?: number) =>
+    authenticated.mutation(api.sync.dailyUsage, {
+      ...user,
+      profileBackfillAnchor: null,
+      snapshots: [],
+      contributions: {
+        provider: "codex",
+        rankingDay: TODAY,
+        entries,
+        ...(completedTotal === undefined ? {} : { completedTotal }),
+      },
+    });
+  const read = () =>
+    authenticated.query(api.doomerboards.currentGlobal, { rankingDay: TODAY, scope: "codex" });
+  await authenticated.mutation(api.sync.dailyUsage, {
+    ...user,
+    profileBackfillAnchor: null,
+    snapshots: [usageSnapshot()],
+  });
+  // An older device can send the retired key for the first time after the repair.
+  await upload([retired]);
+  await upload([old, { ...old, key: "c".repeat(64), tokens: 30 }]);
+  expect(await read()).toMatchObject([{ tokenScore: 100, apiEquivalentCost: { micros: 1_000 } }]);
+  await upload([account]);
+  for (const invalid of [
+    { ...retired, key: account.key, account: true },
+    { ...retired, key: account.key },
+    { ...retired, tokens: 1 },
+    { ...retired, key: "invalid" },
+  ]) {
+    await expect(upload([invalid])).rejects.toThrow();
+  }
+  await expect(upload([retired, retired])).rejects.toThrow();
+  await expect(upload([retired], 100)).rejects.toThrow();
+  expect(await read()).toMatchObject([{ tokenScore: 120, apiEquivalentCost: null }]);
+});
+
+test.each(["claude", "codex"] as const)(
+  "%s keeps a matching daily estimate through a temporary pricing gap",
+  async (provider) => {
+    const t = testBackend();
+    const credential = installationCredential("A");
+    const { authenticated } = await createProfile(t, credential, "Fabien");
+    const send = (snapshot: UsageSnapshot) =>
+      authenticated.mutation(api.sync.dailyUsage, {
+        activeMacGeneration: 1,
+        installationCredential: credential,
+        profileBackfillAnchor: null,
+        snapshots: [snapshot],
+      });
+    const read = () =>
+      authenticated.query(api.doomerboards.currentGlobal, { rankingDay: TODAY, scope: provider });
+    const priced = usageSnapshot({ provider, coverage: "partial" });
+    await send(priced);
+    const partial = {
+      ...priced,
+      revision: 2,
+      coverage: "partial" as const,
+      apiEquivalentCost: null,
+    };
+    expect(await send(partial)).toMatchObject([{ outcome: "committed" }]);
+    expect(await send(partial)).toMatchObject([{ outcome: "idempotent" }]);
+    expect(await send({ ...priced, revision: 2 })).toMatchObject([{ outcome: "stale" }]);
+    // A later contribution batch also refreshes this daily total.
+    await authenticated.mutation(api.sync.dailyUsage, {
+      activeMacGeneration: 1,
+      installationCredential: credential,
+      profileBackfillAnchor: null,
+      snapshots: [],
+      contributions: {
+        provider,
+        rankingDay: TODAY,
+        entries: [{ account: false, key: "a".repeat(64), tokens: 100 }],
+      },
+    });
+    expect(await read()).toMatchObject([
+      { tokenScore: 100, apiEquivalentCost: priced.apiEquivalentCost },
+    ]);
+    await send({ ...partial, revision: 3 });
+    expect(await read()).toMatchObject([
+      { tokenScore: 100, apiEquivalentCost: priced.apiEquivalentCost },
+    ]);
+    await send({
+      ...priced,
+      revision: 4,
+      apiEquivalentCost: { ...priced.apiEquivalentCost!, micros: 700 },
+    });
+    expect(await read()).toMatchObject([{ tokenScore: 100, apiEquivalentCost: { micros: 700 } }]);
+    await send({
+      ...partial,
+      revision: 5,
+      correctionRevision: 5,
+      correctionReason: "parser-correction",
+    });
+    expect(await read()).toMatchObject([{ tokenScore: 100, apiEquivalentCost: null }]);
+    await send({ ...priced, revision: 6 });
+    await send({ ...partial, revision: 7, coverage: "complete" });
+    expect(await read()).toMatchObject([{ tokenScore: 100, apiEquivalentCost: null }]);
+    await send({ ...priced, revision: 8 });
+    await send({ ...partial, revision: 9, observedTokens: 110 });
+    expect(await read()).toMatchObject([{ tokenScore: 110, apiEquivalentCost: null }]);
+  },
+);
+
+test("forgetting a Mac clears a temporary estimate but preserves the other provider's price", async () => {
+  const t = testBackend();
+  const first = { activeMacGeneration: 1, installationCredential: installationCredential("A") };
+  const { authenticated, touchGrassId } = await createProfile(
+    t,
+    first.installationCredential,
+    "River",
+  );
+  const { connect, session, second, pairingCode } = macPairing(t, touchGrassId);
+  await authenticated.mutation(api.tokenmaxxers.createMacPairing, { ...first, pairingCode });
+  const other = await session(
+    (await json(await connect(second.installationCredential, pairingCode))).token,
+  );
+  const send = (snapshots: UsageSnapshot[]) =>
+    other.mutation(api.sync.dailyUsage, { ...second, profileBackfillAnchor: null, snapshots });
+  const read = () =>
+    authenticated.query(api.doomerboards.currentGlobal, { rankingDay: TODAY, scope: "combined" });
+  const codex = pricedUsage("codex", 80, 1_300);
+  await send([codex, pricedUsage("claude", 20, 300)]);
+  await send([{ ...codex, revision: 2, apiEquivalentCost: null }]);
+  expect(await read()).toMatchObject([{ tokenScore: 100, apiEquivalentCost: { micros: 1_600 } }]);
+
+  const response = await authFetch(t, "/api/auth/touchgrass/mac/replace-key", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      touchGrassId,
+      installationCredential: first.installationCredential,
+      revokeGeneration: second.activeMacGeneration,
+      newRecoveryKey: "D".repeat(48),
+    }),
+  });
+  expect(response.status).toBe(200);
+  expect(await read()).toMatchObject([
+    {
+      tokenScore: 100,
+      apiEquivalentCost: { micros: 300, quality: "modeled", coveragePercent: 20 },
+    },
+  ]);
+});
+
+test.each(["claude", "codex"] as const)(
+  "Combined restores the full price when %s catches up last",
+  async (last) => {
+    const t = testBackend();
+    const credential = installationCredential("A");
+    const { authenticated } = await createProfile(t, credential, "Fabien");
+    const user = {
+      activeMacGeneration: 1,
+      installationCredential: credential,
+      profileBackfillAnchor: null,
+    };
+    const read = async () => {
+      const [row] = await authenticated.query(api.doomerboards.currentGlobal, {
+        rankingDay: TODAY,
+        scope: "combined",
+        windowDays: 1,
+      });
+      return row;
+    };
+    const codex = pricedUsage("codex", 80, 1_300);
+    const claude = pricedUsage("claude", 20, 300);
+    const send = (snapshots: UsageSnapshot[]) =>
+      authenticated.mutation(api.sync.dailyUsage, { ...user, snapshots });
+    const contribute = (
+      provider: "codex" | "claude",
+      entries: (ReturnType<typeof localWork> & { superseded?: true })[],
+      completed = false,
+    ) =>
+      authenticated.mutation(api.sync.dailyUsage, {
+        ...user,
+        snapshots: [],
+        contributions: {
+          provider,
+          rankingDay: TODAY,
+          entries,
+          ...(completed ? { completedTotal: 40 } : {}),
+        },
+      });
+
+    await send([codex, claude]);
+    expect(await read()).toMatchObject({ tokenScore: 100, apiEquivalentCost: { micros: 1_600 } });
+    // The old Codex counter duplicates two responses. Claude has another
+    // message whose contribution has arrived before its priced snapshot.
+    await contribute("codex", [localWork("a", 80), localWork("b", 50), localWork("c", 30)]);
+    await contribute("claude", [localWork("d", 20), localWork("e", 20)]);
+    await send([{ ...codex, revision: 2, apiEquivalentCost: null }]);
+    expect(await read()).toMatchObject({ tokenScore: 200, apiEquivalentCost: null });
+
+    const current = pricedUsage("claude", 40, 700, 2);
+    const finish = {
+      codex: () => contribute("codex", [{ ...localWork("a", 0), superseded: true }]),
+      claude: () => send([current]),
+    };
+    const first = last === "claude" ? "codex" : "claude";
+    await finish[first]();
+    expect(await read()).toMatchObject({
+      tokenScore: first === "codex" ? 120 : 200,
+      apiEquivalentCost: {
+        quality: "modeled",
+        micros: first === "codex" ? 1_300 : 700,
+        coveragePercent: first === "codex" ? 8_000 / 120 : 20,
+      },
+    });
+
+    const full = {
+      tokenScore: 120,
+      apiEquivalentCost: {
+        quality: "local-only",
+        micros: 2_000,
+        coveragePercent: null,
+        pricingBasis: "anthropic-standard-2026-08-07-v1 + openai-api-2026-08-09-v3",
+      },
+    };
+    await finish[last]();
+    expect(await read()).toMatchObject(full);
+    expect(await finish.claude()).toMatchObject([{ outcome: "idempotent" }]);
+    expect(await finish.codex()).toEqual([]);
+    await contribute("codex", [localWork("a", 80)]);
+    expect(await read()).toMatchObject(full);
+
+    // Rechecking prices and confirming the final Claude batch change
+    // neither the provider totals nor the cost evidence.
+    await send([
+      { ...codex, revision: 3, apiEquivalentCost: null },
+      { ...current, revision: 3, apiEquivalentCost: null },
+    ]);
+    await contribute("claude", [localWork("e", 20)], true);
+    expect(await read()).toMatchObject(full);
+  },
+);
+
+test.each(["one Mac", "paired Macs"] as const)(
+  "two accounts on %s keep distinct daily work when only one account uploads again",
+  async (setup) => {
+    const t = testBackend();
+    const first = { activeMacGeneration: 1, installationCredential: installationCredential("A") };
+    const { authenticated, touchGrassId } = await createProfile(
+      t,
+      first.installationCredential,
+      "Fabien",
+    );
+    const { connect, session, second, pairingCode } = macPairing(t, touchGrassId);
+    let other = authenticated;
+    if (setup === "paired Macs") {
+      await authenticated.mutation(api.tokenmaxxers.createMacPairing, { ...first, pairingCode });
+      other = await session(
+        (await json(await connect(second.installationCredential, pairingCode))).token,
+      );
+    }
+
+    for (const provider of ["codex", "claude"] as const) {
+      const read = () =>
+        authenticated.query(api.doomerboards.currentGlobal, { rankingDay: TODAY, scope: provider });
+      // Codex can report both account totals and the same work in local files.
+      // Claude identifies work by message, even across different account folders.
+      const evidence = (account: "a" | "b", tokens: number) => {
+        const work = localWork(account === "a" ? "c" : "d", tokens);
+        return provider === "codex"
+          ? [work, { key: account.repeat(64), tokens, account: true }]
+          : [work];
+      };
+      const upload = (
+        fromSecond: boolean,
+        entries: ReturnType<typeof evidence>,
+        snapshots: UsageSnapshot[] = [],
+      ) =>
+        (fromSecond ? other : authenticated).mutation(api.sync.dailyUsage, {
+          ...(fromSecond && setup === "paired Macs" ? second : first),
+          profileBackfillAnchor: null,
+          snapshots,
+          contributions: { provider, rankingDay: TODAY, entries },
+        });
+      const accountA = evidence("a", 100);
+      const accountB = evidence("b", 40);
+      await upload(false, accountA, [usageSnapshot({ provider })]);
+      await upload(
+        true,
+        accountB,
+        setup === "paired Macs" ? [usageSnapshot({ provider, observedTokens: 40 })] : [],
+      );
+      await upload(true, [...accountA, ...accountB]);
+      await upload(false, accountB);
+      expect(await read()).toMatchObject([{ tokenScore: 140, apiEquivalentCost: null }]);
+
+      const full = pricedUsage(provider, 140, 1_400, 2);
+      await upload(false, [...accountA, ...accountB], [full]);
+      // A disconnected account no longer uploads. A smaller report cannot
+      // revoke either the accepted snapshot or the other account's work.
+      await upload(false, evidence("a", 80));
+      expect(await read()).toMatchObject([
+        { tokenScore: 140, apiEquivalentCost: { micros: 1_400 } },
+      ]);
+
+      const increasedA = evidence("a", 130);
+      await upload(false, increasedA, [
+        usageSnapshot({
+          provider,
+          revision: 3,
+          observedTokens: 130,
+          correctionReason: "parser-correction",
+          correctionRevision: 3,
+        }),
+      ]);
+      await upload(true, accountB);
+      expect(await read()).toMatchObject([{ tokenScore: 170, apiEquivalentCost: null }]);
+
+      const current = pricedUsage(provider, 170, 1_700, 4);
+      await upload(false, increasedA, [current]);
+      await upload(true, [...accountA, ...accountB]);
+      expect(await read()).toMatchObject([
+        { tokenScore: 170, apiEquivalentCost: { micros: 1_700 } },
+      ]);
+    }
+    expect(
+      await authenticated.query(api.doomerboards.currentGlobal, {
+        rankingDay: TODAY,
+        scope: "combined",
+        windowDays: 1,
+      }),
+    ).toMatchObject([{ tokenScore: 340, apiEquivalentCost: { micros: 3_400 } }]);
+  },
+);

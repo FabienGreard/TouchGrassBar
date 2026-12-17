@@ -47,7 +47,7 @@ export async function mergeContributions(
   let localDelta = 0;
   let retiredDelta = 0;
   for (const { account, key, tokens, superseded } of entries) {
-    if (superseded && (provider !== "claude" || account || tokens !== 0)) {
+    if (superseded && (account || tokens !== 0)) {
       throw new Error("Invalid message replacement");
     }
     if (
@@ -70,11 +70,12 @@ export async function mergeContributions(
       )
       .unique();
     if (previous && previous.account !== account) throw new Error("Conflicting usage contribution");
-    // Only an explicit supersession stores a zero. A later replay must
-    // not add the old message again, even if its original upload was late.
+    // Both providers can retire a local key. A late copy cannot restore it.
+    // Only Claude uses retired tokens to correct a fully keyed snapshot.
+    // Codex keeps the snapshot as a floor when a legacy count is retired.
     if (previous?.tokens === 0) {
       const known = previous.retiredTokens ?? 0;
-      if (tokens > known) {
+      if (provider === "claude" && tokens > known) {
         retiredDelta += tokens - known;
         await ctx.db.patch(previous._id, { retiredTokens: tokens });
       }
@@ -83,11 +84,9 @@ export async function mergeContributions(
     const delta = tokens - (previous?.tokens ?? 0);
     if (!superseded && delta <= 0) continue;
     if (previous) {
-      if (superseded) retiredDelta += previous.tokens;
-      await ctx.db.patch(previous._id, {
-        tokens,
-        retiredTokens: superseded ? previous.tokens : undefined,
-      });
+      const retiredTokens = superseded && provider === "claude" ? previous.tokens : undefined;
+      retiredDelta += retiredTokens ?? 0;
+      await ctx.db.patch(previous._id, { tokens, retiredTokens });
     } else {
       await ctx.db.insert("usageContributions", {
         tokenmaxxerId,

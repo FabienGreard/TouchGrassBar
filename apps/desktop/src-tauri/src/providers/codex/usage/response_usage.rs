@@ -17,6 +17,26 @@ pub(super) struct ResponseCursor {
 }
 
 impl ResponseCursor {
+    // A compaction or an inherited prefix can offset the cumulative counters.
+    // Only the complete per-response counters identify the repeated message.
+    pub(super) fn matching_notification(&self, last: TokenUsage) -> Option<&str> {
+        (last.total > 0 && last == self.usage).then_some(&self.response_id)
+    }
+
+    pub(super) fn matches_record(&self, record: &ResponseRecord) -> bool {
+        self.response_id == record.response_id
+            && self.total == record.thread_token_usage
+            && self.usage == record.usage
+    }
+
+    pub(super) fn follows(&self, previous: &ResponseRecord) -> bool {
+        self.response_id != previous.response_id
+            && self
+                .total
+                .delta_from(previous.thread_token_usage)
+                .is_ok_and(|delta| usage_is_at_or_below(self.usage, delta))
+    }
+
     pub(super) fn record_day(&mut self, day: Date, cutoff: Date, complete: bool) -> Result<(), ()> {
         let previous = self
             .observed_day

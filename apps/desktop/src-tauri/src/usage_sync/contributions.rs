@@ -28,6 +28,13 @@ struct Entry {
     superseded: Option<bool>,
 }
 
+fn checked_key(key: String) -> Result<String, UsageSyncError> {
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(UsageSyncError::STORAGE_UNAVAILABLE);
+    }
+    Ok(key)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ScopedContributions<'a> {
@@ -71,6 +78,7 @@ impl PendingContributions {
             enabled.contains(&CodingProvider::Claude)
         ])?;
         let mut result = None;
+        let mut more_for_day = false;
         while let Some(row) = rows.next()? {
             let provider = provider_from_database_value(&row.get::<_, String>(0)?)?;
             let day = row.get::<_, String>(1)?;
@@ -86,25 +94,32 @@ impl PendingContributions {
                 break;
             }
             if batch.entries.len() == 256 {
-                return Ok(result);
+                more_for_day = true;
+                break;
             }
             let tokens = row.get::<_, u64>(3)?;
             validate_safe_integer(tokens)?;
-            let key = row.get::<_, String>(2)?;
-            if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(UsageSyncError::STORAGE_UNAVAILABLE);
-            }
+            let key = checked_key(row.get(2)?)?;
+            // Only local work uses zero to retire a duplicate. An account
+            // can report zero before its first billable response.
+            let account = row.get::<_, bool>(4)?;
             batch.entries.push(Entry {
                 key,
                 tokens,
-                account: row.get(4)?,
-                superseded: (tokens == 0 && provider == CodingProvider::Claude).then_some(true),
+                account,
+                superseded: (tokens == 0 && !account).then_some(true),
             });
+        }
+        if let Some(batch) = &mut result
+            && batch.provider == CodingProvider::Codex
+        {
+            batch.prioritize_retirements(connection, more_for_day)?;
         }
         // The last batch can confirm that every message in a Claude snapshot
         // has a key. An older copy then cannot undo a replacement on another Mac.
         if let Some(batch) = &mut result
             && batch.provider == CodingProvider::Claude
+            && !more_for_day
         {
             let total = connection.query_row(
                 "SELECT SUM(tokens) FROM usage_contributions
@@ -116,6 +131,67 @@ impl PendingContributions {
             batch.completed_total = Some(total);
         }
         Ok(result)
+    }
+
+    fn prioritize_retirements(
+        &mut self,
+        connection: &Connection,
+        more_for_day: bool,
+    ) -> Result<(), UsageSyncError> {
+        // A replacement sent before its old key is retired can temporarily
+        // double the public total. Keep the pending index order and search
+        // only the remaining keys on this Codex day, without sorting the queue.
+        if more_for_day && let Some(last) = self.entries.last() {
+            let slots = self
+                .entries
+                .iter()
+                .filter(|e| e.superseded.is_none())
+                .count();
+            if slots == 0 {
+                return Ok(());
+            }
+            let mut query = connection.prepare_cached(
+                "SELECT key FROM usage_contributions
+                 WHERE pending=1 AND day=?1 AND provider='codex' AND key<?2
+                   AND tokens=0 AND account=0
+                 ORDER BY key DESC LIMIT ?3",
+            )?;
+            let mut rows = query.query(params![self.ranking_day, last.key, slots])?;
+            while let Some(row) = rows.next()? {
+                self.entries.push(Entry {
+                    key: checked_key(row.get(0)?)?,
+                    tokens: 0,
+                    account: false,
+                    superseded: Some(true),
+                });
+            }
+        }
+        self.entries.sort_by_key(|entry| entry.superseded.is_none());
+        self.entries.truncate(256);
+        Ok(())
+    }
+
+    pub(super) fn ahead_of_snapshot(
+        &self,
+        connection: &Connection,
+        generation: u64,
+        today: &str,
+    ) -> Result<bool, UsageSyncError> {
+        if self.ranking_day != today || self.entries.iter().all(|entry| entry.tokens == 0) {
+            return Ok(false);
+        }
+        let published = super::load_aggregate(connection, generation, self.provider, today)?
+            .map_or(0, |stored| stored.aggregate.observed_tokens);
+        // Reports and local work can overlap. Compare each sum separately.
+        connection
+            .query_row(
+                "SELECT COALESCE(SUM(tokens) FILTER (WHERE account=0),0) > ?3
+                  OR COALESCE(SUM(tokens) FILTER (WHERE account=1),0) > ?3
+             FROM usage_contributions WHERE provider=?1 AND day=?2",
+                params![provider_database_value(self.provider), today, published],
+                |row| row.get(0),
+            )
+            .map_err(UsageSyncError::from)
     }
 
     pub(super) fn scoped(&self) -> Result<ScopedContributions<'_>, UsageSyncError> {
@@ -165,5 +241,53 @@ impl PendingContributions {
             ])?;
         }
         Ok(changes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_retires_old_keys_before_replacements_across_batches() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::providers::contributions::install_schema(&db).unwrap();
+        // All positive keys sort ahead of the old keys in descending order.
+        db.execute_batch(
+            "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<300)
+             INSERT INTO usage_contributions(provider, day, key, tokens, account)
+             SELECT 'codex','2026-08-08',printf('%064x',i),0,0 FROM seq
+             UNION ALL
+             SELECT 'codex','2026-08-08',printf('%064x',i+300),1,0 FROM seq;",
+        )
+        .unwrap();
+        let load = |db: &Connection| {
+            PendingContributions::load(
+                db,
+                "2026-08-08",
+                true,
+                "2026-08-08",
+                &[CodingProvider::Codex].into(),
+            )
+            .unwrap()
+        };
+        for (size, retired) in [(256, 256), (256, 44), (88, 0)] {
+            let batch = load(&db).unwrap();
+            assert_eq!(batch.entries.len(), size);
+            assert!(
+                batch.entries[..retired]
+                    .iter()
+                    .all(|entry| entry.superseded == Some(true))
+            );
+            assert!(
+                batch.entries[retired..]
+                    .iter()
+                    .all(|entry| entry.tokens == 1)
+            );
+            let tx = db.transaction().unwrap();
+            assert_eq!(batch.acknowledge(&tx).unwrap(), size);
+            tx.commit().unwrap();
+        }
+        assert!(load(&db).is_none());
     }
 }

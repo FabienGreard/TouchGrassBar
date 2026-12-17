@@ -176,8 +176,8 @@ fn prepares_one_complete_versioned_database() {
     assert_eq!(
         versions,
         vec![
-            ("claude-usage-index".to_owned(), 8),
-            ("codex-usage-index".to_owned(), 12),
+            ("claude-usage-index".to_owned(), 9),
+            ("codex-usage-index".to_owned(), 13),
             ("database-coordinator".to_owned(), 1),
             ("desktop-lifecycle".to_owned(), 7),
             ("sanitized-desktop-state".to_owned(), 7),
@@ -266,6 +266,7 @@ fn coordinator_upgrades_the_codex_v6_file_turn_shape_with_daily_references() {
              ALTER TABLE codex_usage_files DROP COLUMN provider_ordinal_mode;
              ALTER TABLE codex_usage_files DROP COLUMN task_counter_reset_pending;
              DROP TABLE codex_usage_file_model_hours;
+             DROP TABLE codex_usage_account_sources;
              DROP TABLE codex_usage_file_work;
              UPDATE touchgrassbar_schema_versions SET version = 6
              WHERE module = 'codex-usage-index';
@@ -366,6 +367,7 @@ fn coordinator_upgrades_the_codex_v7_account_cache_without_rebuilding_rollouts()
              ALTER TABLE codex_usage_files DROP COLUMN provider_ordinal_mode;
              ALTER TABLE codex_usage_files DROP COLUMN task_counter_reset_pending;
              DROP TABLE codex_usage_file_model_hours;
+             DROP TABLE codex_usage_account_sources;
              DROP TABLE codex_usage_file_work;
              UPDATE touchgrassbar_schema_versions SET version = 7
              WHERE module = 'codex-usage-index';
@@ -431,6 +433,7 @@ fn coordinator_adds_the_codex_v9_parser_state_without_losing_rollouts() {
              ALTER TABLE codex_usage_files DROP COLUMN provider_ordinal_mode;
              ALTER TABLE codex_usage_files DROP COLUMN task_counter_reset_pending;
              DROP TABLE codex_usage_file_model_hours;
+             DROP TABLE codex_usage_account_sources;
              DROP TABLE codex_usage_file_work;
              UPDATE touchgrassbar_schema_versions SET version = 8
              WHERE module = 'codex-usage-index';
@@ -1209,6 +1212,28 @@ fn accepts_sixty_day_codex_aggregates_with_thirty_day_cost_detail() {
 }
 
 #[test]
+fn rejects_invalid_chart_sources() {
+    for sql in [
+        "INSERT INTO codex_usage_account_sources VALUES(0,'2026-03-01',lower(hex(zeroblob(32))));",
+        "INSERT INTO claude_usage_frames VALUES('frame','2026-03-01','2026-03-01T00:00:00Z',1);
+         INSERT INTO claude_usage_frame_sources VALUES('frame','raw folder');",
+    ] {
+        let database = TestDatabase::new();
+        prepare(&database.0).unwrap();
+        Connection::open(&database.0)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        assert_eq!(
+            prepare(&database.0).unwrap_err(),
+            DatabaseOpenError::InvariantFailed {
+                invariant: "chart-account-sources"
+            }
+        );
+    }
+}
+
+#[test]
 fn rejects_non_calendar_ranking_days() {
     let database = TestDatabase::new();
     prepare(&database.0).expect("prepare database");
@@ -1475,7 +1500,8 @@ fn coordinator_adds_response_checkpoint_without_losing_v10_usage() {
          parsed_offset, parser_version, completion_state, schema_supported)
          VALUES('fixture.jsonl', 'fixture', 100, 100, 100, 24, 'complete', 1);
          ALTER TABLE codex_usage_files DROP COLUMN response_cursor;
-         DROP TABLE codex_usage_file_work;
+         DROP TABLE codex_usage_account_sources;
+             DROP TABLE codex_usage_file_work;
          UPDATE touchgrassbar_schema_versions SET version=10 WHERE module='codex-usage-index';
          PRAGMA user_version=8;",
         )

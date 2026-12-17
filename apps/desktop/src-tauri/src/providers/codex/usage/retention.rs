@@ -77,6 +77,7 @@ pub(super) fn prune_expired_index(
     .map_err(|_| ())?;
     let transaction = connection.unchecked_transaction().map_err(|_| ())?;
     super::contributions::prune_expired(&transaction, "codex", history_cutoff)?;
+    super::chart::prune_sources(&transaction, history_cutoff, today)?;
     let cutoff_day = history_cutoff.to_string();
     let events_complete = if all_events_retained(
         &transaction,

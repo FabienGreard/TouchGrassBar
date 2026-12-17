@@ -1,8 +1,8 @@
 //! Bounded chart projections from the same daily evidence used by the usage totals.
 //! No provider content, private model names, paths, or inferred hourly distribution crosses IPC.
-use crate::daily_usage_aggregate::combine_total;
+use crate::daily_usage_aggregate::{align_window_price, combine_total};
 use crate::providers::{self, CodingProvider, ProviderDailyUsage};
-use crate::sanitized::{ProviderPresentation, TopModelUsage, UsageTotal};
+use crate::sanitized::{ProviderPresentation, TopModelUsage, UsagePeriods, UsageTotal};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,10 @@ pub struct UsageHistory {
     pub today: String,
     #[schemars(length(max = 3))]
     pub scopes: Vec<UsageHistoryScope>,
+    // Only the panel uses these values. Rebuild them from the account registry
+    // on open. The cached provider totals still cover all recorded work for sync.
+    #[serde(skip)]
+    pub(crate) connected_periods: BTreeMap<CodingProvider, UsagePeriods>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -59,6 +63,7 @@ pub struct UsageHistoryHour {
 
 #[derive(Default)]
 pub(crate) struct ProviderHistoryDetail {
+    pub connected_periods: BTreeMap<CodingProvider, UsagePeriods>,
     pub models: Vec<ModelDay>,
     pub hours: Vec<HourPart>,
 }
@@ -93,10 +98,131 @@ pub(crate) fn load(
     enabled: &BTreeSet<CodingProvider>,
 ) -> Result<UsageHistory, ()> {
     let today = now.to_offset(UtcOffset::UTC).date();
+    // Resolve both providers, their account selections and the chart data on
+    // one read snapshot. Settings may change while this query runs.
+    let _snapshot = connection
+        .is_autocommit()
+        .then(|| connection.unchecked_transaction())
+        .transpose()
+        .map_err(|_| ())?;
     let (daily, detail) = providers::load_chart_history(connection, now, today)?;
-    let mut history = project(today, providers, enabled, &daily, &detail.models);
-    project_hours(&mut history, now, providers, &detail.hours);
-    Ok(history)
+    Ok(project_chart(now, providers, enabled, &daily, detail))
+}
+
+pub(crate) fn load_for_panel(
+    connection: &Connection,
+    now: OffsetDateTime,
+    providers: &[ProviderPresentation],
+    enabled: &BTreeSet<CodingProvider>,
+) -> Option<UsageHistory> {
+    match load(connection, now, providers, enabled) {
+        Ok(history) => (!history.connected_periods.is_empty()
+            || history.scopes.iter().any(|scope| {
+                scope
+                    .days
+                    .iter()
+                    .any(|day| observed_tokens(&day.total).is_some())
+            }))
+        .then_some(history),
+        Err(()) => {
+            // When the index cannot be read, never substitute all-account totals
+            // for a filtered chart. Unaffected providers can keep their cache.
+            let connected_periods: BTreeMap<_, _> = enabled
+                .iter()
+                .copied()
+                .filter(|&provider| {
+                    !providers::accounts::connected_chart_roots(connection, provider)
+                        .is_ok_and(|roots| roots.is_none())
+                })
+                .map(|provider| (provider, crate::sanitized::unavailable_periods()))
+                .collect();
+            (!connected_periods.is_empty()).then(|| UsageHistory {
+                today: now.to_offset(UtcOffset::UTC).date().to_string(),
+                scopes: vec![],
+                connected_periods,
+            })
+        }
+    }
+}
+
+impl UsageHistory {
+    pub(crate) fn align_window_prices(&mut self, providers: &mut [ProviderPresentation]) {
+        for p in providers {
+            let Some(scope) = self
+                .scopes
+                .iter()
+                .find(|scope| scope.provider == Some(p.provider))
+            else {
+                continue;
+            };
+            let usage = self
+                .connected_periods
+                .get_mut(&p.provider)
+                .unwrap_or(&mut p.usage);
+            let days = scope.days.iter().rev().map(|day| &day.total);
+            align_window_price(&mut usage.seven_days, days.clone().take(7));
+            align_window_price(&mut usage.thirty_days, days.take(30));
+        }
+    }
+
+    pub(crate) fn apply_to_panel(&self, providers: &mut [ProviderPresentation]) {
+        for p in providers {
+            if let Some(periods) = self.connected_periods.get(&p.provider) {
+                apply_connected_periods(&mut p.usage, periods);
+                p.top_model_usage = self
+                    .scopes
+                    .iter()
+                    .find(|scope| scope.provider == Some(p.provider))
+                    .and_then(|scope| scope.top_models.today.clone());
+            }
+        }
+    }
+}
+
+// Indexed rows cannot show files that the scanner has yet to discover.
+// Keep live indexing flags for both the panel and the hourly zero check.
+fn apply_connected_periods(usage: &mut UsagePeriods, connected: &UsagePeriods) {
+    use crate::sanitized::UsageScanStatus::{Complete, Indexing};
+    let mut filtered = connected.clone();
+    for (status, live) in [
+        (&mut filtered.scan_status, usage.scan_status),
+        (&mut filtered.today_scan_status, usage.today_scan_status),
+        (
+            &mut filtered.seven_day_scan_status,
+            usage.seven_day_scan_status,
+        ),
+        (
+            &mut filtered.thirty_day_scan_status,
+            usage.thirty_day_scan_status,
+        ),
+    ] {
+        if *status == Complete && live == Indexing {
+            *status = Indexing;
+        }
+    }
+    *usage = filtered;
+}
+
+fn project_chart(
+    now: OffsetDateTime,
+    providers: &[ProviderPresentation],
+    enabled: &BTreeSet<CodingProvider>,
+    daily: &[ProviderDailyUsage],
+    detail: ProviderHistoryDetail,
+) -> UsageHistory {
+    let today = now.to_offset(UtcOffset::UTC).date();
+    let mut visible = std::borrow::Cow::Borrowed(providers);
+    if !detail.connected_periods.is_empty() {
+        for p in visible.to_mut() {
+            if let Some(periods) = detail.connected_periods.get(&p.provider) {
+                apply_connected_periods(&mut p.usage, periods);
+            }
+        }
+    }
+    let mut history = project(today, &visible, enabled, daily, &detail.models);
+    project_hours(&mut history, now, &visible, &detail.hours);
+    history.connected_periods = detail.connected_periods;
+    history
 }
 
 fn project(
@@ -184,6 +310,7 @@ fn project(
     UsageHistory {
         today: today.to_string(),
         scopes,
+        connected_periods: BTreeMap::new(),
     }
 }
 
@@ -418,6 +545,157 @@ mod tests {
             basis: providers::current_pricing_basis(provider).map(str::to_owned),
         }
     }
+    #[test]
+    fn chart_windows_sum_daily_prices_without_repricing_unpriced_days_or_losing_trends() {
+        let now = datetime!(2026-09-11 12:00 UTC);
+        let id = CodingProvider::Codex;
+        let priced = |n, usd: f64| {
+            let mut t = total(n);
+            if let UsageTotal::Current {
+                api_equivalent_cost_usd,
+                api_equivalent_cost_basis,
+                api_equivalent_cost_quality,
+                trend_percent,
+                ..
+            } = &mut t
+            {
+                *api_equivalent_cost_usd = Some(usd);
+                *api_equivalent_cost_basis = Some("catalog".into());
+                *api_equivalent_cost_quality =
+                    Some(crate::sanitized::ApiEquivalentCostQuality::LocalOnly);
+                *trend_percent = Some(15.);
+            }
+            t
+        };
+        let mut p = provider(id, 100);
+        p.usage.today = priced(100, 1.0000006);
+        p.usage.seven_days = priced(200, 8.);
+        p.usage.thirty_days = priced(400, 16.);
+        let daily =
+            [(1, priced(100, 2.0000006)), (9, total(200))].map(|(ago, total)| ProviderDailyUsage {
+                provider: id,
+                day: now.date() - Duration::days(ago),
+                total,
+                correction: None,
+            });
+        let mut providers = [p];
+        let mut history = project_chart(
+            now,
+            &providers,
+            &BTreeSet::from([id]),
+            &daily,
+            ProviderHistoryDetail::default(),
+        );
+        history.align_window_prices(&mut providers);
+        let usage = &providers[0].usage;
+        assert_eq!(usage.seven_days, priced(200, 3.000002));
+        assert!(matches!(
+            usage.thirty_days,
+            UsageTotal::Current {
+                observed_tokens: 400,
+                api_equivalent_cost_usd: Some(3.000002),
+                api_equivalent_cost_coverage_percent: Some(50.),
+                trend_percent: Some(15.),
+                ..
+            }
+        ));
+        // The last activity can be older than the refresh interval.
+        // Price matching daily totals without changing their freshness.
+        let later = now + Duration::days(1);
+        providers[0].usage.seven_days = priced(200, 8.).transition_at(later).0;
+        history.align_window_prices(&mut providers);
+        assert_eq!(
+            providers[0].usage.seven_days,
+            priced(200, 3.000002).transition_at(later).0
+        );
+        assert!(matches!(
+            providers[0].usage.seven_days,
+            UsageTotal::Stale { .. }
+        ));
+        // A disconnected view cannot replace the retained, all-account price.
+        providers[0].usage.thirty_days = priced(500, 20.);
+        history
+            .connected_periods
+            .insert(id, providers[0].usage.clone());
+        history.align_window_prices(&mut providers);
+        assert_eq!(providers[0].usage.thirty_days, priced(500, 20.));
+        assert_eq!(history.connected_periods[&id].thirty_days, priced(500, 20.));
+    }
+
+    #[test]
+    fn connected_chart_uses_the_same_totals_for_hours_days_and_both_providers() {
+        let now = datetime!(2026-09-11 12:00 UTC);
+        let codex = CodingProvider::Codex;
+        let claude = CodingProvider::Claude;
+        let uploads = [provider(codex, 160), provider(claude, 170)];
+        let enabled = BTreeSet::from([codex, claude]);
+        let detail = ProviderHistoryDetail {
+            connected_periods: BTreeMap::from([
+                (codex, provider(codex, 140).usage),
+                (claude, provider(claude, 130).usage),
+            ]),
+            hours: vec![part(codex, 1, 140), part(claude, 1, 130)],
+            ..Default::default()
+        };
+        let history = project_chart(now, &uploads, &enabled, &[], detail);
+        for (scope, tokens) in history.scopes.iter().zip([270, 140, 130]) {
+            assert_eq!(
+                observed_tokens(&scope.days.last().unwrap().total),
+                Some(tokens)
+            );
+            assert_eq!(observed_tokens(&scope.hours[1].total), Some(tokens));
+            assert!(scope.hourly_matches_total);
+        }
+        assert_eq!(uploads[0].usage.today, total(160));
+        assert_eq!(uploads[1].usage.today, total(170));
+    }
+
+    #[test]
+    fn connected_chart_keeps_active_scan_status_and_unknown_hours() {
+        use UsageScanStatus::{Complete, Indexing};
+        let now = datetime!(2026-09-11 12:00 UTC);
+        for id in [CodingProvider::Codex, CodingProvider::Claude] {
+            let mut uploads = [provider(id, 160)];
+            let live = &mut uploads[0].usage;
+            live.scan_status = Indexing;
+            live.today_scan_status = Indexing;
+            live.seven_day_scan_status = Complete;
+            live.thirty_day_scan_status = Indexing;
+            let filtered = UsagePeriods {
+                scan_status: Complete,
+                seven_day_scan_status: Complete,
+                thirty_day_scan_status: Complete,
+                ..provider(id, 140).usage
+            };
+            for connected in [true, false] {
+                let periods = if connected {
+                    filtered.clone()
+                } else {
+                    crate::sanitized::unavailable_periods()
+                };
+                let detail = ProviderHistoryDetail {
+                    connected_periods: BTreeMap::from([(id, periods)]),
+                    hours: vec![part(id, 1, 140)],
+                    ..Default::default()
+                };
+                let history = project_chart(now, &uploads, &BTreeSet::from([id]), &[], detail);
+                let mut panel = uploads.clone();
+                history.apply_to_panel(&mut panel);
+                let usage = &panel[0].usage;
+                if connected {
+                    assert_eq!(usage.scan_status, Indexing);
+                    assert_eq!(usage.today_scan_status, Indexing);
+                    assert_eq!(usage.seven_day_scan_status, Complete);
+                    assert_eq!(usage.thirty_day_scan_status, Indexing);
+                    assert_eq!(usage.today, total(140));
+                    assert_eq!(history.scopes[0].hours[0].total, UsageTotal::Unavailable);
+                } else {
+                    assert_eq!(*usage, crate::sanitized::unavailable_periods());
+                }
+            }
+        }
+    }
+
     #[test]
     fn hourly_projection_keeps_missing_detail_unknown_and_reconciles_known_zeros() {
         let now = datetime!(2026-09-11 12:00 UTC);

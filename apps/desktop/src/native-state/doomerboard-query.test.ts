@@ -466,3 +466,59 @@ test("aborting a prefetch stops its remaining native reads", async () => {
 
   expect(native.read).toHaveBeenCalledTimes(3);
 });
+
+test("the last price follows the person only within a single Doomerboard cache key", async () => {
+  const client = new QueryClient();
+  const native = port();
+  const profileKey = "TG-234567";
+  const rankingDay = "2026-12-17";
+  const selection = defaultDoomerboardQuery;
+  const options = createDoomerboardQueryOptions({ native, profileKey, rankingDay, selection });
+  const first = readyView.rows[0];
+  const second = { ...first, touchGrassId: "TG-765432", rank: 2, apiEquivalentCostUsd: 0 };
+  const respond = (rows: unknown[]) =>
+    vi.mocked(native.read).mockResolvedValue({ ok: true, value: { ...readyView, rows } });
+  const refresh = () => client.fetchQuery({ ...options, staleTime: 0 });
+  respond([first, second]);
+  await refresh();
+  const latest = [
+    { ...second, rank: 1, tokenScore: first.tokenScore + 1, apiEquivalentCostUsd: undefined },
+    { ...first, rank: 2, displayName: "Updated", apiEquivalentCostUsd: null },
+  ];
+  respond(latest);
+  for (const change of [
+    { profileKey: "TG-765432" },
+    { rankingDay: "2026-12-18" },
+    { selection: { ...selection, audience: "mine" as const } },
+    { selection: { ...selection, scope: "claude" as const } },
+    { selection: { ...selection, windowDays: 7 as const } },
+  ]) {
+    const other = createDoomerboardQueryOptions({
+      native,
+      profileKey,
+      rankingDay,
+      selection,
+      ...change,
+    });
+    await expect(client.fetchQuery(other)).resolves.toEqual({ ...readyView, rows: latest });
+  }
+  const retained = {
+    ...readyView,
+    rows: latest,
+    previousPrices: {
+      [first.touchGrassId]: { usd: first.apiEquivalentCostUsd, coverage: 100 },
+      [second.touchGrassId]: { usd: 0, coverage: 100 },
+    },
+  };
+  await expect(refresh()).resolves.toEqual(retained);
+  await expect(refresh()).resolves.toEqual(retained);
+  const corrected = { ...first, apiEquivalentCostUsd: 9 };
+  respond([corrected]);
+  await expect(refresh()).resolves.toEqual({ ...readyView, rows: [corrected] });
+  respond(latest);
+  await expect(refresh()).resolves.toEqual({
+    ...readyView,
+    rows: latest,
+    previousPrices: { [first.touchGrassId]: { usd: 9, coverage: 100 } },
+  });
+});

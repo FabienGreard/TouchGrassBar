@@ -677,6 +677,18 @@ fn verify_usage_indexes(connection: &Connection) -> Result<(), DatabaseOpenError
     }
     for (invariant, query) in [
         (
+            "chart-account-sources",
+            "SELECT EXISTS(
+               SELECT 1 FROM codex_usage_account_sources
+               WHERE slot < 1 OR slot > 4294967295
+                  OR strftime('%Y-%m-%d', day, '+0 days') IS NOT day OR length(day) != 10
+                  OR length(key) != 64 OR key GLOB '*[^0-9a-f]*'
+             ) OR EXISTS(
+               SELECT 1 FROM claude_usage_frame_sources
+               WHERE length(path) != 64 OR path GLOB '*[^0-9a-f]*' OR length(frame_key) = 0
+             )",
+        ),
+        (
             "usage-contribution-values",
             "SELECT EXISTS(
                SELECT 1 FROM usage_contributions
@@ -685,7 +697,13 @@ fn verify_usage_indexes(connection: &Connection) -> Result<(), DatabaseOpenError
              ) OR EXISTS(
                SELECT 1 FROM codex_usage_file_work
                WHERE strftime('%Y-%m-%d', day, '+0 days') IS NOT day OR length(day) != 10
-                  OR length(key) != 64 OR key GLOB '*[^0-9a-f]*' OR tokens < 0
+                  OR tokens < 0 OR typeof(key) != 'text' OR instr(key, char(0)) != 0
+                  OR CASE length(key)
+                       WHEN 64 THEN key GLOB '*[^0-9a-f]*'
+                       WHEN 77 THEN substr(key, 1, 13) != 'unattributed:'
+                                    OR substr(key, 14) GLOB '*[^0-9a-f]*'
+                       ELSE 1
+                     END
              )",
         ),
         (

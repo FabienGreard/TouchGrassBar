@@ -23,7 +23,7 @@ type FixtureDefinition = {
   revision: string;
   lifecycleVersion: 4 | 5 | 6 | 7;
   updateStateVersion: 1 | 2 | 3;
-  codexUsageIndexVersion: 2 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
+  codexUsageIndexVersion: 2 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13;
   hasClaudeUsageIndex: boolean;
   hasTopModelUsage: boolean;
   hasExplicitVersions: boolean;
@@ -39,8 +39,8 @@ type FixtureManifestEntry = {
     databaseFormat: number;
     lifecycle: number;
     sanitizedDesktopState: 4 | 5 | 6 | 7;
-    codexUsageIndex: 2 | 3 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
-    claudeUsageIndex: 3 | 4 | 7 | 8 | null;
+    codexUsageIndex: 2 | 3 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13;
+    claudeUsageIndex: 3 | 4 | 7 | 8 | 9 | null;
     updateState: 1 | 2 | 3;
     databaseCoordinator: 1 | null;
   };
@@ -93,6 +93,7 @@ const manifestPath = join(fixturesRoot, "manifest.json");
 const databaseName = "touchgrassbar.sqlite3";
 const profileDisplayName = "Fixture Tokenmaxxer";
 const generatedAt = "2026-01-02T03:04:05Z";
+const claudeRootDigest = createHash("sha256").update("/fixture/claude").digest("hex");
 
 const definitions: FixtureDefinition[] = [
   {
@@ -913,12 +914,24 @@ const definitions: FixtureDefinition[] = [
   },
   {
     tag: "v0.4.3",
-    sourceCommit: "candidate",
-    releaseStatus: "candidate",
+    sourceCommit: "1c365852339034b3616eec769a8b4f2cb00edfbd",
+    releaseStatus: "official",
     revision: "380",
     lifecycleVersion: 7,
     updateStateVersion: 3,
     codexUsageIndexVersion: 12,
+    hasClaudeUsageIndex: true,
+    hasTopModelUsage: true,
+    hasExplicitVersions: true,
+  },
+  {
+    tag: "v0.4.4",
+    sourceCommit: "candidate",
+    releaseStatus: "candidate",
+    revision: "381",
+    lifecycleVersion: 7,
+    updateStateVersion: 3,
+    codexUsageIndexVersion: 13,
     hasClaudeUsageIndex: true,
     hasTopModelUsage: true,
     hasExplicitVersions: true,
@@ -938,6 +951,7 @@ function readModelContractVersion(definition: FixtureDefinition): 3 | 4 {
 
 function databaseFormatFor(definition: FixtureDefinition): number {
   if (!definition.hasExplicitVersions) return definition.lifecycleVersion;
+  if (definition.codexUsageIndexVersion >= 13) return 11;
   if (definition.codexUsageIndexVersion >= 12) return 10;
   if (definition.codexUsageIndexVersion >= 11) return 9;
   return definition.codexUsageIndexVersion >= 10 ? 8 : 7;
@@ -949,10 +963,11 @@ function codexUsageVersion(
   return definition.codexUsageIndexVersion;
 }
 
-function claudeUsageVersion(definition: FixtureDefinition): 3 | 7 | 8 | null {
+function claudeUsageVersion(definition: FixtureDefinition): 3 | 7 | 8 | 9 | null {
   if (!definition.hasClaudeUsageIndex) {
     return null;
   }
+  if (definition.codexUsageIndexVersion >= 13) return 9;
   if (definition.codexUsageIndexVersion >= 12) return 8;
   return definition.hasExplicitVersions ? 7 : 3;
 }
@@ -1408,6 +1423,16 @@ function createCodexUsageSchema(database: Database, definition: FixtureDefinitio
         ON usage_contributions(pending, day, provider, key);
     `);
   }
+  if (definition.codexUsageIndexVersion >= 13) {
+    database.exec(`
+      CREATE TABLE codex_usage_account_sources (
+        slot INTEGER NOT NULL,
+        day TEXT NOT NULL,
+        key TEXT NOT NULL,
+        PRIMARY KEY(slot, day, key)
+      ) STRICT;
+    `);
+  }
   setModuleVersion(database, "codex-usage-index", codexUsageVersion(definition));
 
   const path = `fixture-codex-session-${definition.tag}`;
@@ -1491,6 +1516,23 @@ function createCodexUsageSchema(database: Database, definition: FixtureDefinitio
     } else {
       accountDay.run(fact.day, fact.observedTokens + 100);
     }
+    if (definition.codexUsageIndexVersion >= 13) {
+      const accountKey = createHash("sha256")
+        .update(`touchgrassbar/usage/v1\0codex-account\0${fact.day}\0fixture-account`)
+        .digest("hex");
+      database
+        .query(
+          `INSERT INTO usage_contributions (provider, day, key, tokens, account, pending)
+           SELECT 'codex', day, ?1, tokens, 1, 0 FROM codex_account_usage_days WHERE day = ?2`,
+        )
+        .run(accountKey, fact.day);
+    }
+  }
+  if (definition.codexUsageIndexVersion >= 13) {
+    database.exec(`
+      INSERT INTO codex_usage_account_sources (slot, day, key)
+      SELECT 1, day, key FROM usage_contributions WHERE provider = 'codex' AND account = 1;
+    `);
   }
 }
 
@@ -1599,8 +1641,18 @@ function createClaudeUsageSchema(database: Database, definition: FixtureDefiniti
   if (schemaVersion === null) {
     throw new Error("Claude usage schema is not available for this fixture.");
   }
-  if (schemaVersion === 8) {
+  if (schemaVersion >= 8) {
     database.exec("ALTER TABLE claude_usage_messages ADD COLUMN work_key TEXT");
+  }
+  if (schemaVersion >= 9) {
+    database.exec(`
+      CREATE TABLE claude_usage_frame_sources (
+        frame_key TEXT NOT NULL,
+        path TEXT NOT NULL,
+        PRIMARY KEY(frame_key, path),
+        FOREIGN KEY(frame_key) REFERENCES claude_usage_frames(frame_key) ON DELETE CASCADE
+      ) STRICT;
+    `);
   }
   setModuleVersion(database, "claude-usage-index", schemaVersion);
 
@@ -1674,6 +1726,14 @@ function createClaudeUsageSchema(database: Database, definition: FixtureDefiniti
       fact.pricingBasis,
       fact.pricingFingerprint,
     );
+  }
+  if (schemaVersion >= 9) {
+    database
+      .query(
+        `INSERT INTO claude_usage_frame_sources (frame_key, path)
+         SELECT frame_key, ?1 FROM claude_usage_frames`,
+      )
+      .run(claudeRootDigest);
   }
   database
     .query(
@@ -1986,6 +2046,9 @@ function validateFixtureContents(
       "sanitized_desktop_state",
       "touchgrassbar_schema_versions",
     ];
+    if (definition.codexUsageIndexVersion >= 13) {
+      expectedTables.push("codex_usage_account_sources");
+    }
     if (definition.codexUsageIndexVersion >= 12) {
       expectedTables.push("codex_usage_file_work", "usage_contributions");
     }
@@ -2000,7 +2063,9 @@ function validateFixtureContents(
       expectedTables.push("provider_settings");
       if (definition.lifecycleVersion >= 6) expectedTables.push("provider_accounts");
     }
-    if (definition.hasClaudeUsageIndex) {
+    const expectedClaudeVersion = claudeUsageVersion(definition);
+    if (expectedClaudeVersion !== null) {
+      if (expectedClaudeVersion >= 9) expectedTables.push("claude_usage_frame_sources");
       expectedTables.push(
         "claude_usage_daily",
         "claude_usage_files",
@@ -2107,7 +2172,6 @@ function validateFixtureContents(
         version: readModelVersion(definition),
       },
     ];
-    const expectedClaudeVersion = claudeUsageVersion(definition);
     if (expectedClaudeVersion !== null) {
       expectedModuleVersions.push({
         module: "claude-usage-index",
@@ -2189,6 +2253,31 @@ function validateFixtureContents(
       (!definition.hasClaudeUsageIndex && entry.expectedState.usage.claude.length !== 0)
     ) {
       throw new Error(`The retained usage state is wrong for ${definition.tag}.`);
+    }
+    if (definition.codexUsageIndexVersion >= 13) {
+      const days = stringRows(
+        database,
+        `SELECT day FROM codex_usage_account_sources
+         JOIN usage_contributions USING(day, key)
+         JOIN codex_account_usage_days USING(day, tokens)
+         JOIN provider_accounts USING(slot, provider)
+         WHERE provider = 'codex' AND account = 1 AND pending = 0 ORDER BY day`,
+      );
+      if (
+        JSON.stringify(days) !==
+        JSON.stringify(entry.expectedState.usage.codex.map(({ day }) => day))
+      ) {
+        throw new Error(`The Codex account sources are wrong for ${definition.tag}.`);
+      }
+    }
+    if (expectedClaudeVersion !== null && expectedClaudeVersion >= 9) {
+      const roots = stringRows(database, "SELECT path FROM claude_usage_frame_sources");
+      if (
+        roots.length !== entry.expectedState.usage.claude.length ||
+        roots.some((root) => root !== claudeRootDigest)
+      ) {
+        throw new Error(`The Claude frame sources are wrong for ${definition.tag}.`);
+      }
     }
 
     const updateColumns = stringRows(

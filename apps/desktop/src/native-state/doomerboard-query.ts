@@ -4,6 +4,7 @@ import {
   doomerboardViewSchema,
   type AddTokenmaxxerOutcome,
   type DoomerboardView,
+  type DoomerboardRowV1,
 } from "@touchgrass/contracts";
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
 
@@ -28,6 +29,24 @@ const allDoomerboardSelections: readonly DoomerboardQuery[] = doomerboardAudienc
 type DoomerboardPortOutcome<Value> =
   | { ok: true; value: Value }
   | { fault: { code: "doomerboard-unavailable" }; ok: false };
+
+type DoomerboardPrice = { usd: number; coverage: number };
+
+function doomerboardPrice(
+  source: Pick<DoomerboardRowV1, "apiEquivalentCostUsd" | "apiEquivalentCostCoveragePercent">,
+): DoomerboardPrice | undefined {
+  if (source.apiEquivalentCostUsd == null) return undefined;
+  return {
+    usd: source.apiEquivalentCostUsd,
+    coverage: source.apiEquivalentCostCoveragePercent ?? 100,
+  };
+}
+
+// Keep earlier estimates separate from the current public scores. The cache
+// key includes the profile, UTC day, audience, provider and period.
+type CachedDoomerboard = DoomerboardView & {
+  previousPrices?: Readonly<Record<string, DoomerboardPrice>>;
+};
 
 type DoomerboardQuery = {
   audience: "global" | "mine";
@@ -308,14 +327,34 @@ function createDoomerboardQueryOptions({
 }: CreateDoomerboardQueryOptionsInput) {
   return queryOptions({
     gcTime: doomerboardRankingDayCacheTimeMs,
-    queryFn: async (): Promise<DoomerboardView> => {
+    queryFn: async ({ client, queryKey }): Promise<CachedDoomerboard> => {
       const outcome = await scheduleDoomerboardRead(native, selection, profileKey, rankingDay);
       if (!outcome.ok) throw new Error("Doomerboard unavailable");
       const parsed = doomerboardViewSchema.safeParse(outcome.value);
       if (!parsed.success || parsed.data.status !== "ready") {
         throw new Error("Doomerboard unavailable");
       }
-      return parsed.data;
+      const previous = client.getQueryData<CachedDoomerboard>(queryKey);
+      if (previous?.status !== "ready") return parsed.data;
+      const incomplete = new Set<string>();
+      for (const row of parsed.data.rows) {
+        if (
+          row.apiEquivalentCostUsd == null ||
+          (row.apiEquivalentCostCoveragePercent ?? 100) < 100
+        ) {
+          incomplete.add(row.touchGrassId);
+        }
+      }
+      if (!incomplete.size) return parsed.data;
+      const previousPrices: Record<string, DoomerboardPrice> = {};
+      for (const row of previous.rows) {
+        if (!incomplete.has(row.touchGrassId)) continue;
+        // A combined read can return one provider while the other is still syncing.
+        const earlier = previous.previousPrices?.[row.touchGrassId];
+        const price = earlier?.coverage === 100 ? earlier : (doomerboardPrice(row) ?? earlier);
+        if (price != null) previousPrices[row.touchGrassId] = price;
+      }
+      return Object.keys(previousPrices).length ? { ...parsed.data, previousPrices } : parsed.data;
     },
     queryKey: doomerboardQueryKey(profileKey, rankingDay, selection),
     refetchInterval: doomerboardStaleTimeMs,
@@ -404,9 +443,17 @@ export {
   currentRankingDay,
   defaultDoomerboardQuery,
   doomerboardAudienceKey,
+  doomerboardPrice,
   doomerboardProfileAudienceFilter,
   doomerboardRankingDayKey,
   prefetchDoomerboardSelections,
   removeTokenmaxxerAndRefresh,
 };
-export type { DoomerboardPort, DoomerboardPortOutcome, DoomerboardQuery, DoomerboardQueryPort };
+export type {
+  CachedDoomerboard,
+  DoomerboardPort,
+  DoomerboardPortOutcome,
+  DoomerboardPrice,
+  DoomerboardQuery,
+  DoomerboardQueryPort,
+};

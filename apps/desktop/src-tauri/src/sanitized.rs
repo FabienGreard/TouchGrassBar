@@ -797,6 +797,7 @@ pub(crate) type UsageSyncRequest = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct UsageSyncRequests {
+    after_refresh: AtomicBool,
     request: Mutex<Option<UsageSyncRequest>>,
 }
 
@@ -1717,6 +1718,9 @@ impl CachedProjection {
     fn panel_snapshot(&self) -> Result<SanitizedDesktopStateV3, &'static str> {
         let state = self.state.lock().map_err(|_| "native state unavailable")?;
         let mut snapshot = state.snapshot.clone();
+        if let Some(history) = &snapshot.usage_history {
+            history.apply_to_panel(&mut snapshot.providers);
+        }
         for provider in &state.first_observation_waits {
             if let Some(presentation) = snapshot.provider_mut(*provider) {
                 presentation.usage.scan_status = UsageScanStatus::Indexing;
@@ -2043,24 +2047,20 @@ impl CachedProjection {
             refreshed = transitioned;
         }
         if (matches!(&usage_sync, UsageSyncCommit::QueueCurrent(_))
-            || provider_enablement_change.is_some())
+            || provider_enablement_change.is_some()
+            || (cached.usage_history.is_some() && refreshed.usage_history.is_none()))
             && let ReadModelStore::Persistent(persistent) = &*store
         {
-            refreshed.usage_history = crate::usage_history::load(
+            refreshed.usage_history = crate::usage_history::load_for_panel(
                 &persistent.connection,
                 now,
                 &refreshed.providers,
                 &enabled_providers,
-            )
-            .ok()
-            .filter(|history| {
-                history.scopes.iter().any(|scope| {
-                    scope
-                        .days
-                        .iter()
-                        .any(|day| !matches!(day.total, UsageTotal::Unavailable))
-                })
-            });
+            );
+            if let Some(history) = &mut refreshed.usage_history {
+                history.align_window_prices(&mut refreshed.providers);
+                refreshed.refresh_combined_usage();
+            }
         }
         refreshed.generated_at.clone_from(&cached.generated_at);
         refreshed.revision.clone_from(&cached.revision);
@@ -2073,9 +2073,22 @@ impl CachedProjection {
             ReadModelStore::Persistent(persistent) if persistent.persistence_recovery_pending
         );
         if refreshed == cached && !force_revision && !persistence_recovery_pending {
+            // A replay can retire duplicate work without changing the displayed
+            // totals. Wake the uploader even when the panel needs no revision.
+            let pending_usage_changed = if matches!(usage_sync, UsageSyncCommit::QueueCurrent(_))
+                && cached.sync.status == SyncStatus::Synced
+                && let ReadModelStore::Persistent(persistent) = &*store
+                && let Some(generation) = persistent.active_mac_generation
+            {
+                persistent
+                    .pending_usage_batch(generation, now, &enabled_providers)?
+                    .is_some_and(|batch| batch.has_contributions())
+            } else {
+                false
+            };
             return Ok(SnapshotCommitOutcome {
                 notice: None,
-                pending_usage_changed: false,
+                pending_usage_changed,
                 persistence_failed: false,
             });
         }
@@ -2729,7 +2742,16 @@ impl CoordinatorWorker {
                 }
                 RefreshRunResult::Cancelled => {}
             }
-            self.inbox.in_flight.store(false, Ordering::Release);
+            // Pair with the uploader's recheck. An upload deferred by this
+            // scan must wake even if the scan did not change the panel.
+            self.inbox.in_flight.store(false, Ordering::SeqCst);
+            if self
+                .usage_sync_requests
+                .after_refresh
+                .swap(false, Ordering::SeqCst)
+            {
+                self.usage_sync_requests.request();
+            }
         }
     }
 
@@ -3408,6 +3430,26 @@ impl NativeCore {
             ),
             ReadModelStore::Memory => Ok(None),
         }?;
+        // The scanner saves work before publishing its priced snapshot.
+        // Do not race that snapshot with newer counts. History, corrections
+        // and changes already covered by the snapshot can still drain.
+        let in_flight = &self.inner.coordinator.inbox.in_flight;
+        if let Some(batch) = &pending
+            && in_flight.load(Ordering::Acquire)
+            && let ReadModelStore::Persistent(db) = &*store
+            && batch
+                .contributions_ahead_of_snapshot(&db.connection, self.inner.clock.now())
+                .map_err(|_| "native state persistence unavailable")?
+        {
+            self.inner
+                .usage_sync_requests
+                .after_refresh
+                .store(true, Ordering::SeqCst);
+            // Completion may have raced the first check. Continue now if it did.
+            if in_flight.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+        }
         if let Some(batch) = &mut pending
             && let SanitizedProfileOutcome::Ready { touch_grass_id, .. } =
                 self.inner.projection.snapshot()?.profile
@@ -4414,7 +4456,7 @@ pub(crate) fn validate_usage_total(usage: &UsageTotal) -> Result<(), &'static st
     }
 }
 
-fn unavailable_periods() -> UsagePeriods {
+pub(crate) fn unavailable_periods() -> UsagePeriods {
     UsagePeriods {
         scan_status: UsageScanStatus::Unavailable,
         today_scan_status: UsageScanStatus::Unavailable,
@@ -7166,6 +7208,127 @@ mod tests {
     }
 
     #[test]
+    fn new_work_waits_for_the_priced_snapshot_while_the_scan_is_running() {
+        let database = TestDatabase::new();
+        let now = test_time();
+        let gate = Arc::new(RefreshGate::new());
+        let source = ScriptedRefreshSource::new([Ok(Some(observed_state(now, 42)))])
+            .with_first_refresh_gate(gate.clone());
+        let core = NativeCore::open_without_launch(
+            &database.0,
+            Arc::new(FixtureClock::new(now)),
+            Arc::new(source),
+        )
+        .unwrap();
+        core.activate_usage_sync_generation(1).unwrap();
+        if let Some(activation) = core.pending_usage_sync_batch(1).unwrap() {
+            core.acknowledge_usage_sync(&activation, &[]).unwrap();
+        }
+        let db = Connection::open(&database.0).unwrap();
+        crate::providers::contributions::install_schema(&db).unwrap();
+        db.execute(
+            "INSERT INTO usage_contributions (provider, day, key, tokens, account)
+             VALUES ('codex', ?1, ?2, 42, 0)",
+            [now.date().to_string(), "b".repeat(64)],
+        )
+        .unwrap();
+        let activated_at = (now.unix_timestamp_nanos() / 1_000_000) as u64;
+        core.request_refresh(RefreshSource::Manual).unwrap();
+        gate.started.wait();
+        let early = core.prepare_usage_sync_attempt(1, activated_at);
+        gate.release.wait();
+        core.wait_for_refresh_completion().unwrap();
+        assert!(early.unwrap().is_none());
+        let priced = core
+            .prepare_usage_sync_attempt(1, activated_at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(priced.snapshots()[0].observed_tokens, 42);
+        core.acknowledge_usage_sync(
+            &priced,
+            &[crate::usage_sync::UsageSyncAcknowledgement {
+                provider: CodingProvider::Codex,
+                ranking_day: now.date().to_string(),
+                revision: priced.snapshots()[0].revision,
+                outcome: crate::usage_sync::AcknowledgementOutcome::Committed,
+            }],
+        )
+        .unwrap();
+        assert!(
+            core.prepare_usage_sync_attempt(1, activated_at)
+                .unwrap()
+                .unwrap()
+                .has_contributions()
+        );
+    }
+
+    #[test]
+    fn unchanged_refresh_sends_pending_work_corrections_without_a_new_panel_revision() {
+        use crate::usage_sync::{AcknowledgementOutcome, UsageSyncAcknowledgement};
+
+        let database = TestDatabase::new();
+        let same_usage = observed_state(test_time(), 42);
+        let source = Arc::new(ScriptedRefreshSource::new([
+            Ok(Some(same_usage.clone())),
+            Ok(Some(same_usage.clone())),
+            Ok(Some(same_usage)),
+        ]));
+        let core = NativeCore::open_without_launch(
+            &database.0,
+            Arc::new(FixtureClock::new(test_time())),
+            source,
+        )
+        .unwrap();
+        let refresh = || {
+            core.request_refresh(RefreshSource::Manual).unwrap();
+            core.wait_for_refresh_completion().unwrap();
+        };
+        refresh();
+        core.activate_usage_sync_generation(1).unwrap();
+        let sent = core.pending_usage_sync_batch(1).unwrap().unwrap();
+        let acknowledgements = sent
+            .snapshots()
+            .iter()
+            .map(|snapshot| UsageSyncAcknowledgement {
+                provider: snapshot.provider,
+                ranking_day: snapshot.ranking_day.clone(),
+                revision: snapshot.revision,
+                outcome: AcknowledgementOutcome::Committed,
+            })
+            .collect::<Vec<_>>();
+        core.acknowledge_usage_sync(&sent, &acknowledgements)
+            .unwrap();
+        assert!(core.pending_usage_sync_batch(1).unwrap().is_none());
+
+        let revision = core.panel_state().unwrap().revision;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let observed_requests = Arc::clone(&requests);
+        core.install_usage_sync_request(Arc::new(move || {
+            observed_requests.fetch_add(1, Ordering::AcqRel);
+        }))
+        .unwrap();
+        refresh();
+        assert_eq!(requests.load(Ordering::Acquire), 0);
+        let db = Connection::open(&database.0).unwrap();
+        crate::providers::contributions::install_schema(&db).unwrap();
+        db.execute(
+            "INSERT INTO usage_contributions (provider, day, key, tokens, account)
+             VALUES ('codex', ?1, ?2, 0, 0)",
+            [test_time().date().to_string(), "a".repeat(64)],
+        )
+        .unwrap();
+        assert!(
+            core.pending_usage_sync_batch(1)
+                .unwrap()
+                .unwrap()
+                .has_contributions()
+        );
+        refresh();
+        assert_eq!(core.panel_state().unwrap().revision, revision);
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
     fn lower_revision_conflict_stops_without_an_immediate_retry() {
         use crate::usage_sync::{AcknowledgementOutcome, UsageSyncAcknowledgement};
 
@@ -8405,6 +8568,32 @@ mod tests {
         accounts::set_connected(&db, provider, 1, false).unwrap();
         core.provider_accounts_changed(provider).unwrap();
         assert!(selected().is_null());
+        // A retained upload must not bleed back into the disconnected chart.
+        let panel = core.panel_state().unwrap();
+        assert_eq!(panel.combined_usage.today, UsageTotal::Unavailable);
+        assert_eq!(panel.providers[0].usage, unavailable_periods());
+        assert_eq!(panel.top_model_usage, None);
+        let upload = core.inner.projection.snapshot().unwrap();
+        assert_eq!(
+            upload.combined_usage.today,
+            observed_state(test_time(), 42).combined_usage.today
+        );
+        drop(core);
+        let restored =
+            NativeCore::open_without_launch(&db, Arc::new(FixtureClock::new(test_time())), source)
+                .unwrap();
+        assert_eq!(
+            restored.panel_state().unwrap().combined_usage.today,
+            UsageTotal::Unavailable
+        );
+        for slot in [1, 2] {
+            accounts::set_connected(&db, provider, slot, true).unwrap();
+            restored.provider_accounts_changed(provider).unwrap();
+        }
+        assert_eq!(
+            restored.panel_state().unwrap().combined_usage.today,
+            upload.combined_usage.today
+        );
     }
 
     #[test]

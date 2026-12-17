@@ -156,6 +156,8 @@ pub struct DoomerboardRowV1 {
     #[schemars(range(min = 1, max = 9007199254740991_u64))]
     pub token_score: u64,
     pub api_equivalent_cost_usd: Option<f64>,
+    #[schemars(range(min = 0, max = 100))]
+    pub api_equivalent_cost_coverage_percent: Option<f64>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize)]
@@ -1353,9 +1355,9 @@ fn parse_add_tokenmaxxer_status(value: Value) -> Option<AddTokenmaxxerStatusV1> 
     }
 }
 
-fn parse_cost(value: &Value) -> Option<Option<f64>> {
+fn parse_cost(value: &Value) -> Option<(Option<f64>, Option<f64>)> {
     if matches!(value, Value::Null) {
-        return Some(None);
+        return Some((None, None));
     }
     let Value::Object(object) = value else {
         return None;
@@ -1367,7 +1369,13 @@ fn parse_cost(value: &Value) -> Option<Option<f64>> {
         return None;
     }
     let micros = object.get("micros").and_then(nonnegative_safe_integer)?;
-    Some(Some(micros as f64 / 1_000_000.0))
+    let coverage = match object.get("coveragePercent")? {
+        Value::Null => None,
+        Value::Float64(value) if (0.0..=100.0).contains(value) => Some(*value),
+        Value::Int64(value) if (0..=100).contains(value) => Some(*value as f64),
+        _ => return None,
+    };
+    Some((Some(micros as f64 / 1_000_000.0), coverage))
 }
 
 fn parse_row(value: Value) -> Option<DoomerboardRowV1> {
@@ -1404,13 +1412,15 @@ fn parse_row(value: Value) -> Option<DoomerboardRowV1> {
     if token_score == 0 {
         return None;
     }
-    let api_equivalent_cost_usd = parse_cost(object.get("apiEquivalentCost")?)?;
+    let (api_equivalent_cost_usd, api_equivalent_cost_coverage_percent) =
+        parse_cost(object.get("apiEquivalentCost")?)?;
     Some(DoomerboardRowV1 {
         display_name,
         touch_grass_id,
         rank,
         token_score,
         api_equivalent_cost_usd,
+        api_equivalent_cost_coverage_percent,
     })
 }
 
@@ -2096,6 +2106,44 @@ mod tests {
             parse_add_tokenmaxxer_status(Value::Object(private_outcome)),
             None
         );
+    }
+
+    #[test]
+    fn keeps_modeled_public_price_coverage_bounded_and_optional() {
+        let row_with = |value| {
+            let Value::Object(mut entry) = row("TG-234567", 1, 500) else {
+                unreachable!()
+            };
+            let Value::Object(price) = entry.get_mut("apiEquivalentCost").unwrap() else {
+                unreachable!()
+            };
+            price.insert("quality".to_owned(), Value::String("modeled".to_owned()));
+            price.insert("coveragePercent".to_owned(), value);
+            parse_row(Value::Object(entry))
+        };
+        let parsed = row_with(Value::Float64(14.25)).unwrap();
+        assert_eq!(parsed.api_equivalent_cost_usd, Some(12.5));
+        assert_eq!(parsed.api_equivalent_cost_coverage_percent, Some(14.25));
+        assert_eq!(
+            row_with(Value::Null)
+                .unwrap()
+                .api_equivalent_cost_coverage_percent,
+            None
+        );
+        assert_eq!(
+            row_with(Value::Int64(100))
+                .unwrap()
+                .api_equivalent_cost_coverage_percent,
+            Some(100.0)
+        );
+        for value in [
+            Value::Float64(f64::NAN),
+            Value::Float64(100.1),
+            Value::Int64(-1),
+            Value::Boolean(false),
+        ] {
+            assert!(row_with(value).is_none());
+        }
     }
 
     #[test]
