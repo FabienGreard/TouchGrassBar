@@ -5970,68 +5970,103 @@ struct CopiedWork {
 
 type CopiesByDay = BTreeMap<Date, BTreeMap<String, CopiedWork>>;
 
-// Limit temporary memory even when many sessions are active. A collision, a
-// duplicate, or a full set leaves the decision to the exact ranking query.
-const MAX_WORK_FINGERPRINTS: usize = 65_536;
+// Two MiB for sorted (fingerprint, rowid) pairs. If either bound is
+// exceeded, SQLite ranks all rows, with the same eligibility and tie rules.
+const MAX_WORK_FINGERPRINTS: usize = 131_072;
+const MAX_WORK_CANDIDATES: usize = 4_096;
 
-fn work_keys_are_unique(
+fn duplicate_candidates(
     connection: &Connection,
     cutoff: Date,
     today: Date,
     limit: usize,
-) -> Result<bool, ()> {
-    use std::collections::{HashSet, hash_map::RandomState};
+) -> Result<Option<Vec<i64>>, ()> {
+    use std::collections::hash_map::RandomState;
     use std::hash::BuildHasher;
 
-    // Include excluded files too. If the full set is unique, every subset is
-    // unique. This avoids a join and a temporary sort on ordinary refreshes.
+    // Include excluded files too. A collision can only add candidates.
+    // The SQL query always compares the original day and key.
     let mut statement = connection
-        .prepare_cached("SELECT day, key FROM codex_usage_file_work WHERE day BETWEEN ?1 AND ?2")
+        .prepare_cached(
+            "SELECT rowid, day, key FROM codex_usage_file_work WHERE day BETWEEN ?1 AND ?2",
+        )
         .map_err(|_| ())?;
     let mut rows = statement
         .query(params![cutoff.to_string(), today.to_string()])
         .map_err(|_| ())?;
     let hash = RandomState::new();
-    let mut seen = HashSet::new();
+    let mut work = Vec::new();
     while let Some(row) = rows.next().map_err(|_| ())? {
-        let day = row.get_ref(0).map_err(|_| ())?.as_bytes().map_err(|_| ())?;
-        let key = row.get_ref(1).map_err(|_| ())?.as_bytes().map_err(|_| ())?;
-        if seen.len() >= limit || !seen.insert(hash.hash_one((day, key))) {
-            return Ok(false);
+        if work.len() == limit {
+            return Ok(None);
+        }
+        let day = row.get_ref(1).map_err(|_| ())?.as_bytes().map_err(|_| ())?;
+        let key = row.get_ref(2).map_err(|_| ())?.as_bytes().map_err(|_| ())?;
+        work.push((
+            hash.hash_one((day, key)),
+            row.get::<_, i64>(0).map_err(|_| ())?,
+        ));
+    }
+    work.sort_unstable_by_key(|item| item.0);
+    let mut candidates = Vec::new();
+    for group in work.chunk_by(|a, b| a.0 == b.0) {
+        if group.len() > 1 {
+            if candidates.len() + group.len() > MAX_WORK_CANDIDATES {
+                return Ok(None);
+            }
+            candidates.extend(group.iter().map(|item| item.1));
         }
     }
-    Ok(true)
+    Ok(Some(candidates))
 }
 
 // Retain the largest observation of each response. File paths only break ties
 // locally and never become the identity of the response.
 fn copied_work(connection: &Connection, cutoff: Date, today: Date) -> Result<CopiesByDay, ()> {
-    if work_keys_are_unique(connection, cutoff, today, MAX_WORK_FINGERPRINTS)? {
+    let candidates = duplicate_candidates(connection, cutoff, today, MAX_WORK_FINGERPRINTS)?;
+    if candidates.as_ref().is_some_and(Vec::is_empty) {
         return Ok(CopiesByDay::new());
     }
-    let mut statement = connection
-        .prepare_cached(
-            "WITH ranked AS (
-             SELECT w.day, w.path, w.tokens, w.key, ROW_NUMBER() OVER (
+    // A separate statement lets SQLite seek by rowid for sparse copies.
+    let filter = if candidates.is_some() {
+        "AND w.rowid IN (SELECT value FROM json_each(?4))"
+    } else {
+        ""
+    };
+    // Keep only row IDs in the ranked result. This also reduces the size of
+    // SQLite's temporary sort when the full range needs an exact check.
+    let query = format!(
+        "WITH ranked AS (
+             SELECT w.rowid AS id, ROW_NUMBER() OVER (
                  PARTITION BY w.day, w.key ORDER BY w.tokens DESC, f.completion_state = 'missing', w.path
              ) AS occurrence
              FROM codex_usage_file_work w JOIN codex_usage_files f ON f.path = w.path
              WHERE f.parser_version = ?1 AND f.accounting_ready = 1
-               AND f.usage_excluded = 0 AND w.day BETWEEN ?2 AND ?3
+               AND f.usage_excluded = 0 AND w.day BETWEEN ?2 AND ?3 {filter}
          )
-         SELECT r.day, r.path, SUM(r.tokens), d.observed_tokens, MAX(r.key LIKE 'unattributed:%')
-         FROM ranked r JOIN codex_usage_file_days d USING(day, path)
-         WHERE r.occurrence > 1 GROUP BY r.day, r.path",
-        )
-        .map_err(|_| ())?;
+         SELECT w.day, w.path, SUM(w.tokens), d.observed_tokens, MAX(w.key LIKE 'unattributed:%')
+         FROM ranked r JOIN codex_usage_file_work w ON w.rowid = r.id
+         JOIN codex_usage_file_days d USING(day, path)
+         WHERE r.occurrence > 1 GROUP BY w.day, w.path"
+    );
+    let mut statement = connection.prepare_cached(&query).map_err(|_| ())?;
     let mut result = CopiesByDay::new();
-    let mut rows = statement
-        .query(params![
+    let mut rows = if let Some(ids) = candidates {
+        let ids = serde_json::to_string(&ids).map_err(|_| ())?;
+        statement.query(params![
+            ROLLOUT_PARSER_VERSION,
+            cutoff.to_string(),
+            today.to_string(),
+            ids
+        ])
+    } else {
+        statement.query(params![
             ROLLOUT_PARSER_VERSION,
             cutoff.to_string(),
             today.to_string()
         ])
-        .map_err(|_| ())?;
+    }
+    .map_err(|_| ())?;
     while let Some(row) = rows.next().map_err(|_| ())? {
         let day = parse_ranking_day(&row.get::<_, String>(0).map_err(|_| ())?)?;
         result.entry(day).or_default().insert(
@@ -6057,6 +6092,11 @@ fn distinct_bucket(copies: &CopiesByDay, day: Date, path: &str, tokens: u64) -> 
     }
 }
 
+enum UsageRead<'a> {
+    Scan,
+    History(Option<&'a mut crate::usage_history::ProviderHistoryDetail>),
+}
+
 fn read_indexed_usage(
     connection: &Connection,
     cutoff: Date,
@@ -6064,7 +6104,15 @@ fn read_indexed_usage(
     scan_status: UsageScanStatus,
     scan_scope_known: bool,
     latest_pending_modified_hint: Option<OffsetDateTime>,
+    projection: UsageRead<'_>,
 ) -> Result<LocalUsageObservation, ()> {
+    // Keep the row IDs and all projections on one SQLite snapshot. A caller
+    // that already owns a transaction also owns its snapshot.
+    let _snapshot = connection
+        .is_autocommit()
+        .then(|| connection.unchecked_transaction())
+        .transpose()
+        .map_err(|_| ())?;
     let cutoff_modified_ns =
         i64::try_from(cutoff.midnight().assume_utc().unix_timestamp_nanos()).map_err(|_| ())?;
     let mut stored_pricing_bases = BTreeMap::<Date, Option<String>>::new();
@@ -6249,7 +6297,7 @@ fn read_indexed_usage(
     }
     // Disconnected folders can still contribute retained work. Equal totals
     // alone do not prove which account owns those records.
-    let mut multiple_account_days = if crate::providers::accounts::has_additional_folders(
+    let multiple_account_days = if crate::providers::accounts::has_additional_folders(
         connection,
         crate::providers::CodingProvider::Codex,
     )
@@ -6257,27 +6305,41 @@ fn read_indexed_usage(
     {
         rows.keys().copied().collect()
     } else {
-        BTreeSet::new()
+        let mut days = BTreeSet::new();
+        let mut accounts = connection
+            .prepare_cached(
+                "SELECT day FROM usage_contributions
+                 WHERE provider='codex' AND account=1 AND day BETWEEN ?1 AND ?2
+                 GROUP BY day HAVING COUNT(*) > 1",
+            )
+            .map_err(|_| ())?;
+        for day in accounts
+            .query_map(params![cutoff.to_string(), today.to_string()], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|_| ())?
+        {
+            days.insert(parse_ranking_day(&day.map_err(|_| ())?)?);
+        }
+        days
     };
-    let mut accounts = connection
-        .prepare_cached(
-            "SELECT day FROM usage_contributions
-         WHERE provider='codex' AND account=1 AND day BETWEEN ?1 AND ?2
-         GROUP BY day HAVING COUNT(*) > 1",
-        )
-        .map_err(|_| ())?;
-    for day in accounts
-        .query_map(params![cutoff.to_string(), today.to_string()], |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(|_| ())?
-    {
-        multiple_account_days.insert(parse_ranking_day(&day.map_err(|_| ())?)?);
-    }
-    let models = model_usage(connection, today, today, &copies)?;
-    let top_model_usage = crate::providers::select_top_model_usage(
-        models.into_iter().map(|m| (m.key, m.display, m.tokens)),
-    );
+    // The rank of a response is local to its UTC day. Reuse it for all
+    // chart buckets and skip model detail entirely for daily sync.
+    let top_model_usage = match projection {
+        UsageRead::Scan => {
+            let models = model_usage(connection, today, today, &copies)?;
+            crate::providers::select_top_model_usage(
+                models.into_iter().map(|m| (m.key, m.display, m.tokens)),
+            )
+        }
+        UsageRead::History(detail) => {
+            if let Some(detail) = detail {
+                detail.models = model_usage(connection, cutoff, today, &copies)?;
+                detail.hours = hourly_usage(connection, today, &copies)?;
+            }
+            None
+        }
+    };
     Ok(LocalUsageObservation {
         multiple_account_days,
         daily: rows,
@@ -6295,11 +6357,11 @@ fn read_indexed_usage(
     })
 }
 
-pub(crate) fn load_hourly_usage(
+fn hourly_usage(
     connection: &Connection,
     today: Date,
+    copies: &CopiesByDay,
 ) -> Result<Vec<crate::usage_history::HourPart>, ()> {
-    let copies = copied_work(connection, today, today)?;
     let manifest = pricing_manifest();
     let mut unknown_models = BTreeMap::new();
     let mut statement = connection.prepare(
@@ -6334,7 +6396,7 @@ pub(crate) fn load_hourly_usage(
         let (hour, model, pricing_input, mode, usage, complete, observed_at, path) =
             row.map_err(|_| ())?;
         usage.validate()?;
-        let Some(tokens) = distinct_bucket(&copies, today, &path, usage.total) else {
+        let Some(tokens) = distinct_bucket(copies, today, &path, usage.total) else {
             return Ok(Vec::new());
         };
         if tokens == 0 {
@@ -6383,19 +6445,6 @@ pub(crate) fn load_hourly_usage(
     Ok(hours)
 }
 
-pub(crate) fn load_model_usage_history(
-    connection: &Connection,
-    today: Date,
-) -> Result<Vec<crate::usage_history::ModelDay>, ()> {
-    let cutoff = today - Duration::days(29);
-    model_usage(
-        connection,
-        cutoff,
-        today,
-        &copied_work(connection, cutoff, today)?,
-    )
-}
-
 fn model_usage(
     connection: &Connection,
     cutoff: Date,
@@ -6404,14 +6453,22 @@ fn model_usage(
 ) -> Result<Vec<crate::usage_history::ModelDay>, ()> {
     let manifest = pricing_manifest();
     let mut unknown_models = BTreeMap::new();
-    let mut statement = connection
-        .prepare(
-            "SELECT d.day, d.model, SUM(d.observed_tokens), d.path
+    // A single day can use the day index. For a chart, visit eligible
+    // files first so the (path, day, model, ...) key groups pricing tiers
+    // before SQLite sorts the much smaller result in display order.
+    let query = if cutoff == today {
+        "SELECT d.day, d.model, SUM(d.observed_tokens), d.path
          FROM codex_usage_file_model_days d JOIN codex_usage_files f ON f.path = d.path
          WHERE f.parser_version = ?1 AND f.accounting_ready = 1 AND f.usage_excluded = 0
-           AND d.day BETWEEN ?2 AND ?3 GROUP BY d.day, d.model, d.path",
-        )
-        .map_err(|_| ())?;
+           AND d.day BETWEEN ?2 AND ?3 GROUP BY d.day, d.model, d.path"
+    } else {
+        "SELECT d.day, d.model, SUM(d.observed_tokens), f.path
+         FROM codex_usage_files f CROSS JOIN codex_usage_file_model_days d ON f.path = d.path
+         WHERE f.parser_version = ?1 AND f.accounting_ready = 1 AND f.usage_excluded = 0
+           AND d.day BETWEEN ?2 AND ?3
+         GROUP BY f.path, d.day, d.model ORDER BY d.day, d.model, f.path"
+    };
+    let mut statement = connection.prepare(query).map_err(|_| ())?;
     let mut models = Vec::new();
     let mut ambiguous = BTreeSet::new();
     let mut rows = statement
@@ -6569,6 +6626,7 @@ fn index_local_usage_roots(
             UsageScanStatus::Unavailable,
             false,
             None,
+            UsageRead::Scan,
         )
         .ok();
     }
@@ -6655,6 +6713,7 @@ fn index_local_usage_roots(
             UsageScanStatus::Indexing,
             false,
             None,
+            UsageRead::Scan,
         )
         .inspect_err(|_| failure_capture::database_failure(database_path, "codex-usage-index"))
         .ok()?;
@@ -6719,6 +6778,7 @@ fn index_local_usage_roots(
             UsageScanStatus::Unavailable,
             false,
             None,
+            UsageRead::Scan,
         )
         .inspect_err(|_| failure_capture::database_failure(database_path, "codex-usage-index"))
         .ok()?;
@@ -7190,6 +7250,7 @@ fn index_local_usage_roots(
         scan_status,
         traversal_complete && !failed,
         latest_pending_modified_at,
+        UsageRead::Scan,
     )
     .inspect_err(|_| failure_capture::database_failure(database_path, "codex-usage-index"))
     .ok()
@@ -7656,6 +7717,7 @@ pub(crate) fn load_daily_usage_history(
     now: OffsetDateTime,
     anchor_day: Date,
     length: i64,
+    detail: Option<&mut crate::usage_history::ProviderHistoryDetail>,
 ) -> Result<BTreeMap<Date, UsageTotal>, ()> {
     if !(1..=60).contains(&length) {
         return Err(());
@@ -7671,6 +7733,7 @@ pub(crate) fn load_daily_usage_history(
         UsageScanStatus::Complete,
         true,
         None,
+        UsageRead::History(detail),
     )?;
     let evidence = provider_usage_evidence(
         account.as_ref().map(|cached| &cached.observation),
@@ -7818,10 +7881,16 @@ mod tests {
             assert_eq!(local.daily[&now.date()].observed_tokens, 140);
             assert_eq!(local.top_model_usage.unwrap().observed_tokens, 140);
             let connection = Connection::open(&first.database).unwrap();
-            let hours = load_hourly_usage(&connection, now.date()).unwrap();
-            assert_eq!(hours.iter().map(|hour| hour.tokens).sum::<u64>(), 140);
-            let models = load_model_usage_history(&connection, now.date()).unwrap();
-            assert_eq!(models.iter().map(|model| model.tokens).sum::<u64>(), 140);
+            let (_, detail) =
+                crate::providers::load_chart_history(&connection, now, now.date()).unwrap();
+            assert_eq!(
+                detail.hours.iter().map(|hour| hour.tokens).sum::<u64>(),
+                140
+            );
+            assert_eq!(
+                detail.models.iter().map(|model| model.tokens).sum::<u64>(),
+                140
+            );
         }
         let retained = scan(&first, now + Duration::days(59));
         assert_eq!(retained.daily[&now.date()].observed_tokens, 140);
@@ -7850,6 +7919,7 @@ mod tests {
                 after,
                 after.date(),
                 60,
+                None,
             )
             .unwrap()
         };
@@ -7898,6 +7968,7 @@ mod tests {
             now,
             now.date(),
             1,
+            None,
         )
         .unwrap();
         assert!(matches!(
@@ -8048,15 +8119,13 @@ mod tests {
             assert_eq!(local.daily[&now.date()].observed_tokens, expected);
             assert_eq!(local.top_model_usage.unwrap().observed_tokens, expected);
             let connection = Connection::open(&fixture.database).unwrap();
+            let (_, detail) =
+                crate::providers::load_chart_history(&connection, now, now.date()).unwrap();
             assert_eq!(
-                load_model_usage_history(&connection, now.date())
-                    .unwrap()
-                    .iter()
-                    .map(|m| m.tokens)
-                    .sum::<u64>(),
+                detail.models.iter().map(|m| m.tokens).sum::<u64>(),
                 expected
             );
-            load_hourly_usage(&connection, now.date()).unwrap()
+            detail.hours
         };
         let hours = check_models(100);
         assert_eq!(hours.iter().map(|h| h.tokens).sum::<u64>(), 100);
@@ -8636,6 +8705,7 @@ mod tests {
                 now,
                 now.date(),
                 1,
+                None,
             )
             .unwrap()
         };
@@ -8676,7 +8746,8 @@ mod tests {
         store_account_usage(Some(db), Some("A"), &observation, now).unwrap();
         index_local_usage_at(db, &fixture.root, now).unwrap();
         let history =
-            load_daily_usage_history(&Connection::open(db).unwrap(), now, now.date(), 1).unwrap();
+            load_daily_usage_history(&Connection::open(db).unwrap(), now, now.date(), 1, None)
+                .unwrap();
         assert!(matches!(
             history[&now.date()],
             UsageTotal::Current {
@@ -8854,6 +8925,7 @@ mod tests {
             now,
             now.date(),
             1,
+            None,
         )
         .unwrap();
         assert_eq!(history[&now.date()], periods.today);
@@ -9255,7 +9327,7 @@ mod tests {
     }
 
     #[test]
-    fn work_key_check_respects_day_range_and_falls_back_on_duplicates_or_overflow() {
+    fn duplicate_candidates_respect_days_and_fall_back_on_overflow() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE codex_usage_file_work(path TEXT, day TEXT, key TEXT);
@@ -9265,15 +9337,87 @@ mod tests {
         .unwrap();
         let today = parse_ranking_day("2026-08-06").unwrap();
         let yesterday = today.previous_day().unwrap();
-        assert!(work_keys_are_unique(&db, yesterday, today, 2).unwrap());
-        assert!(!work_keys_are_unique(&db, yesterday, today, 1).unwrap());
+        assert_eq!(
+            duplicate_candidates(&db, yesterday, today, 2).unwrap(),
+            Some(vec![])
+        );
+        assert_eq!(
+            duplicate_candidates(&db, yesterday, today, 1).unwrap(),
+            None
+        );
         db.execute(
             "INSERT INTO codex_usage_file_work VALUES ('c','2026-08-05','same')",
             [],
         )
         .unwrap();
-        assert!(work_keys_are_unique(&db, today, today, 1).unwrap());
-        assert!(!work_keys_are_unique(&db, yesterday, today, 10).unwrap());
+        assert_eq!(
+            duplicate_candidates(&db, today, today, 1).unwrap(),
+            Some(vec![])
+        );
+        db.execute(
+            "INSERT INTO codex_usage_file_work VALUES ('d','2026-08-05','same')",
+            [],
+        )
+        .unwrap();
+        let mut ids = duplicate_candidates(&db, yesterday, today, 10)
+            .unwrap()
+            .unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 3, 4]);
+    }
+
+    #[test]
+    fn sparse_and_full_ranking_agree_on_ties_larger_copies_and_exclusions() {
+        let db = Connection::open_in_memory().unwrap();
+        let today = parse_ranking_day("2026-08-06").unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE codex_usage_file_work(path TEXT, day TEXT, key TEXT, tokens INTEGER);
+             CREATE TABLE codex_usage_files(path TEXT, parser_version INTEGER,
+                 accounting_ready INTEGER, usage_excluded INTEGER, completion_state TEXT);
+             CREATE TABLE codex_usage_file_days(path TEXT, day TEXT, observed_tokens INTEGER);
+             INSERT INTO codex_usage_files VALUES
+                ('a',{ROLLOUT_PARSER_VERSION},1,0,'missing'),
+                ('b',{ROLLOUT_PARSER_VERSION},1,0,'complete'),
+                ('c',{ROLLOUT_PARSER_VERSION},1,0,'complete'),
+                ('d',{ROLLOUT_PARSER_VERSION},1,1,'complete'),
+                ('e',{ROLLOUT_PARSER_VERSION},0,0,'complete'),
+                ('f',0,1,0,'complete');
+             INSERT INTO codex_usage_file_work
+                SELECT path,'2026-08-06','same',CASE WHEN path < 'd' THEN 5 ELSE 100 END
+                FROM codex_usage_files;
+             INSERT INTO codex_usage_file_work VALUES
+                ('a','2026-08-06','unattributed:shared',12),
+                ('b','2026-08-06','unattributed:shared',7);
+             INSERT INTO codex_usage_file_days
+                SELECT path,day,SUM(tokens) FROM codex_usage_file_work GROUP BY path,day;"
+        ))
+        .unwrap();
+        let check = || {
+            let copies = copied_work(&db, today, today).unwrap();
+            let files = &copies[&today];
+            assert_eq!(files.len(), 3);
+            assert_eq!(files["a"].duplicated, 5);
+            assert_eq!(files["b"].duplicated, 7);
+            assert!(files["b"].unattributed);
+            assert_eq!(files["c"].duplicated, 5);
+            assert!(!files["c"].unattributed);
+        };
+        check();
+        // More possible copies than the bound, all from excluded files.
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?1)
+             INSERT INTO codex_usage_file_work
+             SELECT path,'2026-08-06','extra-' || i,1 FROM n CROSS JOIN codex_usage_files
+             WHERE path IN ('d','e')",
+            [MAX_WORK_CANDIDATES / 2],
+        )
+        .unwrap();
+        assert!(
+            duplicate_candidates(&db, today, today, MAX_WORK_FINGERPRINTS)
+                .unwrap()
+                .is_none()
+        );
+        check();
     }
 
     #[test]
@@ -11181,7 +11325,7 @@ mod tests {
         );
         let periods = project_usage_periods(None, Some(&local), now);
         assert!(parser_correction(&periods.today).is_some());
-        let history = load_daily_usage_history(&connection, now, now.date(), 3).unwrap();
+        let history = load_daily_usage_history(&connection, now, now.date(), 3, None).unwrap();
         assert!(parser_correction(&history[&(now.date() - Duration::days(1))]).is_none());
         assert_eq!(run_usage_passes(&fixture, now, 2).daily, local.daily);
     }
@@ -13077,7 +13221,9 @@ mod tests {
         let now = OffsetDateTime::parse("2026-12-15T11:30:00Z", &Rfc3339).unwrap();
         index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
         let connection = Connection::open(&fixture.database).unwrap();
-        let hours = load_hourly_usage(&connection, now.date()).unwrap();
+        let (_, detail) =
+            crate::providers::load_chart_history(&connection, now, now.date()).unwrap();
+        let hours = detail.hours;
         assert_eq!(hours.iter().map(|h| h.tokens).sum::<u64>(), 300);
         assert!(hours.iter().any(|h| h.hour == 10
             && h.tokens == 100
@@ -13087,14 +13233,7 @@ mod tests {
             && h.tokens == 200
             && h.display.as_deref() == Some("GPT 5.6 Terra")
             && h.cost.is_some_and(|v| v > 0.0)));
-        assert_eq!(
-            load_model_usage_history(&connection, now.date())
-                .unwrap()
-                .iter()
-                .map(|m| m.tokens)
-                .sum::<u64>(),
-            300
-        );
+        assert_eq!(detail.models.iter().map(|m| m.tokens).sum::<u64>(), 300);
         connection
             .execute("DELETE FROM codex_usage_file_model_hours", [])
             .unwrap();
@@ -13107,8 +13246,10 @@ mod tests {
         }
         let connection = Connection::open(&fixture.database).unwrap();
         assert_eq!(
-            load_hourly_usage(&connection, now.date())
+            crate::providers::load_chart_history(&connection, now, now.date())
                 .unwrap()
+                .1
+                .hours
                 .iter()
                 .map(|h| h.tokens)
                 .sum::<u64>(),
@@ -13118,9 +13259,15 @@ mod tests {
         index_local_usage_at(&fixture.database, &fixture.root, now + Duration::days(1)).unwrap();
         let connection = Connection::open(&fixture.database).unwrap();
         assert!(
-            load_hourly_usage(&connection, (now + Duration::days(1)).date())
-                .unwrap()
-                .is_empty()
+            crate::providers::load_chart_history(
+                &connection,
+                now,
+                (now + Duration::days(1)).date()
+            )
+            .unwrap()
+            .1
+            .hours
+            .is_empty()
         );
     }
 
@@ -13356,6 +13503,7 @@ mod tests {
             UsageScanStatus::Complete,
             true,
             None,
+            UsageRead::Scan,
         )
         .unwrap();
         let previous = project_usage_periods(Some(&account), Some(&previous_local), now);
@@ -13384,6 +13532,7 @@ mod tests {
             UsageScanStatus::Indexing,
             false,
             None,
+            UsageRead::Scan,
         )
         .unwrap();
         partial_local.suppress_cost_evidence();
@@ -13421,6 +13570,7 @@ mod tests {
             UsageScanStatus::Complete,
             true,
             None,
+            UsageRead::Scan,
         )
         .unwrap();
         let repriced = project_usage_periods(Some(&account), Some(&repriced_local), now);
@@ -13517,6 +13667,7 @@ mod tests {
             UsageScanStatus::Indexing,
             true,
             None,
+            UsageRead::Scan,
         )
         .unwrap();
 
@@ -13528,7 +13679,7 @@ mod tests {
             local.daily[&unprocessed_day].api_equivalent_cost_usd,
             Some(stored_cost)
         );
-        let history = load_daily_usage_history(&connection, now, now.date(), 2).unwrap();
+        let history = load_daily_usage_history(&connection, now, now.date(), 2, None).unwrap();
         let UsageTotal::Current {
             api_equivalent_cost_usd,
             api_equivalent_cost_basis,

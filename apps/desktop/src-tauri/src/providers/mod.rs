@@ -271,19 +271,21 @@ fn load_history(
         0 => {}
         CODEX_USAGE_SCHEMA_VERSION => {
             daily.extend(
-                codex::load_daily_usage_history(connection, now, anchor_day, length)?
-                    .into_iter()
-                    .map(|(day, total)| ProviderDailyUsage {
-                        provider: CodingProvider::Codex,
-                        day,
-                        correction: codex::parser_correction(&total),
-                        total,
-                    }),
+                codex::load_daily_usage_history(
+                    connection,
+                    now,
+                    anchor_day,
+                    length,
+                    detail.as_deref_mut(),
+                )?
+                .into_iter()
+                .map(|(day, total)| ProviderDailyUsage {
+                    provider: CodingProvider::Codex,
+                    day,
+                    correction: codex::parser_correction(&total),
+                    total,
+                }),
             );
-            if let Some(detail) = &mut detail {
-                detail.models = codex::load_model_usage_history(connection, anchor_day)?;
-                detail.hours = codex::load_hourly_usage(connection, anchor_day)?;
-            }
         }
         _ => return Err(()),
     }

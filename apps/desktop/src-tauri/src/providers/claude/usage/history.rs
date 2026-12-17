@@ -112,20 +112,19 @@ fn append_history_detail(
     }
 }
 
-pub(super) fn read_top_model_usage(
-    connection: &Connection,
-    today: Date,
-) -> Result<Option<TopModelUsage>, ()> {
+pub(super) fn top_model_usage(messages: &[StoredMessage], today: Date) -> Option<TopModelUsage> {
     let catalog = pricing::catalog();
-    let entries = load_retained_messages(connection, today)?
-        .into_iter()
+    let entries = messages
+        .iter()
         .filter(|message| message.day == today)
         .map(|message| {
-            let display_name = model_display_name(&message, catalog);
-            let grouping_key = display_name.clone().unwrap_or(message.model);
+            let display_name = model_display_name(message, catalog);
+            let grouping_key = display_name
+                .clone()
+                .unwrap_or_else(|| message.model.clone());
             (grouping_key, display_name, message.observed_tokens)
         });
-    Ok(select_top_model_usage(entries))
+    select_top_model_usage(entries)
 }
 
 fn model_display_name(

@@ -150,7 +150,9 @@ The usage chart defaults to Combined and Today. Today uses recorded hourly bucke
 
 Codex index version 12 stores independent response checkpoints and the dates of known response gaps. Parser version 28 replays older checkpoints. It counts each response once, including compaction, when a task resumes. It records accepted hourly and daily tokens in the same transaction. For pricing, the parser uses the model in the response record when available. It uses the turn model when the response omits the model. A verified Fast model with a published multiplier takes precedence. An unknown response model cannot borrow the turn model's price.
 
-Before ranking copied work, the scanner checks up to 65,536 day and work key pairs in memory. A repeated fingerprint or an additional row triggers the full SQLite query. The scanner can skip path resolution for an expired file only if it has no stored entry, no parent lookup is pending, and the session folders do not overlap.
+The Codex scanner checks up to 131,072 pairs of UTC day and work key in memory. For each repeated fingerprint, SQLite compares the original keys of all matching rows. If the scanner exceeds this limit or finds more than 4,096 possible matches, SQLite checks the full date range. Each chart uses one database snapshot and one check for copied work across daily, model, and hourly totals.
+
+The scanner can skip path resolution for an expired file only if it has no stored entry, no parent lookup is pending, and the session folders do not overlap.
 
 A smaller account bucket cannot erase validated local usage. Source selection follows ADR 0016. Replay, file replacement, and fork re-accounting replace both projections. The index removes hour detail after its UTC day ends. If copied work cannot be assigned to a specific hour or model, the app omits that breakdown and keeps the daily total. Claude hour detail uses the existing deduplicated messages. Both adapters use the current pricing catalog. A chart does not distribute a provider-reported daily total over hours. Missing hours become zero only after a complete scan reconciles hourly and daily tokens. When the sums differ, the UI identifies the local hourly detail. The shared chart and controls also serve the landing page; synthetic records are confined to its demo and browser fixtures.
 
@@ -244,6 +246,12 @@ provider message key. It then adds input, cache-creation input, cache-read
 input, and output once. Invalid or missing counters keep only a proved partial
 lower bound. The scanner excludes the quota probe transcript during a probe
 and after a cleanup failure.
+
+The Claude scanner parses records before it starts a write transaction. It
+writes up to 64 records per transaction and saves the file offset only after
+all batches for that pass succeed. A retry uses the same frame keys. Each
+refresh uses the same set of validated messages for daily totals and the
+most used model today.
 
 `bun run debug:claude-usage` runs the same scanner with an isolated private index. It reports scan state, Today, 7-day, and 30-day totals, model-day token categories, price coverage, and catalog fingerprints. It does not report transcript paths, provider message or session identifiers, credentials, or content.
 

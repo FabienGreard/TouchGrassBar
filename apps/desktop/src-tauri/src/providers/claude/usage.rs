@@ -32,7 +32,7 @@ use crate::sanitized::{
 mod history;
 
 pub(crate) use history::load_daily_usage_history;
-use history::read_top_model_usage;
+use history::top_model_usage;
 
 const MAX_TRANSCRIPT_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TRANSCRIPT_FILE_SCAN_BYTES: u64 = 256 * 1024 * 1024;
@@ -497,7 +497,9 @@ fn parse_transcript_line_inner(_line: &[u8], _dedupe_salt: &[u8; 32]) -> Transcr
             .as_ref()
             .and_then(|cache| cache.ephemeral_1h_input_tokens),
     };
-    if usage.observed_tokens().is_none() {
+    // SQLite stores signed counters. Reject values that cannot be stored
+    // before one record can roll back other messages in the same batch.
+    if usage.observed_tokens().is_none_or(|n| to_i64(n).is_err()) {
         parser_failure(ParserReason::InvalidCounter);
         return TranscriptLineOutcome::FrameOnly(frame);
     }
@@ -544,6 +546,20 @@ fn parse_transcript_line_inner(_line: &[u8], _dedupe_salt: &[u8; 32]) -> Transcr
             },
         ) || line.message.content.has_unknown_server_tool,
     };
+    if [
+        usage.cache_creation_5m_input,
+        usage.cache_creation_1h_input,
+        pricing.web_search_requests,
+        pricing.web_fetch_requests,
+        pricing.code_execution_requests,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|n| to_i64(n).is_err())
+    {
+        parser_failure(ParserReason::InvalidCounter);
+        return TranscriptLineOutcome::FrameOnly(frame);
+    }
     TranscriptLineOutcome::Usage(Box::new(NormalizedMessage {
         frame_key: frame.frame_key,
         supersedes_frame_keys: frame.supersedes_frame_keys,
@@ -1918,71 +1934,79 @@ struct StoredMessage {
     conflicting_copies: bool,
 }
 
+fn execute_transcript_write(
+    connection: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<usize, ()> {
+    connection
+        .prepare_cached(sql)
+        .and_then(|mut statement| statement.execute(params))
+        .map_err(|error| {
+            failure_capture::database_connection_failure_with_error(
+                connection,
+                "claude-usage-index",
+                &error,
+            )
+        })
+}
+
 fn store_frame(transaction: &rusqlite::Transaction<'_>, frame: &NormalizedFrame) -> Result<(), ()> {
-    let changed = transaction
-        .execute(
-            "INSERT INTO claude_usage_frames(frame_key, day, observed_at, parser_version)
+    let changed = execute_transcript_write(
+        transaction,
+        "INSERT INTO claude_usage_frames(frame_key, day, observed_at, parser_version)
              VALUES(?1, ?2, ?3, ?4)
              ON CONFLICT(frame_key) DO UPDATE SET
                day=excluded.day,
                observed_at=excluded.observed_at,
                parser_version=excluded.parser_version
              WHERE claude_usage_frames.parser_version != excluded.parser_version",
-            params![
-                frame.frame_key,
-                frame.day.to_string(),
-                frame.observed_at.format(&Rfc3339).map_err(|_| ())?,
-                TRANSCRIPT_PARSER_VERSION,
-            ],
-        )
-        .map_err(|error| {
-            failure_capture::database_connection_failure_with_error(
-                transaction,
-                "claude-usage-index",
-                &error,
-            )
-        })?;
+        params![
+            frame.frame_key,
+            frame.day.to_string(),
+            frame.observed_at.format(&Rfc3339).map_err(|_| ())?,
+            TRANSCRIPT_PARSER_VERSION,
+        ],
+    )?;
     if changed == 0 {
         return Ok(());
     }
-    transaction
-        .execute(
-            "DELETE FROM claude_usage_message_supersedes
+    execute_transcript_write(
+        transaction,
+        "DELETE FROM claude_usage_message_supersedes
              WHERE replacement_frame_key = ?1",
-            [&frame.frame_key],
-        )
-        .map_err(|error| {
-            failure_capture::database_connection_failure_with_error(
-                transaction,
-                "claude-usage-index",
-                &error,
-            )
-        })?;
+        [&frame.frame_key],
+    )?;
     for superseded_frame_key in &frame.supersedes_frame_keys {
-        transaction
-            .execute(
-                "INSERT OR IGNORE INTO claude_usage_message_supersedes(
+        execute_transcript_write(
+            transaction,
+            "INSERT OR IGNORE INTO claude_usage_message_supersedes(
                    replacement_frame_key, superseded_frame_key, parser_version,
                    aggregate_applied
                  ) VALUES(?1, ?2, ?3, 0)",
-                params![
-                    frame.frame_key,
-                    superseded_frame_key,
-                    TRANSCRIPT_PARSER_VERSION
-                ],
-            )
-            .map_err(|error| {
-                failure_capture::database_connection_failure_with_error(
-                    transaction,
-                    "claude-usage-index",
-                    &error,
-                )
-            })?;
+            params![
+                frame.frame_key,
+                superseded_frame_key,
+                TRANSCRIPT_PARSER_VERSION
+            ],
+        )?;
     }
     Ok(())
 }
 
-fn store_frame_only(connection: &Connection, frame: NormalizedFrame) -> Result<(), ()> {
+const TRANSCRIPT_WRITE_BATCH_SIZE: usize = 64;
+
+enum PendingFrame {
+    Frame(NormalizedFrame),
+    Message(Box<NormalizedMessage>),
+}
+
+// Keep file I/O and parsing outside the write transaction. Only advance the
+// file checkpoint after every batch is durable. Replays use stable frame keys.
+fn flush_frames(connection: &Connection, pending: &mut Vec<PendingFrame>) -> Result<(), ()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
     let transaction = connection.unchecked_transaction().map_err(|error| {
         failure_capture::database_connection_failure_with_error(
             connection,
@@ -1990,7 +2014,12 @@ fn store_frame_only(connection: &Connection, frame: NormalizedFrame) -> Result<(
             &error,
         )
     })?;
-    store_frame(&transaction, &frame)?;
+    for item in pending.drain(..) {
+        match item {
+            PendingFrame::Frame(frame) => store_frame(&transaction, &frame)?,
+            PendingFrame::Message(message) => store_message(&transaction, *message)?,
+        }
+    }
     transaction.commit().map_err(|error| {
         failure_capture::database_connection_failure_with_error(
             connection,
@@ -2000,17 +2029,13 @@ fn store_frame_only(connection: &Connection, frame: NormalizedFrame) -> Result<(
     })
 }
 
-fn store_message(connection: &Connection, message: NormalizedMessage) -> Result<(), ()> {
+fn store_message(
+    transaction: &rusqlite::Transaction<'_>,
+    message: NormalizedMessage,
+) -> Result<(), ()> {
     let observed_tokens = message.usage.observed_tokens().ok_or(())?;
-    let transaction = connection.unchecked_transaction().map_err(|error| {
-        failure_capture::database_connection_failure_with_error(
-            connection,
-            "claude-usage-index",
-            &error,
-        )
-    })?;
     store_frame(
-        &transaction,
+        transaction,
         &NormalizedFrame {
             frame_key: message.frame_key.clone(),
             supersedes_frame_keys: message.supersedes_frame_keys.clone(),
@@ -2018,9 +2043,9 @@ fn store_message(connection: &Connection, message: NormalizedMessage) -> Result<
             observed_at: message.observed_at,
         },
     )?;
-    transaction
-        .execute(
-            "INSERT INTO claude_usage_messages(
+    execute_transcript_write(
+        transaction,
+        "INSERT INTO claude_usage_messages(
                frame_key, supersedes_frame_key, message_key, day, observed_at, model, input_tokens,
                cache_creation_input_tokens, cache_read_input_tokens, output_tokens,
                cache_creation_5m_input_tokens, cache_creation_1h_input_tokens,
@@ -2055,64 +2080,51 @@ fn store_message(connection: &Connection, message: NormalizedMessage) -> Result<
                complete=excluded.complete,
                parser_version=excluded.parser_version
              WHERE claude_usage_messages.parser_version != excluded.parser_version",
-            params![
-                message.frame_key,
-                Option::<String>::None,
-                message.message_key,
-                message.day.to_string(),
-                message.observed_at.format(&Rfc3339).map_err(|_| {
-                    failure_capture::database_connection_failure(connection, "claude-usage-index")
-                })?,
-                message.model,
-                to_i64(message.usage.input)?,
-                to_i64(message.usage.cache_creation_input)?,
-                to_i64(message.usage.cache_read_input)?,
-                to_i64(message.usage.output)?,
-                message
-                    .usage
-                    .cache_creation_5m_input
-                    .map(to_i64)
-                    .transpose()?,
-                message
-                    .usage
-                    .cache_creation_1h_input
-                    .map(to_i64)
-                    .transpose()?,
-                message.pricing.service_tier,
-                message.pricing.inference_geo,
-                message.pricing.speed,
-                message
-                    .pricing
-                    .web_search_requests
-                    .map(to_i64)
-                    .transpose()?,
-                message.pricing.web_fetch_requests.map(to_i64).transpose()?,
-                message
-                    .pricing
-                    .code_execution_requests
-                    .map(to_i64)
-                    .transpose()?,
-                message.pricing.has_unknown_paid_server_tool,
-                to_i64(observed_tokens)?,
-                message.complete,
-                TRANSCRIPT_PARSER_VERSION,
-                message.work_key,
-            ],
-        )
-        .map_err(|error| {
-            failure_capture::database_connection_failure_with_error(
-                connection,
-                "claude-usage-index",
-                &error,
-            )
-        })?;
-    transaction.commit().map_err(|error| {
-        failure_capture::database_connection_failure_with_error(
-            connection,
-            "claude-usage-index",
-            &error,
-        )
-    })
+        params![
+            message.frame_key,
+            Option::<String>::None,
+            message.message_key,
+            message.day.to_string(),
+            message.observed_at.format(&Rfc3339).map_err(|_| {
+                failure_capture::database_connection_failure(transaction, "claude-usage-index")
+            })?,
+            message.model,
+            to_i64(message.usage.input)?,
+            to_i64(message.usage.cache_creation_input)?,
+            to_i64(message.usage.cache_read_input)?,
+            to_i64(message.usage.output)?,
+            message
+                .usage
+                .cache_creation_5m_input
+                .map(to_i64)
+                .transpose()?,
+            message
+                .usage
+                .cache_creation_1h_input
+                .map(to_i64)
+                .transpose()?,
+            message.pricing.service_tier,
+            message.pricing.inference_geo,
+            message.pricing.speed,
+            message
+                .pricing
+                .web_search_requests
+                .map(to_i64)
+                .transpose()?,
+            message.pricing.web_fetch_requests.map(to_i64).transpose()?,
+            message
+                .pricing
+                .code_execution_requests
+                .map(to_i64)
+                .transpose()?,
+            message.pricing.has_unknown_paid_server_tool,
+            to_i64(observed_tokens)?,
+            message.complete,
+            TRANSCRIPT_PARSER_VERSION,
+            message.work_key,
+        ],
+    )?;
+    Ok(())
 }
 
 struct FileScanContext<'a> {
@@ -2175,6 +2187,7 @@ fn index_file(
     file.seek(SeekFrom::Start(parsed_offset))
         .map_err(|_| parser_failure(ParserReason::ReadFailed))?;
     let mut reader = BufReader::new(file);
+    let mut pending = Vec::new();
     while parsed_offset < size
         && *remaining_bytes > 0
         && context.started.elapsed().as_millis() < context.max_millis
@@ -2234,20 +2247,24 @@ fn index_file(
             TranscriptLineOutcome::Invalid => parser_complete = false,
             TranscriptLineOutcome::FrameOnly(frame) => {
                 if frame.day >= context.cutoff && frame.day <= context.today + Duration::days(1) {
-                    store_frame_only(context.connection, frame)?;
+                    pending.push(PendingFrame::Frame(frame));
                 }
                 parser_complete = false;
             }
             TranscriptLineOutcome::Usage(message) => {
                 if message.day >= context.cutoff && message.day <= context.today + Duration::days(1)
                 {
-                    store_message(context.connection, *message)?;
+                    pending.push(PendingFrame::Message(message));
                 } else if message.day > context.today + Duration::days(1) {
                     parser_complete = false;
                 }
             }
         }
+        if pending.len() == TRANSCRIPT_WRITE_BATCH_SIZE {
+            flush_frames(context.connection, &mut pending)?;
+        }
     }
+    flush_frames(context.connection, &mut pending)?;
     let completed = parsed_offset == size;
     // A byte or time boundary cannot erase a rejected record from the prefix.
     // The existing error state also records an unfinished file with a rejection.
@@ -2259,10 +2276,9 @@ fn index_file(
         "indexing"
     };
     let resume_anchor = file_resume_anchor(path, parsed_offset)?;
-    context
-        .connection
-        .execute(
-            "INSERT INTO claude_usage_files(
+    execute_transcript_write(
+        context.connection,
+        "INSERT INTO claude_usage_files(
                path, file_identity, size_bytes, modified_ns, parsed_offset, resume_anchor,
                parser_version, completion_state
              ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -2274,24 +2290,17 @@ fn index_file(
                resume_anchor=excluded.resume_anchor,
                parser_version=excluded.parser_version,
                completion_state=excluded.completion_state",
-            params![
-                path.to_string_lossy(),
-                identity,
-                to_i64(size)?,
-                modified_ns,
-                to_i64(parsed_offset)?,
-                resume_anchor,
-                TRANSCRIPT_PARSER_VERSION,
-                completion_state,
-            ],
-        )
-        .map_err(|error| {
-            failure_capture::database_connection_failure_with_error(
-                context.connection,
-                "claude-usage-index",
-                &error,
-            )
-        })?;
+        params![
+            path.to_string_lossy(),
+            identity,
+            to_i64(size)?,
+            modified_ns,
+            to_i64(parsed_offset)?,
+            resume_anchor,
+            TRANSCRIPT_PARSER_VERSION,
+            completion_state,
+        ],
+    )?;
     Ok(completed)
 }
 
@@ -2444,28 +2453,30 @@ fn load_active_provider_messages(
             },
         )
         .map_err(|_| ())?;
-    let mut provider_messages = BTreeMap::<String, Vec<StoredMessage>>::new();
-    for message in messages {
+    // ORDER BY keeps each message's frames together. Reuse a single group
+    // instead of building another sorted index of the entire history.
+    let mut messages = messages.peekable();
+    let mut provider_messages = Vec::new();
+    let mut copies = Vec::new();
+    while let Some(message) = messages.next() {
         let (message_key, candidate) = message.map_err(|_| ())?;
         if candidate.details_retained
             && candidate.usage.observed_tokens() != Some(candidate.observed_tokens)
         {
             return Err(());
         }
-        provider_messages
-            .entry(message_key)
-            .or_default()
-            .push(candidate);
+        copies.push(candidate);
+        if matches!(messages.peek(), Some(Ok((next_key, _))) if next_key == &message_key) {
+            continue;
+        }
+        // Sort by parsed time so different UTC offsets agree. Preserve the
+        // frame order for ties, including conflicts between earlier copies.
+        copies.sort_by_key(|copy| copy.observed_at);
+        if let Some(selected) = copies.drain(..).reduce(merge_provider_message) {
+            provider_messages.push(selected);
+        }
     }
-    Ok(provider_messages
-        .into_values()
-        .filter_map(|mut copies| {
-            // Source paths and salted frame keys do not define stream order.
-            // Parse timestamps before sorting so different UTC offsets agree.
-            copies.sort_by_key(|copy| copy.observed_at);
-            copies.into_iter().reduce(merge_provider_message)
-        })
-        .collect())
+    Ok(provider_messages)
 }
 
 fn price_stored_message(
@@ -2733,12 +2744,17 @@ fn mark_explicit_supersede_edges_applied(
         })
 }
 
+struct RefreshedAggregates {
+    changed: bool,
+    top_model_usage: Option<TopModelUsage>,
+}
+
 fn refresh_daily_aggregates(
     connection: &Connection,
     cutoff: Date,
     today: Date,
     scan_can_prove_complete: bool,
-) -> Result<bool, ()> {
+) -> Result<RefreshedAggregates, ()> {
     refresh_daily_aggregates_with_catalog(
         connection,
         cutoff,
@@ -2754,7 +2770,7 @@ fn refresh_daily_aggregates_with_catalog(
     today: Date,
     scan_can_prove_complete: bool,
     pricing_catalog: Option<&super::pricing::PricingCatalog>,
-) -> Result<bool, ()> {
+) -> Result<RefreshedAggregates, ()> {
     let transaction = connection.unchecked_transaction().map_err(|error| {
         failure_capture::database_connection_failure_with_error(
             connection,
@@ -2779,6 +2795,9 @@ fn refresh_daily_aggregates_with_catalog(
     let mut daily = BTreeMap::<Date, DailyAccumulator>::new();
     let mut aggregate_changed = false;
     let cost_cutoff = today - Duration::days(COST_DETAIL_RETENTION_DAYS - 1);
+    // Rank today only after resolving copies across the full retention window.
+    // Use the same validated messages for the daily totals and the top model.
+    let top_model_usage = top_model_usage(&provider_messages, today);
     for message in provider_messages {
         let observed_tokens = message.observed_tokens;
         let day = message.day;
@@ -3100,7 +3119,10 @@ fn refresh_daily_aggregates_with_catalog(
             &error,
         )
     })?;
-    Ok(aggregate_changed)
+    Ok(RefreshedAggregates {
+        changed: aggregate_changed,
+        top_model_usage,
+    })
 }
 
 fn prune_expired_index(connection: &Connection, cutoff: Date, today: Date) -> Result<(), ()> {
@@ -3251,7 +3273,7 @@ struct ScanSummary {
     status: UsageScanStatus,
     scope_known: bool,
     transcript_source_present: bool,
-    aggregate_changed: bool,
+    aggregates: RefreshedAggregates,
 }
 
 impl ScanSummary {
@@ -3259,19 +3281,11 @@ impl ScanSummary {
         status: UsageScanStatus::Complete,
         scope_known: true,
         transcript_source_present: true,
-        aggregate_changed: false,
+        aggregates: RefreshedAggregates {
+            changed: false,
+            top_model_usage: None,
+        },
     };
-}
-
-fn read_indexed_usage(
-    connection: &Connection,
-    cutoff: Date,
-    today: Date,
-    scan: ScanSummary,
-) -> Result<LocalUsageObservation, ()> {
-    let mut local = read_indexed_daily(connection, cutoff, today, scan)?;
-    local.top_model_usage = read_top_model_usage(connection, today)?;
-    Ok(local)
 }
 
 fn read_indexed_daily(
@@ -3409,14 +3423,14 @@ fn read_indexed_daily(
     Ok(LocalUsageObservation {
         daily_usage,
         daily_cost,
-        top_model_usage: None,
+        top_model_usage: scan.aggregates.top_model_usage,
         pricing_basis,
         scan_status: scan.status,
         latest_pending_modified_at: parse_modified(latest_pending_ns)?,
         latest_error_modified_at: parse_modified(latest_error_ns)?,
         scan_scope_known: scan.scope_known,
         transcript_source_present: scan.transcript_source_present,
-        aggregate_changed: scan.aggregate_changed,
+        aggregate_changed: scan.aggregates.changed,
         daily_corrections,
         correction,
     })
@@ -3802,13 +3816,13 @@ fn index_local_usage_roots(
                 )
             })
             .ok()?;
-        let aggregate_changed = refresh_daily_aggregates(&connection, cutoff, today, false)
+        let aggregates = refresh_daily_aggregates(&connection, cutoff, today, false)
             .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
             .ok()?;
         prune_private_message_details(&connection, today)
             .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
             .ok()?;
-        return read_indexed_usage(
+        return read_indexed_daily(
             &connection,
             cutoff,
             today,
@@ -3816,7 +3830,7 @@ fn index_local_usage_roots(
                 status: UsageScanStatus::Unavailable,
                 scope_known: false,
                 transcript_source_present: false,
-                aggregate_changed,
+                aggregates,
             },
         )
         .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
@@ -3936,7 +3950,7 @@ fn index_local_usage_roots(
             .iter()
             .any(|(config, _)| Path::new(path).starts_with(config))
     });
-    let aggregate_changed = refresh_daily_aggregates(
+    let aggregates = refresh_daily_aggregates(
         &connection,
         cutoff,
         today,
@@ -3954,7 +3968,7 @@ fn index_local_usage_roots(
         max_bytes.saturating_sub(remaining_bytes),
         started.elapsed().as_millis()
     ));
-    read_indexed_usage(
+    read_indexed_daily(
         &connection,
         cutoff,
         today,
@@ -3962,7 +3976,7 @@ fn index_local_usage_roots(
             status: scan_status,
             scope_known: traversal_complete && !failed && probe_exclusion_safe,
             transcript_source_present: true,
-            aggregate_changed,
+            aggregates,
         },
     )
     .inspect_err(|_| failure_capture::database_failure(database_path, "claude-usage-index"))
@@ -4292,6 +4306,89 @@ mod tests {
                 .contains("PRIVATE-INVALID-MODEL")
         );
         assert_sqlite_artifacts_exclude(&fixture.database(), "PRIVATE-INVALID-MODEL");
+    }
+
+    #[test]
+    fn out_of_range_sqlite_counters_do_not_discard_adjacent_messages() {
+        let fixture = FixtureRoot::new();
+        let config = fixture.config();
+        let record = |id, tokens| transcript_line(id, now(), "claude-sonnet-4-5-20250929", tokens);
+        let too_large = i64::MAX as u64 + 1;
+        let records = [
+            record("before", usage(20, 0, 0, 0)),
+            record("sum", usage(i64::MAX as u64, 0, 0, 1)),
+            record("tool", usage(3, 0, 0, 0)).replace(
+                r#""web_search_requests":0"#,
+                &format!(r#""web_search_requests":{too_large}"#),
+            ),
+            record("after", usage(30, 0, 0, 0)),
+        ];
+        write_transcript(&config.join("projects/project-a/session.jsonl"), &records);
+        for _ in 0..2 {
+            let local = index_local_usage_at(&fixture.database(), &config, &fixture.probe(), now())
+                .unwrap();
+            assert_eq!(local.scan_status, UsageScanStatus::Unavailable);
+            assert_eq!(stored_message_count(&fixture.database()), 2);
+            assert_eq!(local.daily_usage[&now().date()].observed_tokens, 50);
+            assert_eq!(
+                local.daily_usage[&now().date()].coverage,
+                UsageCoverage::Partial
+            );
+        }
+    }
+
+    #[test]
+    fn failed_batch_rolls_back_its_frames_and_replays_without_double_counting() {
+        let fixture = FixtureRoot::new();
+        let config = fixture.config();
+        let records = (0..TRANSCRIPT_WRITE_BATCH_SIZE + 2)
+            .map(|index| {
+                transcript_line(
+                    &format!("message-{index}"),
+                    now(),
+                    "claude-sonnet-4-5-20250929",
+                    usage(100, 0, 0, 0),
+                )
+            })
+            .collect::<Vec<_>>();
+        write_transcript(&config.join("projects/project-a/session.jsonl"), &records);
+        let mut connection = Connection::open(fixture.database()).unwrap();
+        ensure_index_schema(&mut connection, &fixture.database()).unwrap();
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER reject_message BEFORE INSERT ON claude_usage_messages
+             WHEN (SELECT count(*) FROM claude_usage_messages) = {}
+             BEGIN SELECT RAISE(ABORT, 'message rejected'); END;",
+                TRANSCRIPT_WRITE_BATCH_SIZE + 1
+            ))
+            .unwrap();
+        let scan =
+            || index_local_usage_at(&fixture.database(), &config, &fixture.probe(), now()).unwrap();
+        assert_eq!(scan().scan_status, UsageScanStatus::Unavailable);
+        assert_eq!(stored_file_count(&fixture.database()), 0);
+        assert_eq!(
+            stored_frame_count(&fixture.database()),
+            TRANSCRIPT_WRITE_BATCH_SIZE as u64
+        );
+        assert_eq!(
+            stored_message_count(&fixture.database()),
+            TRANSCRIPT_WRITE_BATCH_SIZE as u64
+        );
+
+        connection
+            .execute_batch("DROP TRIGGER reject_message")
+            .unwrap();
+        let resumed = scan();
+        assert_eq!(resumed.scan_status, UsageScanStatus::Complete);
+        assert_eq!(
+            resumed.daily_usage[&now().date()].observed_tokens,
+            records.len() as u64 * 100
+        );
+        assert_eq!(
+            stored_message_count(&fixture.database()),
+            records.len() as u64
+        );
+        assert!(!scan().aggregate_changed);
     }
 
     #[test]
@@ -7643,7 +7740,11 @@ mod tests {
                 .execute("UPDATE claude_usage_messages SET complete = 0", [])
                 .unwrap();
             let cutoff = now().date() - Duration::days(TOKEN_HISTORY_RETENTION_DAYS - 1);
-            assert!(!refresh_daily_aggregates(&connection, cutoff, now().date(), false).unwrap());
+            assert!(
+                !refresh_daily_aggregates(&connection, cutoff, now().date(), false)
+                    .unwrap()
+                    .changed
+            );
             assert_eq!(
                 stored_daily_revision(&fixture.database(), now().date()),
                 revision
@@ -8082,7 +8183,7 @@ mod tests {
             40
         );
         refresh_daily_aggregates(&connection, cutoff, now().date(), true).unwrap();
-        let unproved_decrease = read_indexed_usage(
+        let unproved_decrease = read_indexed_daily(
             &connection,
             cutoff,
             now().date(),
@@ -8291,7 +8392,7 @@ mod tests {
             Some(TRANSCRIPT_PARSER_VERSION)
         );
 
-        let observation = read_indexed_usage(
+        let observation = read_indexed_daily(
             &connection,
             cutoff,
             now().date(),
@@ -9579,7 +9680,9 @@ mod tests {
         else {
             panic!("the new price-book message must parse");
         };
-        store_message(&connection, *message).unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
+        store_message(&transaction, *message).unwrap();
+        transaction.commit().unwrap();
         let new_catalog = pricing_catalog_with_basis(NEW_BASIS);
         let cutoff = now().date() - Duration::days(TOKEN_HISTORY_RETENTION_DAYS - 1);
         refresh_daily_aggregates_with_catalog(
@@ -9611,7 +9714,7 @@ mod tests {
             NEW_BASIS
         );
 
-        let aggregate_changed = refresh_daily_aggregates_with_catalog(
+        let aggregates = refresh_daily_aggregates_with_catalog(
             &connection,
             cutoff,
             now().date(),
@@ -9619,7 +9722,7 @@ mod tests {
             Some(&new_catalog),
         )
         .unwrap();
-        let local = read_indexed_usage(
+        let local = read_indexed_daily(
             &connection,
             cutoff,
             now().date(),
@@ -9627,7 +9730,7 @@ mod tests {
                 status: UsageScanStatus::Unavailable,
                 scope_known: false,
                 transcript_source_present: true,
-                aggregate_changed,
+                aggregates,
             },
         )
         .unwrap();
@@ -9749,12 +9852,72 @@ mod tests {
         assert_eq!(stored_message_count(&fixture.database()), 0);
     }
 
+    fn count_message_reads(connection: &Connection) -> std::sync::Arc<AtomicU64> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+
+        let reads = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&reads);
+        connection.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "claude_usage_messages",
+                column_name: "observed_tokens",
+            } = ctx.action
+            {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }));
+        reads
+    }
+
+    #[test]
+    fn refresh_reads_retained_messages_once_for_totals_and_top_model() {
+        let fixture = FixtureRoot::new();
+        let config = fixture.config();
+        let model = "claude-sonnet-4-5-20250929";
+        let earlier = transcript_line(
+            "first",
+            now() - Duration::minutes(1),
+            model,
+            usage(5, 0, 0, 10),
+        );
+        let later = transcript_line("first", now(), model, usage(5, 0, 0, 35))
+            .replace("frame-first", "frame-later");
+        let other = transcript_line("second", now(), model, usage(60, 0, 0, 0));
+        write_transcript(
+            &config.join("projects/project-a/session.jsonl"),
+            &[later, other, earlier],
+        );
+        let first =
+            index_local_usage_at(&fixture.database(), &config, &fixture.probe(), now()).unwrap();
+        let connection = Connection::open(fixture.database()).unwrap();
+        let reads = count_message_reads(&connection);
+        let today = now().date();
+        let cutoff = today - Duration::days(TOKEN_HISTORY_RETENTION_DAYS - 1);
+        let aggregates = refresh_daily_aggregates(&connection, cutoff, today, true).unwrap();
+        let repeated = read_indexed_daily(
+            &connection,
+            cutoff,
+            today,
+            ScanSummary {
+                aggregates,
+                ..ScanSummary::COMPLETE_UNCHANGED
+            },
+        )
+        .unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert!(!repeated.aggregate_changed);
+        assert_eq!(first.daily_usage, repeated.daily_usage);
+        assert_eq!(first.top_model_usage, repeated.top_model_usage);
+        assert_eq!(repeated.daily_usage[&today].observed_tokens, 100);
+        assert_eq!(repeated.top_model_usage.unwrap().observed_tokens, 100);
+    }
+
     #[test]
     fn chart_reads_the_retained_messages_once_and_keeps_model_evidence() {
         use crate::providers::CodingProvider;
         use crate::sanitized::ProviderPresentation;
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-        use std::sync::Arc;
 
         let fixture = FixtureRoot::new();
         let config = fixture.config();
@@ -9772,18 +9935,7 @@ mod tests {
         let mut provider = ProviderPresentation::unavailable(CodingProvider::Claude);
         provider.usage = project_usage_periods(Some(&local), now());
         let connection = Connection::open(fixture.database()).unwrap();
-        let reads = Arc::new(AtomicU64::new(0));
-        let counter = Arc::clone(&reads);
-        connection.authorizer(Some(move |ctx: AuthContext<'_>| {
-            if let AuthAction::Read {
-                table_name: "claude_usage_messages",
-                column_name: "observed_tokens",
-            } = ctx.action
-            {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-            Authorization::Allow
-        }));
+        let reads = count_message_reads(&connection);
         let enabled = BTreeSet::from([CodingProvider::Claude]);
         let history =
             crate::usage_history::load(&connection, now(), &[provider], &enabled).unwrap();
