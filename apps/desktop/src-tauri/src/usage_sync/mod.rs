@@ -1397,11 +1397,11 @@ fn link_pending_transfer_day_segments(
 }
 
 pub(crate) fn usage_sync_activation_day(
-    transaction: &Transaction<'_>,
+    connection: &Connection,
     generation: u64,
 ) -> Result<time::Date, UsageSyncError> {
     validate_generation(generation)?;
-    let day = transaction.query_row(
+    let day = connection.query_row(
         "SELECT ranking_day FROM usage_sync_generation_activations WHERE active_generation = ?1",
         [to_database_integer(generation)?],
         |row| row.get::<_, String>(0),
@@ -2073,6 +2073,103 @@ fn pending_in_day_snapshot_precedes_late_history(
         (earliest_millis..latest_millis).contains(&pending.observed_at)
             && candidate_observed_at >= latest_millis,
     )
+}
+
+/// Restore only an exact historical estimate on the unfiltered local chart.
+/// A failed lookup must leave the provider's token evidence available.
+pub(crate) fn restore_codex_chart_estimates(
+    connection: &Connection,
+    now: OffsetDateTime,
+    daily: &mut [ProviderDailyUsage],
+) {
+    let today = now.to_offset(UtcOffset::UTC).date();
+    let mut candidates = daily
+        .iter_mut()
+        .filter(|day| {
+            day.provider == CodingProvider::Codex
+                && day.day < today
+                && matches!(
+                    day.total,
+                    UsageTotal::Current {
+                        evidence_basis: UsageEvidenceBasis::ProviderReported,
+                        coverage: UsageCoverage::Complete,
+                        observed_tokens: 1..,
+                        api_equivalent_cost_usd: None,
+                        ..
+                    }
+                )
+        })
+        .peekable();
+    if candidates.peek().is_none() {
+        return;
+    }
+    let Ok(Some(generation)) = load_active_usage_sync_generation(connection) else {
+        return;
+    };
+    if !matches!(
+        load_usage_sync_generation_state(connection, generation),
+        Ok(Some(QueueState::Pending))
+    ) {
+        return;
+    }
+    // Generation one includes the initial backfill. Later generations can
+    // have only a segment of the activation day.
+    let activation_day = if generation == 1 {
+        None
+    } else {
+        let Ok(day) = usage_sync_activation_day(connection, generation) else {
+            return;
+        };
+        Some(day)
+    };
+    for day in candidates {
+        if activation_day.is_some_and(|activation| day.day <= activation) {
+            continue;
+        }
+        let Ok(Some(candidate)) = aggregate_from_total_with_day_policy(
+            day.provider,
+            day.day.to_string(),
+            &day.total,
+            false,
+        ) else {
+            continue;
+        };
+        let Ok(Some(stored)) =
+            load_aggregate(connection, generation, day.provider, &candidate.ranking_day)
+        else {
+            continue;
+        };
+        // The account refresh can advance observed_at before sync saves that
+        // report. Keep the prior price only for the same complete token count.
+        let saved = stored.aggregate;
+        if validate_retained_history_aggregate(&saved, now).is_err()
+            || validate_retained_history_aggregate(&candidate, now).is_err()
+            || saved.observed_at > candidate.observed_at
+            || saved.evidence_basis != candidate.evidence_basis
+            || saved.coverage != candidate.coverage
+            || saved.observed_tokens != candidate.observed_tokens
+        {
+            continue;
+        }
+        let Some(cost) = saved.api_equivalent_cost else {
+            continue;
+        };
+        if cost.quality == SyncCostQuality::Modeled
+            && cost.coverage_percent.is_some_and(|coverage| coverage > 0.0)
+            && let UsageTotal::Current {
+                api_equivalent_cost_usd,
+                api_equivalent_cost_basis,
+                api_equivalent_cost_quality,
+                api_equivalent_cost_coverage_percent,
+                ..
+            } = &mut day.total
+        {
+            *api_equivalent_cost_usd = Some(cost.micros as f64 / 1_000_000.0);
+            *api_equivalent_cost_basis = Some(cost.pricing_basis);
+            *api_equivalent_cost_quality = Some(ApiEquivalentCostQuality::Modeled);
+            *api_equivalent_cost_coverage_percent = cost.coverage_percent;
+        }
+    }
 }
 
 fn preserve_retained_cost(
@@ -5930,6 +6027,261 @@ mod tests {
             .unwrap();
         assert_eq!(recovered.snapshots()[0].revision, 2);
         assert_eq!(recovered.snapshots()[0].observed_tokens, 80);
+    }
+
+    const NOVEMBER_BASIS: &str = "openai-standard-2026-11-18-v1";
+
+    fn codex_chart_with_retained_cost(db: &PersistentTestDatabase) -> Connection {
+        use time::macros::datetime;
+        crate::providers::prepare_usage_databases(&db.0).unwrap();
+        let mut connection = db.connect();
+        let past = datetime!(2026-11-27 12:00 UTC);
+        let codex = CodingProvider::Codex;
+        let tx = connection.transaction().unwrap();
+        tx.execute_batch(
+            "INSERT INTO codex_account_usage_meta(singleton, refreshed_at)
+               VALUES (1, '2026-11-27T12:00:00Z');
+             INSERT INTO codex_account_usage_days(day, tokens, observed_at)
+               VALUES ('2026-11-27', 100, '2026-11-27T12:00:00Z');",
+        )
+        .unwrap();
+        activate_generation(&tx, 1).unwrap();
+        let historical = total(
+            UsageEvidenceBasis::ProviderReported,
+            100,
+            "2026-11-27T12:00:00Z",
+            Some((
+                1.234567,
+                NOVEMBER_BASIS,
+                ApiEquivalentCostQuality::Modeled,
+                Some(50.0),
+            )),
+        );
+        let aggregate = aggregate_from_total(codex, past.date().to_string(), &historical)
+            .unwrap()
+            .unwrap();
+        super::queue_daily_aggregate(&tx, 1, aggregate, past).unwrap();
+        tx.commit().unwrap();
+        connection
+    }
+
+    #[test]
+    fn codex_chart_keeps_a_matching_historical_estimate_in_the_thirty_day_total() {
+        let db = PersistentTestDatabase::new("chart-cost");
+        let connection = codex_chart_with_retained_cost(&db);
+        let now = time::macros::datetime!(2026-12-17 12:00 UTC);
+        let codex = CodingProvider::Codex;
+        let basis = NOVEMBER_BASIS;
+        let current = crate::providers::current_pricing_basis(codex).unwrap();
+        let today = total(
+            UsageEvidenceBasis::ProviderReported,
+            100,
+            "2026-12-17T12:00:00Z",
+            Some((2.0, current, ApiEquivalentCostQuality::Reconciled, None)),
+        );
+        let mut providers = state_with_totals(today, UsageTotal::Unavailable).providers;
+        providers[0].usage.thirty_days = total(
+            UsageEvidenceBasis::ProviderReported,
+            200,
+            "2026-12-17T12:00:00Z",
+            None,
+        );
+        let mut history =
+            crate::usage_history::load(&connection, now, &providers, &BTreeSet::from([codex]))
+                .unwrap();
+        history.align_window_prices(&mut providers);
+        assert_eq!(
+            providers[0].usage.thirty_days,
+            total(
+                UsageEvidenceBasis::ProviderReported,
+                200,
+                "2026-12-17T12:00:00Z",
+                Some((
+                    3.234567,
+                    &format!("{basis} + {current}"),
+                    ApiEquivalentCostQuality::Modeled,
+                    Some(75.0)
+                )),
+            )
+        );
+    }
+
+    #[test]
+    fn codex_chart_excludes_the_all_account_estimate_after_disconnect_even_with_equal_tokens() {
+        let db = PersistentTestDatabase::new("chart-disconnect");
+        let connection = codex_chart_with_retained_cost(&db);
+        connection
+            .execute_batch(
+                "CREATE TABLE provider_accounts (provider TEXT, slot INTEGER, root TEXT,
+                generation INTEGER, managed INTEGER, connected INTEGER);
+             INSERT INTO provider_accounts VALUES ('codex', 2, '/test-a', 1, 0, 1),
+                                                  ('codex', 3, '/test-b', 2, 0, 0);
+             INSERT INTO usage_contributions (provider, day, key, tokens, account)
+                VALUES ('codex', '2026-11-27', hex(zeroblob(32)), 100, 1);
+             INSERT INTO codex_usage_account_sources (slot, day, key)
+                VALUES (2, '2026-11-27', hex(zeroblob(32)));",
+            )
+            .unwrap();
+        let now = time::macros::datetime!(2026-12-17 12:00 UTC);
+        let codex = CodingProvider::Codex;
+        let state = state_with_totals(UsageTotal::Unavailable, UsageTotal::Unavailable);
+        let price = || {
+            let history = crate::usage_history::load(
+                &connection,
+                now,
+                &state.providers,
+                &BTreeSet::from([codex]),
+            )
+            .unwrap();
+            let past = history.scopes[0]
+                .days
+                .iter()
+                .find(|day| day.day == "2026-11-27")
+                .unwrap();
+            let UsageTotal::Current {
+                observed_tokens: 100,
+                api_equivalent_cost_usd,
+                ..
+            } = past.total
+            else {
+                panic!("expected the same 100 connected tokens");
+            };
+            api_equivalent_cost_usd
+        };
+        assert_eq!(price(), None);
+        connection
+            .execute("UPDATE provider_accounts SET connected=1 WHERE slot=3", [])
+            .unwrap();
+        assert_eq!(price(), Some(1.234567));
+        // The raw history for synchronization still has no priced detail.
+        let history = load_daily_usage_history(&connection, now, now.date(), 30).unwrap();
+        assert!(matches!(
+            history[0].total,
+            UsageTotal::Current {
+                observed_tokens: 100,
+                api_equivalent_cost_usd: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn codex_chart_requires_the_same_unpriced_report_and_valid_modeled_evidence() {
+        let db = PersistentTestDatabase::new("chart-evidence");
+        let connection = codex_chart_with_retained_cost(&db);
+        let now = time::macros::datetime!(2026-12-17 12:00 UTC);
+        let past = time::macros::datetime!(2026-11-27 12:00 UTC);
+        let report = |tokens, at, cost| ProviderDailyUsage {
+            day: past.date(),
+            provider: CodingProvider::Codex,
+            total: total(UsageEvidenceBasis::ProviderReported, tokens, at, cost),
+            correction: None,
+        };
+        let at = "2026-11-27T12:00:00Z";
+        let unchanged = |mut daily: ProviderDailyUsage, when| {
+            let before = daily.clone();
+            restore_codex_chart_estimates(&connection, when, std::slice::from_mut(&mut daily));
+            assert_eq!(daily, before);
+        };
+        unchanged(report(100, at, None), past);
+        unchanged(report(101, at, None), now);
+        unchanged(report(100, "2026-11-27T11:59:59Z", None), now);
+        unchanged(report(100, "2026-12-18T12:00:00Z", None), now);
+        // Refresh can update the account timestamp before the sync queue sees it.
+        let mut refreshed = report(100, "2026-12-17T11:59:00Z", None);
+        restore_codex_chart_estimates(&connection, now, std::slice::from_mut(&mut refreshed));
+        assert!(matches!(
+            refreshed.total,
+            UsageTotal::Current {
+                api_equivalent_cost_usd: Some(1.234567),
+                ..
+            }
+        ));
+        unchanged(
+            report(
+                100,
+                at,
+                Some((
+                    4.,
+                    NOVEMBER_BASIS,
+                    ApiEquivalentCostQuality::Reconciled,
+                    None,
+                )),
+            ),
+            now,
+        );
+        let mut local = report(100, at, None);
+        local.total = total(UsageEvidenceBasis::LocallyDerived, 100, at, None);
+        unchanged(local, now);
+        for (field, value) in [
+            ("$.coverage", r#""partial""#),
+            ("$.apiEquivalentCost.coveragePercent", "0"),
+            ("$.apiEquivalentCost.pricingBasis", r#""unknown""#),
+        ] {
+            let tx = connection.unchecked_transaction().unwrap();
+            tx.execute(
+                "UPDATE usage_sync_daily_aggregates SET aggregate_json = json_set(aggregate_json, ?1, json(?2))",
+                params![field, value],
+            ).unwrap();
+            unchanged(report(100, at, None), now);
+            tx.rollback().unwrap();
+        }
+        let tx = connection.unchecked_transaction().unwrap();
+        mark_generation_authority_rejected(&tx, 1).unwrap();
+        tx.commit().unwrap();
+        unchanged(report(100, at, None), now);
+    }
+
+    #[test]
+    fn codex_chart_skips_transfer_day_segments_but_keeps_later_full_days() {
+        let mut connection = connection();
+        let transfer = time::macros::datetime!(2026-11-27 12:00 UTC);
+        let state = state_with_totals(UsageTotal::Unavailable, UsageTotal::Unavailable);
+        let tx = connection.transaction().unwrap();
+        activate_generation(&tx, 2).unwrap();
+        capture_generation_baselines(&tx, 2, &state, transfer, transfer).unwrap();
+        let mut reports = [transfer, transfer + Duration::days(1)].map(|at| {
+            let day = at.date();
+            let provider = CodingProvider::Codex;
+            let timestamp = at.format(&Rfc3339).unwrap();
+            let priced = total(
+                UsageEvidenceBasis::ProviderReported,
+                100,
+                &timestamp,
+                Some((
+                    1.,
+                    NOVEMBER_BASIS,
+                    ApiEquivalentCostQuality::Modeled,
+                    Some(40.),
+                )),
+            );
+            let stored = aggregate_from_total(provider, day.to_string(), &priced)
+                .unwrap()
+                .unwrap();
+            super::queue_daily_aggregate(&tx, 2, stored, at).unwrap();
+            ProviderDailyUsage {
+                day,
+                provider,
+                correction: None,
+                total: total(UsageEvidenceBasis::ProviderReported, 100, &timestamp, None),
+            }
+        });
+        tx.commit().unwrap();
+        restore_codex_chart_estimates(&connection, transfer + Duration::days(2), &mut reports);
+        assert!(matches!(
+            reports[0].total,
+            UsageTotal::Current {
+                api_equivalent_cost_usd: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            reports[1].total,
+            UsageTotal::Current {
+                api_equivalent_cost_usd: Some(1.),
+                ..
+            }
+        ));
     }
 
     #[test]

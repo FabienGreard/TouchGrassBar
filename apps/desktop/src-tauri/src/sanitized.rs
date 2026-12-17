@@ -1721,6 +1721,11 @@ impl CachedProjection {
         if let Some(history) = &snapshot.usage_history {
             history.apply_to_panel(&mut snapshot.providers);
         }
+        // Sync rounds each provider to micros before summing. Do this only on
+        // the panel copy so older snapshots still validate at full precision.
+        for provider in &mut snapshot.providers {
+            provider.usage.round_panel_prices();
+        }
         for provider in &state.first_observation_waits {
             if let Some(presentation) = snapshot.provider_mut(*provider) {
                 presentation.usage.scan_status = UsageScanStatus::Indexing;
@@ -3165,6 +3170,8 @@ impl NativeCore {
     pub fn panel_state(&self) -> Result<SanitizedDesktopStateV3, &'static str> {
         let mut snapshot = self.inner.projection.panel_snapshot()?;
         drop(snapshot.apply_provider_enablement(self.inner.enablement.as_ref()));
+        // Adding decimal provider amounts can put a half-cent just below the tie.
+        snapshot.combined_usage.round_panel_prices();
         Ok(snapshot)
     }
 
@@ -4068,6 +4075,24 @@ impl ProviderSnapshot {
                 .iter()
                 .filter_map(|lane| lane.next_reset_after(now))
                 .min(),
+        }
+    }
+}
+
+impl UsagePeriods {
+    pub(crate) fn round_panel_prices(&mut self) {
+        for total in [&mut self.today, &mut self.seven_days, &mut self.thirty_days] {
+            if let UsageTotal::Current {
+                api_equivalent_cost_usd: Some(usd),
+                ..
+            }
+            | UsageTotal::Stale {
+                api_equivalent_cost_usd: Some(usd),
+                ..
+            } = total
+            {
+                *usd = (*usd * 1_000_000.0).round() / 1_000_000.0;
+            }
         }
     }
 }
@@ -7550,6 +7575,69 @@ mod tests {
         assert_eq!(
             pending.snapshots()[0].correction_reason,
             Some(CorrectionReason::ParserCorrection)
+        );
+    }
+
+    #[test]
+    fn previous_fractional_micro_prices_reopen_and_round_only_for_the_panel() {
+        let database = TestDatabase::new();
+        let now = test_time();
+        let codex_usd = 1.000_999_6;
+        let claude_usd = 1.014_000_1;
+        let mut previous = both_provider_observed_state(now, 100, codex_usd, 200, claude_usd);
+        // Version 0.4.4 stored the sum before rounding either provider to micros.
+        let UsageTotal::Current {
+            api_equivalent_cost_usd,
+            ..
+        } = &mut previous.combined_usage.today
+        else {
+            panic!("missing combined price");
+        };
+        *api_equivalent_cost_usd = Some(codex_usd + claude_usd);
+        {
+            let (store, _) =
+                SqliteReadModelStore::open(&database.0, &unavailable_state_at(1, now)).unwrap();
+            store
+                .connection
+                .execute(
+                    "UPDATE sanitized_desktop_state SET snapshot_json = ?1 WHERE singleton = 1",
+                    [serde_json::to_string(&previous).unwrap()],
+                )
+                .unwrap();
+        }
+        let core = NativeCore::open_without_launch(
+            &database.0,
+            Arc::new(FixtureClock::new(now)),
+            Arc::new(CachedProjectionRefreshAdapter),
+        )
+        .expect("the previous version's snapshot must reopen");
+
+        let costs = |snapshot: &SanitizedDesktopStateV3| {
+            let usd = |periods: &UsagePeriods| match &periods.today {
+                UsageTotal::Current {
+                    api_equivalent_cost_usd: Some(value),
+                    ..
+                } => *value,
+                _ => panic!("missing price for today"),
+            };
+            [
+                usd(&snapshot.provider(CodingProvider::Codex).unwrap().usage),
+                usd(&snapshot.provider(CodingProvider::Claude).unwrap().usage),
+                usd(&snapshot.combined_usage),
+            ]
+        };
+        let panel = core.panel_state().unwrap();
+        // The floating-point sum of 1.001 and 1.014 is just below 2.015.
+        assert_eq!(costs(&panel), [1.001, 1.014, 2.015]);
+        let stored =
+            SqliteReadModelStore::read_from(&Connection::open(&database.0).unwrap()).unwrap();
+        assert_eq!(
+            costs(&stored),
+            [codex_usd, claude_usd, codex_usd + claude_usd]
+        );
+        assert_eq!(
+            costs(&core.inner.projection.snapshot().unwrap()),
+            costs(&stored)
         );
     }
 

@@ -105,7 +105,16 @@ pub(crate) fn load(
         .then(|| connection.unchecked_transaction())
         .transpose()
         .map_err(|_| ())?;
-    let (daily, detail) = providers::load_chart_history(connection, now, today)?;
+    let (mut daily, detail) = providers::load_chart_history(connection, now, today)?;
+    // The retained ledger covers all accounts. Even equal token counts cannot
+    // establish the same scope after a folder disconnects.
+    if enabled.contains(&CodingProvider::Codex)
+        && !detail
+            .connected_periods
+            .contains_key(&CodingProvider::Codex)
+    {
+        crate::usage_sync::restore_codex_chart_estimates(connection, now, &mut daily);
+    }
     Ok(project_chart(now, providers, enabled, &daily, detail))
 }
 
