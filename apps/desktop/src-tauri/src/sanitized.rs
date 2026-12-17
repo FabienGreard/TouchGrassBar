@@ -665,6 +665,14 @@ impl RefreshAttempt {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_local_usage_catch_up() -> Self {
+        Self::new(
+            Arc::new(AtomicBool::new(false)),
+            RefreshSources(RefreshSource::LocalUsageCatchUp.bit()),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_provider_notification() -> Self {
         Self::new(
             Arc::new(AtomicBool::new(false)),
@@ -2733,7 +2741,7 @@ impl CoordinatorWorker {
                 state
                     .providers
                     .iter()
-                    .any(|provider| provider.usage.scan_status == UsageScanStatus::Indexing)
+                    .any(ProviderPresentation::needs_local_usage_catch_up)
             })
             .map(|_| {
                 self.next_local_usage_catch_up_at
@@ -4082,6 +4090,10 @@ impl UsageTotal {
 }
 
 impl ProviderPresentation {
+    pub(crate) fn needs_local_usage_catch_up(&self) -> bool {
+        self.usage.scan_status == UsageScanStatus::Indexing
+    }
+
     fn needs_refresh(&self, now: OffsetDateTime) -> bool {
         self.quota.needs_refresh(now)
             || [

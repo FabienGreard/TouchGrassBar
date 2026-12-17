@@ -48,7 +48,7 @@ const PREFIX_ANCHOR_SAMPLE_BYTES: u64 = 1_024;
 const REPRICE_ROWS_PER_PASS: usize = 256;
 const MIN_REVIEWED_CODEX_CLI_MINOR: u16 = 130;
 const MAX_REVIEWED_CODEX_CLI_MINOR: u16 = 153;
-const ROLLOUT_PARSER_VERSION: i64 = 27;
+const ROLLOUT_PARSER_VERSION: i64 = 28;
 
 fn read_scan_context(
     connection: &Connection,
@@ -1920,17 +1920,29 @@ fn parse_rollout_timestamp(timestamp: &str) -> Result<OffsetDateTime, ()> {
 
 fn oversized_record_is_ignorable(prefix: &[u8]) -> bool {
     const PREFIX_LIMIT: usize = 4 * 1024;
-    const IGNORED_TYPES: [&[u8]; 3] = [
-        b"\"type\":\"compacted\"",
-        b"\"type\":\"response_item\"",
-        b"\"payload\":{\"type\":\"user_message\"",
-    ];
+    const PAYLOAD: &[u8] = b"\"payload\":";
     let prefix = &prefix[..prefix.len().min(PREFIX_LIMIT)];
-    IGNORED_TYPES.iter().any(|record_type| {
-        prefix
-            .windows(record_type.len())
-            .any(|part| part == *record_type)
-    })
+    let Some(offset) = prefix
+        .windows(PAYLOAD.len())
+        .position(|part| part == PAYLOAD)
+    else {
+        return false;
+    };
+    // Decode the outer header only. A matching tag inside a tool result or
+    // other nested object cannot classify the whole line as safe to skip.
+    let (header, payload) = prefix.split_at(offset + PAYLOAD.len());
+    let Ok(header) = serde_json::from_slice::<RawRolloutHeader>(&[header, b"null}"].concat())
+    else {
+        return false;
+    };
+    match header.record_type.as_str() {
+        "compacted" | "response_item" => true,
+        "event_msg" => {
+            payload.starts_with(br#"{"type":"user_message","#)
+                || payload.starts_with(br#"{"type":"item_completed","#)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -2301,36 +2313,28 @@ fn collect_rollout_files(
     Ok(())
 }
 
-fn is_regular_file_without_intermediate_symlinks(root: &Path, path: &Path) -> bool {
-    let Ok(relative) = path.strip_prefix(root) else {
-        return false;
-    };
-    let Ok(root_metadata) = fs::metadata(root) else {
-        return false;
-    };
-    if !root_metadata.file_type().is_dir() {
-        return false;
+fn regular_rollout_metadata(root: &Path, path: &Path) -> Option<fs::Metadata> {
+    let relative = path.strip_prefix(root).ok()?;
+    if !fs::metadata(root).ok()?.is_dir() {
+        return None;
     }
 
     let mut current = root.to_path_buf();
     let mut components = relative.components().peekable();
     while let Some(component) = components.next() {
         let std::path::Component::Normal(component) = component else {
-            return false;
+            return None;
         };
         current.push(component);
-        let Ok(metadata) = fs::symlink_metadata(&current) else {
-            return false;
-        };
-        if components.peek().is_some() {
-            if !metadata.file_type().is_dir() {
-                return false;
-            }
-        } else {
-            return metadata.file_type().is_file();
+        let metadata = fs::symlink_metadata(&current).ok()?;
+        if components.peek().is_none() {
+            return metadata.is_file().then_some(metadata);
+        }
+        if !metadata.is_dir() {
+            return None;
         }
     }
-    false
+    None
 }
 
 const MAX_ROLLOUT_METADATA_PROBE_BYTES: u64 = 256 * 1024;
@@ -3068,6 +3072,7 @@ fn process_index_line_inner(
                 let model = fast
                     .and_then(|model| model.as_deref())
                     .filter(|model| model_has_fast_multiplier(model, day))
+                    .or(record.model())
                     .or(state.active_model.as_deref());
                 add_model_day_delta(
                     output.rows,
@@ -5965,9 +5970,45 @@ struct CopiedWork {
 
 type CopiesByDay = BTreeMap<Date, BTreeMap<String, CopiedWork>>;
 
+// Limit temporary memory even when many sessions are active. A collision, a
+// duplicate, or a full set leaves the decision to the exact ranking query.
+const MAX_WORK_FINGERPRINTS: usize = 65_536;
+
+fn work_keys_are_unique(
+    connection: &Connection,
+    cutoff: Date,
+    today: Date,
+    limit: usize,
+) -> Result<bool, ()> {
+    use std::collections::{HashSet, hash_map::RandomState};
+    use std::hash::BuildHasher;
+
+    // Include excluded files too. If the full set is unique, every subset is
+    // unique. This avoids a join and a temporary sort on ordinary refreshes.
+    let mut statement = connection
+        .prepare_cached("SELECT day, key FROM codex_usage_file_work WHERE day BETWEEN ?1 AND ?2")
+        .map_err(|_| ())?;
+    let mut rows = statement
+        .query(params![cutoff.to_string(), today.to_string()])
+        .map_err(|_| ())?;
+    let hash = RandomState::new();
+    let mut seen = HashSet::new();
+    while let Some(row) = rows.next().map_err(|_| ())? {
+        let day = row.get_ref(0).map_err(|_| ())?.as_bytes().map_err(|_| ())?;
+        let key = row.get_ref(1).map_err(|_| ())?.as_bytes().map_err(|_| ())?;
+        if seen.len() >= limit || !seen.insert(hash.hash_one((day, key))) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 // Retain the largest observation of each response. File paths only break ties
 // locally and never become the identity of the response.
 fn copied_work(connection: &Connection, cutoff: Date, today: Date) -> Result<CopiesByDay, ()> {
+    if work_keys_are_unique(connection, cutoff, today, MAX_WORK_FINGERPRINTS)? {
+        return Ok(CopiesByDay::new());
+    }
     let mut statement = connection
         .prepare_cached(
             "WITH ranked AS (
@@ -6628,7 +6669,8 @@ fn index_local_usage_roots(
         .iter()
         .flat_map(|home| [home.join("sessions"), home.join("archived_sessions")])
         .collect::<Vec<_>>();
-    let mut trusted_rollout_roots = Vec::new();
+    let mut trusted_rollout_roots = Vec::<PathBuf>::new();
+    let mut overlapping_roots = false;
     let mut files = Vec::new();
     let mut scanned_homes = BTreeSet::new();
     let mut traversal_complete = true;
@@ -6664,6 +6706,9 @@ fn index_local_usage_roots(
         traversal_complete &=
             collect_rollout_files(root, &mut files, discovery_started, max_discovery_millis)
                 .is_ok();
+        overlapping_roots |= trusted_rollout_roots
+            .iter()
+            .any(|other| canonical_root.starts_with(other) || other.starts_with(&canonical_root));
         trusted_rollout_roots.push(canonical_root);
     }
     if scanned_homes.is_empty() {
@@ -6697,19 +6742,24 @@ fn index_local_usage_roots(
             traversal_complete = false;
             break;
         }
-        if !rollout_roots
+        let Some(metadata) = rollout_roots
             .iter()
-            .any(|root| is_regular_file_without_intermediate_symlinks(root, &path))
-        {
-            traversal_complete = false;
-            continue;
-        }
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            .find_map(|root| regular_rollout_metadata(root, &path))
+        else {
             traversal_complete = false;
             continue;
         };
-        if !metadata.file_type().is_file() {
+        let Ok(modified_ns) = file_modified_ns(&metadata) else {
             traversal_complete = false;
+            continue;
+        };
+        // An older path can still identify a parent, a stored file or an alias
+        // that determines which copy of a stored file to keep.
+        if modified_ns < cutoff_modified_ns
+            && required_parent_ids.is_empty()
+            && !overlapping_roots
+            && !stored_files.contains_key(path.to_string_lossy().as_ref())
+        {
             continue;
         }
         let Ok(canonical_path) = fs::canonicalize(&path) else {
@@ -6727,10 +6777,6 @@ fn index_local_usage_roots(
             duplicate_rollout_paths.insert(path.to_string_lossy().into_owned());
             continue;
         }
-        let Ok(modified_ns) = file_modified_ns(&metadata) else {
-            traversal_complete = false;
-            continue;
-        };
         discovered_files.push((file_identity(&metadata), modified_ns, metadata.len(), path));
     }
 
@@ -6946,20 +6992,15 @@ fn index_local_usage_roots(
             continue;
         }
         let path = PathBuf::from(path_value);
-        if path.extension().and_then(|value| value.to_str()) != Some("jsonl")
-            || !rollout_roots.iter().any(|root| path.starts_with(root))
-            || !rollout_roots
-                .iter()
-                .any(|root| is_regular_file_without_intermediate_symlinks(root, &path))
-        {
+        if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
             continue;
         }
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
+        let Some(metadata) = rollout_roots
+            .iter()
+            .find_map(|root| regular_rollout_metadata(root, &path))
+        else {
             continue;
         };
-        if !metadata.file_type().is_file() {
-            continue;
-        }
         let Ok(modified_ns) = file_modified_ns(&metadata) else {
             continue;
         };
@@ -7123,21 +7164,25 @@ fn index_local_usage_roots(
         parse_started.elapsed().as_millis()
     ));
     debug_unpriced_model_days(&connection, detail_cutoff, today);
-    let indexed_files = load_file_summaries(&connection)
-        .inspect_err(|_| failure_capture::database_failure(database_path, "codex-usage-index"))
-        .ok()?;
-    let latest_pending_modified_at = files
-        .iter()
-        .filter(|(_, _, _, identity, modified_ns, size, path)| {
-            let path_value = path.to_string_lossy();
-            indexed_files
-                .get(path_value.as_ref())
-                .is_none_or(|stored| stored.is_pending(identity, *size, *modified_ns, today))
-        })
-        .filter_map(|(_, _, _, _, modified_ns, _, _)| {
-            OffsetDateTime::from_unix_timestamp_nanos(i128::from(*modified_ns)).ok()
-        })
-        .max();
+    let latest_pending_modified_at = if files.is_empty() {
+        None
+    } else {
+        let indexed_files = load_file_summaries(&connection)
+            .inspect_err(|_| failure_capture::database_failure(database_path, "codex-usage-index"))
+            .ok()?;
+        files
+            .iter()
+            .filter(|(_, _, _, identity, modified_ns, size, path)| {
+                let path_value = path.to_string_lossy();
+                indexed_files
+                    .get(path_value.as_ref())
+                    .is_none_or(|stored| stored.is_pending(identity, *size, *modified_ns, today))
+            })
+            .filter_map(|(_, _, _, _, modified_ns, _, _)| {
+                OffsetDateTime::from_unix_timestamp_nanos(i128::from(*modified_ns)).ok()
+            })
+            .max()
+    };
     read_indexed_usage(
         &connection,
         cutoff,
@@ -9210,6 +9255,28 @@ mod tests {
     }
 
     #[test]
+    fn work_key_check_respects_day_range_and_falls_back_on_duplicates_or_overflow() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE codex_usage_file_work(path TEXT, day TEXT, key TEXT);
+             INSERT INTO codex_usage_file_work VALUES
+                ('a','2026-08-05','same'), ('b','2026-08-06','same');",
+        )
+        .unwrap();
+        let today = parse_ranking_day("2026-08-06").unwrap();
+        let yesterday = today.previous_day().unwrap();
+        assert!(work_keys_are_unique(&db, yesterday, today, 2).unwrap());
+        assert!(!work_keys_are_unique(&db, yesterday, today, 1).unwrap());
+        db.execute(
+            "INSERT INTO codex_usage_file_work VALUES ('c','2026-08-05','same')",
+            [],
+        )
+        .unwrap();
+        assert!(work_keys_are_unique(&db, today, today, 1).unwrap());
+        assert!(!work_keys_are_unique(&db, yesterday, today, 10).unwrap());
+    }
+
+    #[test]
     fn sqlite_index_skips_unchanged_files_and_resumes_appends() {
         let fixture = TempUsage::new();
         fs::write(&fixture.rollout, root_rollout(100)).unwrap();
@@ -10207,6 +10274,64 @@ mod tests {
         assert_eq!(indexed.daily[&now.date()].observed_tokens, 100);
     }
 
+    #[test]
+    fn sqlite_index_skips_only_untracked_rollouts_before_the_cutoff() {
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        let cutoff = (now.date() - Duration::days(TOKEN_HISTORY_RETENTION_DAYS - 1))
+            .midnight()
+            .assume_utc();
+        let older = cutoff - Duration::seconds(1);
+        let archive = fixture.root.join("archived_sessions");
+        fs::create_dir(&archive).unwrap();
+        let untracked = archive.join("old.jsonl");
+        fs::write(&untracked, root_rollout(900)).unwrap();
+        set_modified_at(&untracked, older);
+        fs::write(&fixture.rollout, root_rollout(100)).unwrap();
+        set_modified_at(&fixture.rollout, cutoff);
+
+        let first = index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
+        assert_eq!(first.daily[&now.date()].observed_tokens, 100);
+        set_modified_at(&fixture.rollout, older);
+        let retained = index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
+        assert_eq!(retained.scan_status, UsageScanStatus::Complete);
+        assert_eq!(retained.daily[&now.date()].observed_tokens, 100);
+        let stored = load_file_summaries(&Connection::open(&fixture.database).unwrap()).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored[fixture.rollout.to_string_lossy().as_ref()].completion_state,
+            FileCompletionState::Complete
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_index_removes_a_stored_duplicate_when_an_older_alias_sorts_first() {
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        fs::write(&fixture.rollout, root_rollout(100)).unwrap();
+        let first = index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
+        assert_eq!(first.daily[&now.date()].observed_tokens, 100);
+
+        set_modified_at(
+            &fixture.rollout,
+            now - Duration::days(TOKEN_HISTORY_RETENTION_DAYS),
+        );
+        std::os::unix::fs::symlink(
+            fixture.root.join("sessions"),
+            fixture.root.join("archived_sessions"),
+        )
+        .unwrap();
+        let indexed = index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
+        assert_eq!(indexed.scan_status, UsageScanStatus::Complete);
+        assert!(indexed.daily.is_empty());
+        assert!(
+            load_file_summaries(&Connection::open(&fixture.database).unwrap())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn sqlite_index_counts_overlapping_inward_rollout_root_aliases_once() {
@@ -10703,6 +10828,19 @@ mod tests {
     }
 
     #[test]
+    fn oversized_events_require_a_known_non_usage_record_type() {
+        assert!(oversized_record_is_ignorable(
+            br#"{"timestamp":"2026-08-06T10:02:00Z","type":"event_msg","payload":{"type":"item_completed","item":{"#,
+        ));
+        assert!(!oversized_record_is_ignorable(
+            br#"{"timestamp":"2026-08-06T10:02:00Z","type":"event_msg","payload":{"type":"token_count","metadata":{"type":"response_item","#,
+        ));
+        assert!(!oversized_record_is_ignorable(
+            br#"{"timestamp":"2026-08-06T10:02:00Z","type":"token_usage_record","payload":{"type":"item_completed","#,
+        ));
+    }
+
+    #[test]
     fn sqlite_index_ignores_an_oversized_compacted_record() {
         let fixture = TempUsage::new();
         let mut rollout = root_rollout(100);
@@ -10891,6 +11029,50 @@ mod tests {
             .unwrap();
         assert!(history_start.is_some());
         assert!(!excluded);
+    }
+
+    #[test]
+    fn response_models_apply_only_to_their_own_usage_and_replay_previous_errors() {
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        let usage = |tokens| token_usage(tokens, 0, 0, 0);
+        let response = |id: &str, total: u64| {
+            json!({"timestamp":"2026-08-06T10:01:00Z","type":"token_usage_record","payload":{
+                "thread_id":"thread","turn_id":"turn","session_id":"session","root_turn_id":"turn",
+                "response_id":id,"usage":usage(100),"turn_token_usage":usage(total),
+                "thread_token_usage":usage(total)
+            }})
+        };
+        let mut first = response("first", 100);
+        first["payload"]["model"] = json!("gpt-5.6-terra");
+        let mut unknown = response("unknown", 300);
+        unknown["payload"]["model"] = json!("future-model");
+        fs::write(
+            &fixture.rollout,
+            jsonl([
+                session_meta_line("2026-08-06T10:00:00Z", "thread", None, false),
+                json!({"timestamp":"2026-08-06T10:00:01Z","type":"turn_context","payload":{"model":"gpt-5.6-sol"}}),
+                first,
+                response("second", 200),
+                unknown,
+            ]),
+        )
+        .unwrap();
+        let indexed = run_usage_passes(&fixture, now, 2);
+        assert_eq!(indexed.scan_status, UsageScanStatus::Complete);
+        let day = &indexed.daily[&now.date()];
+        assert_eq!(day.observed_tokens, 300);
+        assert_eq!(day.priced_tokens, 200);
+        assert!((day.api_equivalent_cost_usd.unwrap() - 0.0007).abs() < 1e-12);
+        Connection::open(&fixture.database)
+            .unwrap()
+            .execute_batch(
+                "UPDATE codex_usage_files SET parser_version = 27, completion_state = 'error',
+                 parser_error_seen = 1, accounting_ready = 0;",
+            )
+            .unwrap();
+        let replayed = run_usage_passes(&fixture, now, 2);
+        assert_eq!(replayed, indexed);
     }
 
     #[test]

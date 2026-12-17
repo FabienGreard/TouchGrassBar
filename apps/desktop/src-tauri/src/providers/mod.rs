@@ -544,6 +544,11 @@ impl ProviderObservationCoordinator {
                 let Some(presentation) = cached.provider(provider).cloned() else {
                     continue;
                 };
+                // A catch-up timer is shared by all providers. Other refresh
+                // sources that join this attempt still need a full refresh.
+                if attempt.is_local_usage_only() && !presentation.needs_local_usage_catch_up() {
+                    continue;
+                }
                 let Some((generation, expected_generation)) =
                     cancellation_generations.get(&provider).cloned()
                 else {
@@ -1464,6 +1469,53 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn local_usage_catch_up_only_runs_indexing_providers_unless_another_request_joins() {
+        let adapter = |provider| {
+            Arc::new(CountingAdapter {
+                inner: FixedAdapter {
+                    provider,
+                    result: Ok(None),
+                },
+                runs: AtomicUsize::new(0),
+            })
+        };
+        for (indexing, complete) in [
+            (CodingProvider::Codex, CodingProvider::Claude),
+            (CodingProvider::Claude, CodingProvider::Codex),
+        ] {
+            let pending = adapter(indexing);
+            let settled = adapter(complete);
+            let coordinator =
+                ProviderObservationCoordinator::new(vec![pending.clone(), settled.clone()]);
+            let mut cached = unavailable_state(1);
+            cached.provider_mut(indexing).unwrap().usage.scan_status = UsageScanStatus::Indexing;
+            cached.provider_mut(complete).unwrap().usage = usage_with_tokens(42);
+            cached.refresh_combined_usage();
+
+            let outcome = coordinator
+                .refresh(cached.clone(), &RefreshAttempt::test_local_usage_catch_up())
+                .unwrap();
+            assert_eq!(pending.runs.load(Ordering::Acquire), 1);
+            assert_eq!(settled.runs.load(Ordering::Acquire), 0);
+            assert_eq!(outcome.completed_providers, BTreeSet::from([indexing]));
+            assert!(outcome.snapshot.is_none());
+
+            for attempt in [
+                RefreshAttempt::test(),
+                RefreshAttempt::test_provider_notification_with_local_usage(),
+            ] {
+                let outcome = coordinator.refresh(cached.clone(), &attempt).unwrap();
+                assert_eq!(
+                    outcome.completed_providers,
+                    BTreeSet::from([indexing, complete])
+                );
+            }
+            assert_eq!(pending.runs.load(Ordering::Acquire), 3);
+            assert_eq!(settled.runs.load(Ordering::Acquire), 2);
+        }
     }
 
     #[test]

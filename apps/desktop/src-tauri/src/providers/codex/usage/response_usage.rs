@@ -93,6 +93,7 @@ pub(super) struct ResponseRecord {
     #[serde(rename = "root_turn_id")]
     _root_turn_id: String,
     response_id: String,
+    model: Option<String>,
     usage: TokenUsage,
     #[serde(rename = "turn_token_usage")]
     _turn_total: TokenUsage,
@@ -117,8 +118,19 @@ impl ResponseRecord {
         for value in [&record.thread_id, &record.turn_id, &record.response_id] {
             normalized_session_id(Some(value.clone())).ok_or(())?;
         }
+        if record
+            .model
+            .as_deref()
+            .is_some_and(|model| !super::valid_model_name(model))
+        {
+            return Err(());
+        }
         Ok(record)
     }
+    pub(super) fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
     pub(super) fn response_id(&self) -> &str {
         &self.response_id
     }
@@ -217,6 +229,7 @@ mod tests {
             _session_id: "session".into(),
             _root_turn_id: "turn".into(),
             response_id: id.into(),
+            model: None,
             usage: usage(tokens),
             _turn_total: usage(total),
             thread_token_usage: usage(total),
@@ -339,6 +352,11 @@ mod tests {
             "response_id":"one","usage":usage(100),"turn_token_usage":usage(100),"thread_token_usage":usage(100)
         }});
         assert!(ResponseRecord::parse(&serde_json::to_vec(&value).unwrap()).is_ok());
+        for model in [json!("invalid model"), json!({"model":"alias"})] {
+            value["payload"]["model"] = model;
+            assert!(ResponseRecord::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+        }
+        value["payload"]["model"] = json!("gpt-5.6-sol");
         value["payload"]["usage"]["total_tokens"] = json!(101);
         assert!(ResponseRecord::parse(&serde_json::to_vec(&value).unwrap()).is_err());
     }

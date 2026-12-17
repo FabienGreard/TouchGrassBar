@@ -536,7 +536,7 @@ fn debug_usage_event(event: &str) {
 #[cfg(not(debug_assertions))]
 fn debug_usage_event(_event: &str) {}
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 fn debug_observation_summary(observation: &CodexQuotaObservation) -> String {
     let mut labels = Vec::new();
     for (limit_id, bucket) in observation.ordered_buckets() {
@@ -550,7 +550,7 @@ fn debug_observation_summary(observation: &CodexQuotaObservation) -> String {
     format!("lane_count={} {}", lanes.len(), lanes.join(" "))
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 fn append_debug_labels(labels: &mut Vec<String>, limit_id: &str, bucket: &RateLimitBucket) {
     labels.extend(
         [&bucket.primary, &bucket.secondary]
@@ -861,6 +861,16 @@ impl ProviderObservationAdapter for CodexProviderObservationAdapter {
         let account_usage = load_cached_account_usage(self.database_path.as_deref());
         let observed_at = self.clock.now();
         attempt.remaining()?;
+        #[cfg(target_os = "macos")]
+        if !attempt.is_manual() {
+            // Each refresh has a dedicated provider thread. After quota lookup,
+            // let macOS favor interactive work until this thread exits.
+            // SAFETY: The call affects only the calling thread. Zero is a valid
+            // relative priority. If the OS declines, keep the current priority.
+            unsafe {
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+            }
+        }
         if self.update_usage_projection(
             &mut provider_observation.usage,
             &mut provider_observation.top_model_usage,

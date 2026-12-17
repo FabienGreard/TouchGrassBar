@@ -779,10 +779,10 @@ impl ActiveMacAuthoritySource for NoActiveMacAuthority {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 struct NoPendingUsageSnapshotDelivery;
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 impl PendingUsageSnapshotDelivery for NoPendingUsageSnapshotDelivery {
     fn deliver(
         &self,
