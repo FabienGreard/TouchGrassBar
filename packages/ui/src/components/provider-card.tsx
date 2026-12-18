@@ -4,11 +4,14 @@ import type { ReactNode, WheelEventHandler } from "react";
 import { ProviderMark } from "./provider-mark";
 import { QuotaProgress } from "./quota-progress";
 
+type QuotaDisplay = "remaining" | "used";
+
 type ProviderCardProps = {
   accountLabel?: string | undefined;
   accountControls?: ReactNode;
   onWheel?: WheelEventHandler<HTMLElement> | undefined;
   presentation: ProviderPresentation;
+  quotaDisplay?: QuotaDisplay | undefined;
   referenceTime?: string | undefined;
   timeZone?: string | undefined;
 };
@@ -38,9 +41,10 @@ function exactResetDate(resetAt: Date, timeZone?: string) {
   return `${part("weekday")} ${part("day")} ${part("month")}, ${part("hour")}:${part("minute")}`;
 }
 
-function quotaPercentage(lane: QuotaLane | null | undefined) {
+function quotaPercentage(lane: QuotaLane | null | undefined, display: QuotaDisplay) {
   if (!lane?.allowance || lane.remaining === null || lane.remaining === undefined) return null;
-  return Math.max(0, Math.min(100, (lane.remaining / lane.allowance) * 100));
+  const remaining = Math.max(0, Math.min(100, (lane.remaining / lane.allowance) * 100));
+  return display === "used" ? 100 - remaining : remaining;
 }
 
 function quotaLabel(lane: QuotaLane | null, referenceTime?: string, timeZone?: string) {
@@ -81,9 +85,11 @@ function quotaLabel(lane: QuotaLane | null, referenceTime?: string, timeZone?: s
   return `${lane.label} · ${timeLeft} left · ${exactReset}`;
 }
 
-function quotaAriaLabel(label: string, percentage: number | null) {
+function quotaAriaLabel(label: string, percentage: number | null, display: QuotaDisplay) {
   return `${label} quota ${
-    percentage === null ? "unavailable" : `${Math.round(percentage)} percent remaining`
+    percentage === null
+      ? "unavailable"
+      : `${Math.round(percentage)} percent ${display === "used" ? "used" : "remaining"}`
   }`;
 }
 
@@ -97,15 +103,17 @@ function orderedQuotaLanes(provider: ProviderSnapshot) {
 function ProviderQuotaLane({
   lane,
   provider,
+  quotaDisplay,
   referenceTime,
   timeZone,
 }: {
   lane: QuotaLane;
   provider: ProviderSnapshot["provider"];
+  quotaDisplay: QuotaDisplay;
   referenceTime?: string | undefined;
   timeZone?: string | undefined;
 }) {
-  const percentage = quotaPercentage(lane);
+  const percentage = quotaPercentage(lane, quotaDisplay);
 
   return (
     <div
@@ -120,7 +128,7 @@ function ProviderQuotaLane({
       </strong>
       <div className="col-span-2">
         <QuotaProgress
-          aria-label={quotaAriaLabel(lane.label, percentage)}
+          aria-label={quotaAriaLabel(lane.label, percentage, quotaDisplay)}
           provider={provider}
           size="secondary"
           value={percentage}
@@ -132,6 +140,7 @@ function ProviderQuotaLane({
 
 function ProviderCard({
   presentation,
+  quotaDisplay = "remaining",
   referenceTime,
   timeZone,
   accountControls,
@@ -148,7 +157,7 @@ function ProviderCard({
   const lanes = orderedQuotaLanes(provider);
   const primaryLane = lanes[0] ?? null;
   const secondaryLanes = lanes.slice(1);
-  const percentage = quotaPercentage(primaryLane);
+  const percentage = quotaPercentage(primaryLane, quotaDisplay);
 
   return (
     <section
@@ -187,7 +196,7 @@ function ProviderCard({
           </small>
         </div>
         <strong
-          aria-label={quotaAriaLabel(label, percentage)}
+          aria-label={quotaAriaLabel(label, percentage, quotaDisplay)}
           className={percentage === null ? "text-[21px] text-usage-unavailable" : "text-[21px]"}
         >
           {percentage === null ? "—" : `${Math.round(percentage)}%`}
@@ -196,7 +205,7 @@ function ProviderCard({
 
       <div className="mt-3">
         <QuotaProgress
-          aria-label={quotaAriaLabel(label, percentage)}
+          aria-label={quotaAriaLabel(label, percentage, quotaDisplay)}
           provider={provider.provider}
           value={percentage}
         />
@@ -207,6 +216,7 @@ function ProviderCard({
             key={lane.label}
             lane={lane}
             provider={provider.provider}
+            quotaDisplay={quotaDisplay}
             referenceTime={referenceTime}
             timeZone={timeZone}
           />
@@ -218,3 +228,4 @@ function ProviderCard({
 }
 
 export { ProviderCard };
+export type { QuotaDisplay };

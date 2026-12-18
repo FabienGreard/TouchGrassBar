@@ -128,6 +128,27 @@ describe("provider card", () => {
     expect(markup).not.toContain("expired");
   });
 
+  test("shows the used share when asked", () => {
+    const presentation = {
+      ...cachedProvider(),
+      quota: {
+        ...cachedProvider().quota,
+        quotaLanes: [{ ...cachedProvider().quota.quotaLanes[0], remaining: 14 }],
+      },
+    } as const satisfies ProviderPresentation;
+
+    const remaining = renderToStaticMarkup(<ProviderCard presentation={presentation} />);
+    expect(remaining).toContain("14%");
+    expect(remaining).toContain("Claude quota 14 percent remaining");
+
+    const used = renderToStaticMarkup(
+      <ProviderCard presentation={presentation} quotaDisplay="used" />,
+    );
+    expect(used).toContain("86%");
+    expect(used).toContain("Claude quota 86 percent used");
+    expect(used).toContain('data-quota-value="86"');
+  });
+
   test("does not show a loading pulse when only cached Observed Usage is available", () => {
     const markup = renderToStaticMarkup(<ProviderCard presentation={cachedUsageProvider()} />);
 

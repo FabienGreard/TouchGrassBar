@@ -162,7 +162,8 @@ describe("settings screen", () => {
 
     expect(generalMarkup).toContain("Login startup status unavailable.");
     expect(generalMarkup).toContain("Update state unavailable.");
-    expect(generalMarkup.match(/role="switch"[^>]*disabled=""/g)).toHaveLength(2);
+    expect(generalMarkup).toContain("Show used quota");
+    expect(generalMarkup.match(/role="switch"[^>]*disabled=""/g)).toHaveLength(3);
     expect(generalMarkup).toMatch(
       /<button(?=[^>]*data-variant="ghost")(?=[^>]*disabled="")[^>]*><span[^>]*data-slot="update-check-labels"/,
     );
