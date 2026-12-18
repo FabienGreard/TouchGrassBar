@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { CodingProvider, UpdateState } from "@touchgrass/contracts";
 import { Button, type DoomerboardRow } from "@touchgrass/ui";
 
@@ -97,7 +97,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
     () => !nativeSurface && new URLSearchParams(window.location.search).get("demo") === "macs",
   );
   const { accountAdapter, folderDialog, resetAccounts } = usePreviewAccounts();
-  const [scenario] = useState(() =>
+  const [scenario, setScenario] = useState(() =>
     resolveDevPreviewScenario(
       nativeSurface
         ? `?fixture=current&syncStatus=synced&window=${nativeSurface}`
@@ -121,18 +121,31 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [friendRows, setFriendRows] = useState<readonly DoomerboardRow[]>(myTokenmaxxerRows);
   const [displayName, setDisplayName] = useState("Fabien");
-  function panelDelivery() {
-    return createSanitizedDesktopStateDelivery(
-      createBrowserSanitizedDesktopStateAdapter(
-        scenario.fixture,
-        () => new Date(),
-        providerEnabled,
-        scenario.syncStatus,
-        accountAdapter,
-      ),
+  // Account names and selections can change while the panel is closed.
+  const panelAccounts = preview.surface === "panel" ? accountAdapter : undefined;
+  const stateDelivery = useMemo(() => {
+    const port = createBrowserSanitizedDesktopStateAdapter(
+      scenario.fixture,
+      () => new Date(),
+      providerEnabled,
+      scenario.syncStatus,
+      panelAccounts,
     );
+    return createSanitizedDesktopStateDelivery(port, port.initialSnapshot);
+  }, [scenario.fixture, scenario.syncStatus, providerEnabled, panelAccounts]);
+
+  function selectPanelState(search: string) {
+    const next = resolveDevPreviewScenario(search);
+    setScenario(next);
+    setUpdateStatus(next.updateStatus);
   }
-  const [stateDelivery, setStateDelivery] = useState(() => panelDelivery());
+
+  useEffect(() => {
+    if (nativeSurface || preview.surface !== "panel") return;
+    const onPopState = () => selectPanelState(window.location.search);
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [nativeSurface, preview.surface]);
 
   useEffect(() => {
     persistProviderEnablement(providerEnabled);
@@ -152,6 +165,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
     accountActions: accountAdapter,
     onSettings: preview.showSettings,
     nativeGlass: nativeSurface === "panel",
+    loadingProviderEnabled: providerEnabled,
     doomerboardLoading: scenario.doomerboardStatus === "loading",
     onUpdate: () => setUpdateStatus("downloading"),
     updateState,
@@ -338,14 +352,11 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
           activeSyncStatus={scenario.syncStatus}
           activeUpdateStatus={updateStatus}
           devInstance={devInstance}
-          onShowPanel={
-            preview.surface === "settings"
-              ? () => {
-                  setStateDelivery(panelDelivery());
-                  preview.showPanel();
-                }
-              : undefined
-          }
+          onPanelStateChange={(search) => {
+            if (search !== window.location.search) window.history.pushState(null, "", search);
+            selectPanelState(search);
+          }}
+          onShowPanel={preview.surface === "settings" ? preview.showPanel : undefined}
           onShowSettings={
             preview.secondMac
               ? preview.showProfile

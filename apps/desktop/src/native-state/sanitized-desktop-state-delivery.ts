@@ -73,9 +73,17 @@ function sameView(
 
 export function createSanitizedDesktopStateDelivery(
   port: SanitizedDesktopStatePort,
+  initialSnapshot: SanitizedDesktopState | null = null,
 ): SanitizedDesktopStateDelivery {
   const subscribers = new Set<() => void>();
-  let view = INITIAL_VIEW;
+  // A synchronous preview can show its first frame without a loading flash.
+  let view: SanitizedDesktopStateDeliveryView = initialSnapshot
+    ? {
+        phase: "ready",
+        refreshing: false,
+        snapshot: sanitizedDesktopStateSchema.parse(initialSnapshot),
+      }
+    : INITIAL_VIEW;
   let activation = 0;
   let subscriptionHealthy = false;
   let stopListening: StopListening | null = null;

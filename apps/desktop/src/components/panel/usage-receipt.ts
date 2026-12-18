@@ -21,14 +21,15 @@ function receiptLabels({ displayName, rank, scope, windowDays, scoreTime, tokens
   const midnight = new Date(time).setUTCHours(0, 0, 0, 0);
   const hours = (time.getTime() - midnight) / 3_600_000;
   const rate = tokens / (today ? hours : windowDays);
+  const average = !Number.isFinite(rate) ? "—" : rate < 0.01 ? "<0.01" : compact.format(rate);
   const provider = { combined: "", claude: "Claude ", codex: "Codex " }[scope];
   const period = today ? "today" : `in ${windowDays} days`;
   return {
     displayName,
     rank: `#${rank.toLocaleString("en-US")} global`,
-    rate: !Number.isFinite(rate) ? "—" : rate < 0.01 ? "<0.01" : compact.format(rate),
-    unit: `${provider}tokens per ${today ? "hour" : "day"}`,
-    total: `${compact.format(tokens)} ${period}`,
+    total: compact.format(tokens),
+    totalLabel: `${provider}tokens ${period}`,
+    rate: `${average} tokens per ${today ? "hour" : "day"}`,
   };
 }
 
@@ -92,10 +93,15 @@ function drawPaper(ctx: CanvasRenderingContext2D) {
   ctx.restore();
 }
 
-async function renderReceipt(canvas: HTMLCanvasElement, labels: ReturnType<typeof receiptLabels>) {
+async function renderReceipt(
+  canvas: HTMLCanvasElement,
+  labels: ReturnType<typeof receiptLabels>,
+  signal: AbortSignal,
+) {
   const mark = new Image();
   mark.src = grassGlyph;
   await mark.decode();
+  signal.throwIfAborted();
 
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("Cannot draw the receipt.");
@@ -118,13 +124,13 @@ async function renderReceipt(canvas: HTMLCanvasElement, labels: ReturnType<typeo
   ctx.textAlign = "center";
   ctx.font = `bold 230px ${sans}`;
   ctx.letterSpacing = "-8px";
-  ctx.fillText(labels.rate, 536, 551, 730);
+  ctx.fillText(labels.total, 536, 551, 730);
   ctx.letterSpacing = "0px";
   ctx.font = `500 52px ${sans}`;
-  ctx.fillText(labels.unit, 540, 630);
+  ctx.fillText(labels.totalLabel, 540, 630, 730);
   ctx.fillStyle = "#616575";
   ctx.font = "37px Menlo, monospace";
-  ctx.fillText(labels.total, 540, 704);
+  ctx.fillText(labels.rate, 540, 704);
 
   ctx.setLineDash([12, 12]);
   ctx.lineWidth = 3;

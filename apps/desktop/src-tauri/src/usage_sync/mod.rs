@@ -4495,6 +4495,7 @@ mod tests {
         let provider = |provider, display_name: &str, today| ProviderPresentation {
             provider,
             account: None,
+            disabled: false,
             display_name: display_name.to_owned(),
             presence: ProviderPresenceStatus::Detected,
             quota: ProviderSnapshot::Unavailable {

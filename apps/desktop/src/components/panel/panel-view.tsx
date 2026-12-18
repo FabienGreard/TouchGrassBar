@@ -1,4 +1,5 @@
 import type {
+  CodingProvider,
   ProviderPresentation,
   SanitizedDesktopState,
   UpdateState,
@@ -87,6 +88,7 @@ type PanelViewProps = {
   doomerboardRows?: readonly DoomerboardRow[] | undefined;
   doomerboardSelection?: DoomerboardQuery | undefined;
   error: boolean;
+  loadingProviderEnabled?: Readonly<Record<CodingProvider, boolean>> | undefined;
   nativeGlass?: boolean;
   onAddTokenmaxxer?: ((touchGrassId: string) => void) | undefined;
   onAddTokenmaxxerInputChange?: (() => void) | undefined;
@@ -116,6 +118,7 @@ function PanelView({
   doomerboardRows,
   doomerboardSelection = defaultDoomerboardQuery,
   error,
+  loadingProviderEnabled,
   nativeGlass = false,
   onAddTokenmaxxer = () => undefined,
   onAddTokenmaxxerInputChange = () => undefined,
@@ -134,7 +137,8 @@ function PanelView({
   updateState = null,
 }: PanelViewProps) {
   const [dialogContainer, setDialogContainer] = useState<HTMLDivElement | null>(null);
-  const visibleProviders: ProviderPresentation[] = state?.providers ?? [];
+  const visibleProviders: ProviderPresentation[] =
+    state?.providers.filter((provider) => !provider.disabled) ?? [];
   const updateAction = updateActionPresentation(updateState, updateActionPending);
 
   return (
@@ -153,7 +157,7 @@ function PanelView({
           />
 
           {!state ? (
-            <LoadingPanel loading={!error} />
+            <LoadingPanel loading={!error} providerEnabled={loadingProviderEnabled} />
           ) : (
             <>
               <div>
@@ -167,7 +171,7 @@ function PanelView({
               </div>
               <UsageOverview
                 history={state.usageHistory}
-                providers={state.providers}
+                providers={visibleProviders}
                 topModelUsage={state.topModelUsage}
                 usage={state.combinedUsage}
               />
@@ -180,7 +184,7 @@ function PanelView({
                 onSelectionChange={onDoomerboardSelectionChange}
                 onSelectionIntent={onDoomerboardSelectionIntent}
                 portalContainer={dialogContainer}
-                providers={visibleProviders}
+                providers={state.providers}
                 readReceiptScore={readReceiptScore}
                 scoreTime={doomerboardScoreTime}
                 rows={doomerboardRows}

@@ -102,6 +102,23 @@ test("the viewer keeps local provider changes on the original Mac", async () => 
   await screen.findByRole("button", { name: "Disconnect Codex account 1" });
 });
 
+test("switches panel previews in place without an intermediate loading panel", () => {
+  openPreview("/?fixture=current&syncStatus=synced");
+  const shell = screen.getByRole("main");
+  const card = screen.getByRole("region", { name: "Claude" });
+  fireEvent.click(screen.getByRole("button", { name: "Expand development preview" }));
+  const fixtures = within(screen.getByLabelText("Panel fixtures"));
+  fireEvent.click(fixtures.getByRole("link", { name: "Unavailable" }));
+  expect(window.location.search).toContain("fixture=unavailable");
+  expect(screen.getByRole("region", { name: "Claude" })).toBe(card);
+  expect(within(card).getByText("Quota unavailable")).toBeTruthy();
+  expect(within(card).getByText("Check your Claude sign-in, then refresh.")).toBeTruthy();
+  fireEvent.click(fixtures.getByRole("link", { name: "Current" }));
+  expect(screen.getByRole("main")).toBe(shell);
+  expect(within(card).getByText("80%")).toBeTruthy();
+  expect(within(card).queryByText(/Check your Claude sign-in/)).toBeNull();
+});
+
 test("the viewer starts with the same weekly-only Claude quota as Settings", async () => {
   openPreview("/?window=panel&fixture=current&syncStatus=synced");
   await screen.findByText("80%");

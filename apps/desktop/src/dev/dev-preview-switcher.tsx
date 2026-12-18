@@ -438,6 +438,7 @@ function DevPreviewSwitcher({
   onboardingProviderPreviewState,
   onboardingStep,
   onShowOnboarding,
+  onPanelStateChange,
   onShowPanel,
   onShowSettings,
   settingsProviderEnabled = true,
@@ -453,6 +454,7 @@ function DevPreviewSwitcher({
   onboardingProviderPreviewState?: CodingProviderAccessState | undefined;
   onboardingStep?: OnboardingStep | undefined;
   onShowOnboarding?: (() => void) | undefined;
+  onPanelStateChange?: ((search: string) => void) | undefined;
   onShowPanel?: (() => void) | undefined;
   onShowSettings?: (() => void) | undefined;
   settingsProviderEnabled?: boolean | undefined;
@@ -509,7 +511,24 @@ function DevPreviewSwitcher({
         </PreviewSwitcherOption>
       </PreviewControlRow>
       {activeSurface === "panel" ? (
-        <div className="border-t border-pearl-border/70 pt-1.5">
+        <div
+          className="border-t border-pearl-border/70 pt-1.5"
+          onClick={(event) => {
+            if (
+              !onPanelStateChange ||
+              event.defaultPrevented ||
+              event.metaKey ||
+              event.ctrlKey ||
+              event.shiftKey ||
+              event.altKey
+            )
+              return;
+            const link = event.target instanceof Element && event.target.closest("a");
+            if (!link) return;
+            event.preventDefault();
+            onPanelStateChange(link.search);
+          }}
+        >
           <FixtureOptions
             activeDoomerboardStatus={activeDoomerboardStatus}
             activeFixture={activeFixture}

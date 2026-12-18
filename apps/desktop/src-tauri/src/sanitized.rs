@@ -104,6 +104,9 @@ pub struct SanitizedDesktopStateV3 {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderPresentation {
     pub provider: CodingProvider,
+    // Only the panel projection carries this setting. Cached readings stay intact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) disabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) account: Option<crate::providers::accounts::PanelProviderAccount>,
     #[schemars(length(min = 1, max = 40))]
@@ -185,6 +188,7 @@ impl LegacySanitizedDesktopState {
                 ProviderPresentation {
                     provider,
                     account: None,
+                    disabled: false,
                     display_name: descriptor.display_name.to_owned(),
                     presence: detect_provider_presence(provider),
                     quota,
@@ -349,6 +353,7 @@ impl ProviderPresentation {
         Self {
             provider,
             account: None,
+            disabled: false,
             display_name: descriptor.display_name.to_owned(),
             presence: ProviderPresenceStatus::Unavailable,
             quota: ProviderSnapshot::Unavailable {
@@ -3169,7 +3174,10 @@ impl NativeCore {
     /// applied by the native policy.
     pub fn panel_state(&self) -> Result<SanitizedDesktopStateV3, &'static str> {
         let mut snapshot = self.inner.projection.panel_snapshot()?;
-        drop(snapshot.apply_provider_enablement(self.inner.enablement.as_ref()));
+        let disabled = snapshot.apply_provider_enablement(self.inner.enablement.as_ref());
+        for presentation in &mut snapshot.providers {
+            presentation.disabled = disabled.contains(&presentation.provider);
+        }
         // Adding decimal provider amounts can put a half-cent just below the tie.
         snapshot.combined_usage.round_panel_prices();
         Ok(snapshot)
@@ -4929,6 +4937,7 @@ mod tests {
                 ProviderPresentation {
                     provider: CodingProvider::Codex,
                     account: None,
+                    disabled: false,
                     display_name: "Codex".to_owned(),
                     presence: ProviderPresenceStatus::Detected,
                     quota: ProviderSnapshot::Current {
@@ -4948,6 +4957,7 @@ mod tests {
                 ProviderPresentation {
                     provider: CodingProvider::Claude,
                     account: None,
+                    disabled: false,
                     display_name: "Claude".to_owned(),
                     presence: ProviderPresenceStatus::NotDetected,
                     quota: ProviderSnapshot::Unavailable {
@@ -5421,6 +5431,9 @@ mod tests {
             Arc::new(CachedProjectionRefreshAdapter),
             enablement,
         );
+        let panel = core.panel_state().unwrap();
+        assert!(panel.provider(CodingProvider::Claude).unwrap().disabled);
+        assert!(!panel.provider(CodingProvider::Codex).unwrap().disabled);
         let disabled = core.menu_bar_headroom().unwrap();
         assert_eq!(
             disabled.headroom,
@@ -5455,6 +5468,7 @@ mod tests {
         assert_eq!(panel.providers[0].provider, CodingProvider::Codex);
         assert_eq!(panel.providers[1].provider, CodingProvider::Claude);
         let claude = panel.provider(CodingProvider::Claude).unwrap();
+        assert!(!claude.disabled);
         assert!(matches!(
             claude.quota,
             ProviderSnapshot::Unavailable {

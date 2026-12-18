@@ -47,8 +47,18 @@ function quotaPercentage(lane: QuotaLane | null | undefined, display: QuotaDispl
   return display === "used" ? 100 - remaining : remaining;
 }
 
-function quotaLabel(lane: QuotaLane | null, referenceTime?: string, timeZone?: string) {
-  if (!lane) return "Quota snapshot unavailable";
+function missingQuotaMessage({ presence, displayName }: ProviderPresentation) {
+  if (presence === "not-detected") return { status: "Not found on this Mac" };
+  if (presence === "unavailable") {
+    return { status: `Could not check access to ${displayName}`, hint: "Try refreshing." };
+  }
+  return {
+    status: "Quota unavailable",
+    hint: `Check your ${displayName} sign-in, then refresh.`,
+  };
+}
+
+function quotaLabel(lane: QuotaLane, referenceTime?: string, timeZone?: string) {
   if (!lane.resetAt) return lane.label;
 
   const resetAt = new Date(lane.resetAt);
@@ -114,14 +124,18 @@ function ProviderQuotaLane({
   timeZone?: string | undefined;
 }) {
   const percentage = quotaPercentage(lane, quotaDisplay);
+  const label = quotaLabel(lane, referenceTime, timeZone);
 
   return (
     <div
-      className="mt-2.5 grid grid-cols-[1fr_auto] items-center gap-x-2 gap-y-1"
+      className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 pt-2.5"
       data-slot="provider-quota-lane"
     >
-      <small className="truncate text-[8px] text-pearl-muted contrast-more:text-pearl-ink">
-        {quotaLabel(lane, referenceTime, timeZone)}
+      <small
+        title={label}
+        className="truncate text-[8px] text-pearl-muted contrast-more:text-pearl-ink"
+      >
+        {label}
       </small>
       <strong className={percentage === null ? "text-[9px] text-usage-unavailable" : "text-[9px]"}>
         {percentage === null ? "—" : `${Math.round(percentage)}%`}
@@ -156,22 +170,25 @@ function ProviderCard({
   const loading = presentation.usage.scanStatus === "indexing" && !hasCachedQuotaOrObservedUsage;
   const lanes = orderedQuotaLanes(provider);
   const primaryLane = lanes[0] ?? null;
+  const showMeter = primaryLane !== null || loading;
+  const message = showMeter ? null : missingQuotaMessage(presentation);
   const secondaryLanes = lanes.slice(1);
   const percentage = quotaPercentage(primaryLane, quotaDisplay);
 
+  // Only the header and primary meter need space before the first reading.
   return (
     <section
       onWheel={onWheel}
       aria-busy={loading || undefined}
       aria-labelledby={`${provider.provider}-heading`}
-      className={`border-b border-pearl-line bg-provider-row px-4 py-[15px] contrast-more:border-pearl-ink contrast-more:bg-pearl-highlight ${
+      className={`border-b border-pearl-line bg-provider-row px-4 pt-[15px] contrast-more:border-pearl-ink contrast-more:bg-pearl-highlight ${accountControls ? "pb-[3px]" : "pb-[15px]"} ${
         loading && !accountControls ? "pointer-events-none" : ""
       }`}
       data-provider-availability={provider.availability}
       data-provider-presence={presentation.presence}
     >
       {loading ? <span className="sr-only">Refreshing {label}…</span> : null}
-      <header className="grid grid-cols-[auto_1fr_auto] items-center gap-2.5">
+      <header className="grid h-[37px] grid-cols-[auto_minmax(0,1fr)_64px] items-center gap-2.5">
         <span className="grid h-[29px] w-[29px] place-items-center overflow-hidden rounded-[7px] border border-input bg-pearl-control shadow-control contrast-more:border-pearl-ink">
           <ProviderMark provider={provider.provider} />
         </span>
@@ -192,36 +209,45 @@ function ProviderCard({
             ) : null}
           </div>
           <small className="truncate text-[10px] text-pearl-muted contrast-more:text-pearl-ink">
-            {quotaLabel(primaryLane, referenceTime, timeZone)}
+            {primaryLane
+              ? quotaLabel(primaryLane, referenceTime, timeZone)
+              : (message?.status ?? "Checking quota…")}
           </small>
         </div>
-        <strong
-          aria-label={quotaAriaLabel(label, percentage, quotaDisplay)}
-          className={percentage === null ? "text-[21px] text-usage-unavailable" : "text-[21px]"}
-        >
-          {percentage === null ? "—" : `${Math.round(percentage)}%`}
-        </strong>
+        {showMeter && (
+          <strong
+            aria-label={quotaAriaLabel(label, percentage, quotaDisplay)}
+            className="text-right text-[21px] tabular-nums data-[empty=true]:text-usage-unavailable"
+            data-empty={percentage === null}
+          >
+            {percentage === null ? "—" : `${Math.round(percentage)}%`}
+          </strong>
+        )}
       </header>
 
-      <div className="mt-3">
-        <QuotaProgress
-          aria-label={quotaAriaLabel(label, percentage, quotaDisplay)}
-          provider={provider.provider}
-          value={percentage}
-        />
-      </div>
-      <div className="flow-root">
-        {secondaryLanes.map((lane) => (
-          <ProviderQuotaLane
-            key={lane.label}
-            lane={lane}
+      <div className="grid h-[17px] content-end">
+        {showMeter ? (
+          <QuotaProgress
+            aria-label={quotaAriaLabel(label, percentage, quotaDisplay)}
             provider={provider.provider}
-            quotaDisplay={quotaDisplay}
-            referenceTime={referenceTime}
-            timeZone={timeZone}
+            value={percentage}
           />
-        ))}
+        ) : message?.hint ? (
+          <small className="truncate text-[10px] leading-3 text-pearl-muted contrast-more:text-pearl-ink">
+            {message.hint}
+          </small>
+        ) : null}
       </div>
+      {secondaryLanes.map((lane) => (
+        <ProviderQuotaLane
+          key={lane.label}
+          lane={lane}
+          provider={provider.provider}
+          quotaDisplay={quotaDisplay}
+          referenceTime={referenceTime}
+          timeZone={timeZone}
+        />
+      ))}
       {accountControls}
     </section>
   );

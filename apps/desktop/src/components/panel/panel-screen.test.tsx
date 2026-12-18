@@ -1519,7 +1519,10 @@ test("receipt periods use the matching global scores without changing the board"
         button: 0,
         ctrlKey: false,
       });
-      await screen.findByText(new RegExp(days + "M in " + days + " days, #" + days + " global"));
+      await screen.findByText(
+        `${days}M tokens in ${days} days, average burn rate 1M tokens per day, #${days} global`,
+        { exact: false },
+      );
     }
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.getByRole("button", { name: "Select Leaderboard period" }).textContent).toBe(

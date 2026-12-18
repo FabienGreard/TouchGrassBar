@@ -111,7 +111,9 @@ describe("panel states", () => {
     expect(markup.match(/aria-expanded:bg-pearl-ink\/5/g)).toHaveLength(5);
     expect(markup).not.toContain('data-slot="metric-gauge"');
     expect(markup).not.toContain('data-slot="provider-quota-lane"');
-    expect(markup.match(/data-slot="quota-progress"/g)).toHaveLength(2);
+    expect(markup).not.toContain('data-slot="quota-progress"');
+    expect(markup).toContain("Check your Claude sign-in, then refresh.");
+    expect(markup).toContain("Check your Codex sign-in, then refresh.");
     expect(markup).not.toContain("Weekly limit");
     expect(markup).not.toContain("5-hour limit");
     expect(markup.match(/data-provider-availability="unavailable"/g)).toHaveLength(2);
@@ -404,6 +406,36 @@ describe("panel states", () => {
     expect(markup).not.toContain("expanded-board-surface");
     expect(markup).not.toContain("Leaderboard refresh failed");
     expect(markup).toContain("Friends");
+  });
+
+  test.each(["codex", "claude"])("hides the %s row when turned off", async (disabled) => {
+    const state = await deliveredBrowserFixture("current");
+    for (const provider of state.providers) provider.disabled = provider.provider === disabled;
+    const markup = renderToStaticMarkup(
+      <PanelView
+        error={false}
+        onRefresh={() => undefined}
+        onSettings={() => undefined}
+        refreshing={false}
+        state={state}
+      />,
+    );
+
+    const loading = renderToStaticMarkup(
+      <PanelView
+        error={false}
+        loadingProviderEnabled={{ codex: disabled !== "codex", claude: disabled !== "claude" }}
+        onRefresh={() => undefined}
+        onSettings={() => undefined}
+        refreshing={false}
+        state={null}
+      />,
+    );
+    expect(loading).not.toContain(`id="${disabled}-heading"`);
+    expect(loading).toContain(`id="${disabled === "codex" ? "claude" : "codex"}-heading"`);
+    expect(markup).not.toContain(`id="${disabled}-heading"`);
+    expect(markup).toContain(`id="${disabled === "codex" ? "claude" : "codex"}-heading"`);
+    expect(markup).not.toContain('aria-label="Providers"');
   });
 
   test("renders the provider visibility selected by the native snapshot", async () => {

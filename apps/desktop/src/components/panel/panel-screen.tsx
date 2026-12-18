@@ -41,6 +41,7 @@ type PanelPresentation = Partial<
     PanelViewProps,
     | "accountActions"
     | "onSettings"
+    | "loadingProviderEnabled"
     | "nativeGlass"
     | "currentProfile"
     | "doomerboardLoading"
@@ -535,6 +536,7 @@ function PanelScreen({
         (doomerboardSelection.audience === "global" ? nativeDoomerboardRows : undefined)
       }
       doomerboardSelection={doomerboardSelection}
+      loadingProviderEnabled={presentation.loadingProviderEnabled}
       error={deliveryView.phase === "degraded"}
       nativeGlass
       onAddTokenmaxxer={(touchGrassId) => {

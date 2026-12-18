@@ -65,13 +65,17 @@ test("the receipt uses the display name and global rank without sharing IDs or c
   expect(draw).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Share my burn rate" }));
   const send = await screen.findByRole("button", { name: "Share" });
-  expect(draw).toHaveBeenCalledExactlyOnceWith(expect.any(HTMLCanvasElement), {
-    displayName: "Ada",
-    rank: "#2 global",
-    total: "4.2M in 7 days",
-    rate: "600K",
-    unit: "Claude tokens per day",
-  });
+  expect(draw).toHaveBeenCalledExactlyOnceWith(
+    expect.any(HTMLCanvasElement),
+    {
+      displayName: "Ada",
+      rank: "#2 global",
+      total: "4.2M",
+      totalLabel: "Claude tokens in 7 days",
+      rate: "600K tokens per day",
+    },
+    expect.any(AbortSignal),
+  );
   view.rerender(board(3));
   expect(draw).toHaveBeenCalledTimes(1);
   expect(share).not.toHaveBeenCalled();
@@ -125,9 +129,12 @@ test("today's average uses the exact score and elapsed hours since midnight UTC"
     windowDays: 1,
   };
   const labels = receipt.receiptLabels(values);
-  expect(labels.rate).toBe("1.21M");
-  expect(labels.unit).toBe("tokens per hour");
-  expect(receipt.receiptLabels({ ...values, scoreTime: Date.parse("2026-12-18") }).rate).toBe("—");
+  expect(labels.total).toBe("4.23M");
+  expect(labels.totalLabel).toBe("tokens today");
+  expect(labels.rate).toBe("1.21M tokens per hour");
+  expect(receipt.receiptLabels({ ...values, scoreTime: Date.parse("2026-12-18") }).rate).toBe(
+    "— tokens per hour",
+  );
 });
 
 test("the receipt shows one usage total for the selected provider and period", () => {
@@ -142,13 +149,13 @@ test("the receipt shows one usage total for the selected provider and period", (
   expect(labels).toEqual({
     displayName: "Ada",
     rank: "#12 global",
-    rate: "1.2M",
-    unit: "Codex tokens per day",
-    total: "36M in 30 days",
+    total: "36M",
+    totalLabel: "Codex tokens in 30 days",
+    rate: "1.2M tokens per day",
   });
 });
 
-test("switching periods clears the previous image and ignores late scores", async () => {
+test("switching periods keeps the canvas and buttons in place and blocks stale exports", async () => {
   const draw = vi.spyOn(receipt, "renderReceipt").mockResolvedValue(png);
   const monthly = new File(["month"], "month.png", { type: "image/png" });
   const share = vi.fn().mockResolvedValue(undefined);
@@ -161,21 +168,27 @@ test("switching periods clears the previous image and ignores late scores", asyn
     days === 7 ? week : { tokens: 90_000_000, rank: 6, scoreTime: undefined };
   render(<Doomerboard currentProfile={profile} rows={[own]} readReceiptScore={read} />);
   fireEvent.click(screen.getByRole("button", { name: "Share my burn rate" }));
-  await screen.findByRole("button", { name: "Share" });
+  const send = await screen.findByRole("button", { name: "Share" });
+  const canvas = screen.getByRole("dialog").querySelector("canvas");
 
   selectPeriod("7 days");
-  expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+  expect(screen.getByRole("dialog").querySelector("canvas")).toBe(canvas);
+  expect(screen.getByRole("button", { name: "Share" })).toBe(send);
+  expect(send.hasAttribute("disabled")).toBe(true);
+  fireEvent.click(send);
+  expect(share).not.toHaveBeenCalled();
   expect(screen.getByRole("button", { name: "Copy image" }).hasAttribute("disabled")).toBe(true);
   draw.mockResolvedValueOnce(monthly);
   selectPeriod("30 days");
-  await screen.findByText(/90M in 30 days, #6 global/);
+  await screen.findByText(/90M tokens in 30 days, average burn rate 3M tokens per day, #6 global/);
   finishWeek(null);
   await week;
   fireEvent.click(screen.getByRole("button", { name: "Share" }));
+  await waitFor(() => expect(send.getAttribute("aria-disabled")).toBe("false"));
   expect(share).toHaveBeenCalledExactlyOnceWith({ files: [monthly] });
   selectPeriod("7 days");
   await screen.findByText("No global rank for this period.");
-  expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+  expect(send.hasAttribute("disabled")).toBe(true);
   selectPeriod("Today");
-  await screen.findByText(/4.2M today, #103 global/);
+  await screen.findByText(/4.2M tokens today, average burn rate .* tokens per hour, #103 global/);
 });

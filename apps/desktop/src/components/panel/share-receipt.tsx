@@ -27,45 +27,27 @@ function ReceiptDialog(props: ShareReceiptProps) {
   const [initial] = useState(props);
   const [days, setDays] = useState(initial.windowDays);
 
-  return (
-    <>
-      <DialogTitle className="sr-only">Share your burn rate</DialogTitle>
-      {initial.readReceiptScore && (
-        <SegmentedControl
-          aria-label="Receipt period"
-          className="mb-2.5 w-full *:w-full"
-          value={String(days)}
-          onValueChange={(value) => setDays(value === "7" ? 7 : value === "30" ? 30 : 1)}
-        >
-          {[1, 7, 30].map((period) => (
-            <SegmentedControlItem
-              className="min-w-0 flex-1 text-[11px]"
-              key={period}
-              value={String(period)}
-            >
-              {period === 1 ? "Today" : `${period} days`}
-            </SegmentedControlItem>
-          ))}
-        </SegmentedControl>
-      )}
-      <ReceiptPreview key={days} initial={initial} days={days} />
-    </>
-  );
-}
-
-function ReceiptPreview({
-  initial,
-  days,
-}: {
-  initial: ShareReceiptProps;
-  days: UsageReceipt["windowDays"];
-}) {
   const [labels, setLabels] = useState<ReturnType<typeof receiptLabels> | null>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("Preparing image…");
+  const [message, setMessage] = useState("");
   const [copied, setCopied] = useState(false);
+  const [shareSupported, setShareSupported] = useState<boolean | null>(null);
+  const pending = !file && !message;
+  const showShare =
+    shareSupported ??
+    (typeof navigator.share === "function" && typeof navigator.canShare === "function");
+
+  function changePeriod(value: string) {
+    const next = value === "7" ? 7 : value === "30" ? 30 : 1;
+    if (next === days || busy) return;
+    setDays(next);
+    setFile(null);
+    setLabels(null);
+    setMessage("");
+    setCopied(false);
+  }
 
   useEffect(() => {
     if (!copied) return;
@@ -76,31 +58,32 @@ function ReceiptPreview({
   useEffect(() => {
     const element = canvas.current;
     if (!element) return;
-    let canceled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     async function prepare(target: HTMLCanvasElement) {
       const score = days === initial.windowDays ? initial : await initial.readReceiptScore?.(days);
-      if (canceled) return;
+      if (signal.aborted) return;
       if (!score) {
         setMessage("No global rank for this period.");
         return;
       }
       const next = receiptLabels({ ...initial, ...score, windowDays: days });
-      const image = await renderReceipt(target, next);
-      if (canceled) return;
+      const image = await renderReceipt(target, next, signal);
+      if (signal.aborted) return;
+      setShareSupported(
+        typeof navigator.share === "function" && navigator.canShare?.({ files: [image] }) === true,
+      );
       setLabels(next);
       setFile(image);
       setMessage("");
     }
     void prepare(element).catch(() => {
-      if (!canceled) setMessage("Could not load this receipt. Try another period.");
+      if (!signal.aborted) setMessage("Could not load this receipt. Try another period.");
     });
     return () => {
-      canceled = true;
+      controller.abort();
     };
   }, [initial, days]);
-
-  const canShare =
-    file && typeof navigator.share === "function" && navigator.canShare?.({ files: [file] });
 
   async function send(action: "copy" | "share") {
     if (!file || busy || (action === "copy" && copied)) return;
@@ -125,11 +108,30 @@ function ReceiptPreview({
 
   return (
     <>
+      <DialogTitle className="sr-only">Share your burn rate</DialogTitle>
+      {initial.readReceiptScore && (
+        <SegmentedControl
+          aria-label="Receipt period"
+          className="mb-2.5 w-full *:w-full"
+          value={String(days)}
+          onValueChange={changePeriod}
+        >
+          {[1, 7, 30].map((period) => (
+            <SegmentedControlItem
+              className="min-w-0 flex-1 text-[11px]"
+              key={period}
+              value={String(period)}
+            >
+              {period === 1 ? "Today" : `${period} days`}
+            </SegmentedControlItem>
+          ))}
+        </SegmentedControl>
+      )}
       <DialogDescription aria-live="polite" className="sr-only">
         {labels &&
-          `${labels.displayName}, average burn rate ${labels.rate} ${labels.unit}, ${labels.total}, ${labels.rank}.`}
+          `${labels.displayName}, ${labels.total} ${labels.totalLabel}, average burn rate ${labels.rate}, ${labels.rank}.`}
       </DialogDescription>
-      <div className="relative">
+      <div className="relative" aria-busy={pending}>
         <canvas
           aria-hidden="true"
           width={1080}
@@ -137,15 +139,24 @@ function ReceiptPreview({
           className="mx-auto block aspect-square max-h-[calc(100cqh-136px)] max-w-full rounded-[10px] bg-pearl-surface"
           ref={canvas}
         />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 grid place-items-center rounded-[10px] bg-white/90 text-[11px] text-pearl-muted opacity-0 transition-opacity duration-100 aria-busy:opacity-100 aria-busy:delay-150"
+          aria-busy={pending}
+        >
+          Preparing image…
+        </div>
         <p
           className={
-            file
-              ? "absolute inset-x-2 bottom-2 rounded-lg bg-pearl-ink px-3 py-2 text-center text-[11px] text-white empty:hidden"
-              : "absolute inset-0 grid place-items-center px-6 text-center text-[11px] text-pearl-muted"
+            pending
+              ? "sr-only"
+              : file
+                ? "absolute inset-x-2 bottom-2 rounded-lg bg-pearl-ink px-3 py-2 text-center text-[11px] text-white empty:hidden"
+                : "absolute inset-0 grid place-items-center rounded-[10px] bg-white px-6 text-center text-[11px] text-pearl-muted"
           }
           role="status"
         >
-          {message}
+          {pending ? "Preparing image…" : message}
         </p>
       </div>
       <div className="mt-3 flex items-center justify-end gap-2">
@@ -162,7 +173,7 @@ function ReceiptPreview({
           onClick={() => void send("copy")}
           size="settings"
           type="button"
-          variant={canShare ? "secondary" : "primary"}
+          variant={showShare ? "secondary" : "primary"}
         >
           {copied ? (
             <>
@@ -172,9 +183,12 @@ function ReceiptPreview({
             "Copy image"
           )}
         </Button>
-        {canShare && (
+        {showShare && (
           <Button
-            aria-disabled={busy}
+            aria-hidden={shareSupported === null}
+            className={shareSupported === null ? "invisible" : undefined}
+            aria-disabled={busy || !file}
+            disabled={!file}
             onClick={() => void send("share")}
             size="settings"
             type="button"

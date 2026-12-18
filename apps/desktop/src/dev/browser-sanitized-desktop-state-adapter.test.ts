@@ -24,6 +24,16 @@ async function waitForRevision(
 }
 
 describe("browser sanitized desktop state fixtures", () => {
+  test("opens a selected preview directly without a temporary loading state", () => {
+    const port = createBrowserSanitizedDesktopStateAdapter("current", fixedNow);
+    const delivery = createSanitizedDesktopStateDelivery(port, port.initialSnapshot);
+    expect(delivery.getSnapshot().phase).toBe("ready");
+    expect(delivery.getSnapshot().snapshot?.revision).toBe("2");
+    expect(
+      createBrowserSanitizedDesktopStateAdapter("loading", fixedNow).initialSnapshot,
+    ).toBeNull();
+  });
+
   test.each(syncPreviewStatuses)(
     "projects the $key sync state without changing stale provider data",
     async ({ key }) => {
@@ -126,7 +136,9 @@ describe("browser sanitized desktop state fixtures", () => {
     expect(both.combinedUsage.today.observedTokens).toBe(
       codexToday.observedTokens + claudeToday.observedTokens,
     );
+    expect(both.providers[0]?.disabled).toBeFalsy();
     expect(claudeOnly?.providers[0]).toMatchObject({
+      disabled: true,
       provider: "codex",
       quota: { availability: "unavailable", quotaLanes: [] },
       usage: { today: { availability: "unavailable" } },

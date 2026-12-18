@@ -48,7 +48,7 @@ function CodingProviderAccessCard({
     : "mt-1 block text-[9px] leading-4";
   let copy: string | undefined;
   if (enabled === false) {
-    copy = `${label} shows as unavailable in the panel. Its quota and usage are excluded from totals.`;
+    copy = `${label} is turned off. Its quota and usage are excluded from totals.`;
   } else if (state === "unavailable") {
     copy = `TouchGrassBar could not check ${label} on this Mac. It will try again.`;
   } else if (state === "detected") {
