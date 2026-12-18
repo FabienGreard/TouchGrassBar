@@ -38,9 +38,11 @@ function exactResetDate(resetAt: Date, timeZone?: string) {
   return `${part("weekday")} ${part("day")} ${part("month")}, ${part("hour")}:${part("minute")}`;
 }
 
+// Show the used share, as the provider shows it. A full bar means the limit is
+// almost reached. The lane keeps the remaining value for Quota Headroom.
 function quotaPercentage(lane: QuotaLane | null | undefined) {
   if (!lane?.allowance || lane.remaining === null || lane.remaining === undefined) return null;
-  return Math.max(0, Math.min(100, (lane.remaining / lane.allowance) * 100));
+  return Math.max(0, Math.min(100, 100 - (lane.remaining / lane.allowance) * 100));
 }
 
 function quotaLabel(lane: QuotaLane | null, referenceTime?: string, timeZone?: string) {
@@ -83,7 +85,7 @@ function quotaLabel(lane: QuotaLane | null, referenceTime?: string, timeZone?: s
 
 function quotaAriaLabel(label: string, percentage: number | null) {
   return `${label} quota ${
-    percentage === null ? "unavailable" : `${Math.round(percentage)} percent remaining`
+    percentage === null ? "unavailable" : `${Math.round(percentage)} percent used`
   }`;
 }
 

@@ -385,10 +385,10 @@ describe("panel states", () => {
     expect(markup).toContain('data-slot="provider-quota-lane"');
     expect(markup.match(/data-quota-tone="codex"/g)).toHaveLength(2);
     expect(markup.match(/data-quota-tone="claude"/g)).toHaveLength(2);
-    expect(markup).toContain('aria-label="Codex quota 74 percent remaining"');
-    expect(markup).toContain('aria-label="5-hour limit quota 62 percent remaining"');
-    expect(markup).toContain('data-quota-value="74"');
-    expect(markup).toContain('data-quota-value="18"');
+    expect(markup).toContain('aria-label="Codex quota 26 percent used"');
+    expect(markup).toContain('aria-label="5-hour limit quota 38 percent used"');
+    expect(markup).toContain('data-quota-value="26"');
+    expect(markup).toContain('data-quota-value="82"');
     expect(markup).toContain("--quota-codex-low");
     expect(markup).toContain("--quota-claude-low");
     expect(markup).toContain('data-slot="scroll-area-root"');
@@ -483,8 +483,8 @@ describe("panel states", () => {
     );
 
     expect(currentMarkup.match(/data-quota-tone="claude"/g)).toHaveLength(2);
-    expect(currentMarkup).toContain('aria-label="Claude quota 18 percent remaining"');
-    expect(currentMarkup).toContain('aria-label="5-hour limit quota 43 percent remaining"');
+    expect(currentMarkup).toContain('aria-label="Claude quota 82 percent used"');
+    expect(currentMarkup).toContain('aria-label="5-hour limit quota 57 percent used"');
     stop();
   });
 
@@ -664,16 +664,16 @@ describe("panel states", () => {
     );
 
     expect(markup).toContain('data-provider-availability="stale"');
-    expect(markup).toContain('aria-label="Codex quota 74 percent remaining"');
-    expect(markup).toContain('aria-label="5-hour limit quota 62 percent remaining"');
+    expect(markup).toContain('aria-label="Codex quota 26 percent used"');
+    expect(markup).toContain('aria-label="5-hour limit quota 38 percent used"');
     expect(markup).toContain(
       `Weekly limit · 4d 10h left · ${localDateTime("2026-08-10T23:45:00.000Z")}`,
     );
     expect(markup).toContain(`5-hour limit · resets ${localTime("2026-08-06T18:40:00.000Z")}`);
     expect(markup).not.toContain(" · stale");
     expect(markup).not.toContain("quota stale");
-    expect(markup).toContain('data-quota-value="74"');
-    expect(markup).toContain('data-quota-value="62"');
+    expect(markup).toContain('data-quota-value="26"');
+    expect(markup).toContain('data-quota-value="38"');
   });
 
   test("offers an honest invitation state for an empty Tokenmaxxers board", () => {

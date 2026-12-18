@@ -104,7 +104,7 @@ test("the viewer keeps local provider changes on the original Mac", async () => 
 
 test("the viewer starts with the same weekly-only Claude quota as Settings", async () => {
   openPreview("/?window=panel&fixture=current&syncStatus=synced");
-  await screen.findByText("80%");
+  await screen.findByText("20%");
 });
 
 test("names are edited in Settings and shown read-only in the panel", async () => {
@@ -136,12 +136,12 @@ test("one horizontal trackpad gesture advances once and vertical scrolling leave
   openPreview("/?window=panel&fixture=current&syncStatus=synced");
   const card = await screen.findByRole("region", { name: "Claude" });
   fireEvent.wheel(card, { deltaX: 70, deltaY: 110 });
-  expect(screen.getByText("80%")).toBeTruthy();
+  expect(screen.getByText("20%")).toBeTruthy();
   fireEvent.wheel(card, { deltaX: 70, deltaY: 1 });
-  await screen.findByText("65%");
+  await screen.findByText("35%");
   fireEvent.wheel(card, { deltaX: 74 });
-  await waitFor(() => expect(screen.getByText("65%")).toBeTruthy());
-  expect(screen.getByText("74%")).toBeTruthy();
+  await waitFor(() => expect(screen.getByText("35%")).toBeTruthy());
+  expect(screen.getByText("26%")).toBeTruthy();
 });
 
 test("the carousel follows arrow keys and keeps focus on the chosen account", async () => {
@@ -149,7 +149,7 @@ test("the carousel follows arrow keys and keeps focus on the chosen account", as
   const first = await screen.findByRole("button", { name: "Show Codex account 1 of 2" });
   first.focus();
   fireEvent.keyDown(first, { key: "ArrowRight" });
-  await screen.findByText("39%");
+  await screen.findByText("61%");
   expect(
     document.activeElement === screen.getByRole("button", { name: "Show Codex account 2 of 2" }),
   ).toBe(true);
@@ -162,7 +162,7 @@ test("the carousel skips a disconnected account and hides dots for a single acco
   await screen.findByRole("button", { name: "Reconnect Codex account 1" });
   fireEvent.click(screen.getByRole("button", { name: "Expand development preview" }));
   fireEvent.click(screen.getByRole("link", { name: "Panel" }));
-  await screen.findByText("39%");
+  await screen.findByText("61%");
   expect(screen.queryByRole("group", { name: "Codex accounts" })).toBeNull();
   expect(screen.getByRole("group", { name: "Claude accounts" })).toBeTruthy();
   expect(screen.getByText("Account 2")).toBeTruthy();
@@ -172,31 +172,31 @@ test("the dots select a subscription independently for each provider", async () 
   openPreview("/?window=panel&fixture=current&syncStatus=synced");
   const next = await screen.findByRole("button", { name: "Show Claude account 2 of 2" });
   fireEvent.click(next);
-  await screen.findByText("65%");
-  expect(screen.getByText("74%")).toBeTruthy();
-  expect(screen.getByText("27%")).toBeTruthy();
-  expect(screen.queryByText("80%")).toBeNull();
+  await screen.findByText("35%");
+  expect(screen.getByText("26%")).toBeTruthy();
+  expect(screen.getByText("73%")).toBeTruthy();
+  expect(screen.queryByText("20%")).toBeNull();
   expect(next.getAttribute("aria-current")).toBe("true");
   fireEvent.click(screen.getByRole("button", { name: "Show Claude account 1 of 2" }));
-  await screen.findByText("80%");
-  expect(screen.queryByText("27%")).toBeNull();
+  await screen.findByText("20%");
+  expect(screen.queryByText("73%")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Show Codex account 2 of 2" }));
-  await screen.findByText("39%");
-  expect(screen.getByText("80%")).toBeTruthy();
+  await screen.findByText("61%");
+  expect(screen.getByText("20%")).toBeTruthy();
 });
 
 test("the panel keeps the selected quota through a visit to Settings", async () => {
   openPreview("/?window=panel&fixture=current&syncStatus=synced");
   fireEvent.click(await screen.findByRole("button", { name: "Show Codex account 2 of 2" }));
-  await screen.findByText("39%");
+  await screen.findByText("61%");
   fireEvent.click(screen.getByRole("button", { name: "Expand development preview" }));
   fireEvent.click(screen.getByRole("link", { name: "Settings" }));
   openAccounts();
   await screen.findByRole("button", { name: "Rename Codex account 2" });
   expect(screen.queryByText("Menu bar")).toBeNull();
   fireEvent.click(screen.getByRole("link", { name: "Panel" }));
-  await screen.findByText("39%");
-  expect(screen.getByText("80%")).toBeTruthy();
+  await screen.findByText("61%");
+  expect(screen.getByText("20%")).toBeTruthy();
   expect(
     screen.getByRole("button", { name: "Show Codex account 2 of 2" }).getAttribute("aria-current"),
   ).toBe("true");
