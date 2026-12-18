@@ -303,7 +303,7 @@ fn clipboard_command() -> Command {
     Command::new("/usr/bin/pbcopy")
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn clipboard_command() -> Command {
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         Command::new("wl-copy")

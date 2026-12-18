@@ -12,7 +12,7 @@ pub(crate) fn supported() -> bool {
     {
         std::env::current_exe().is_ok_and(|path| !path.starts_with("/nix/store"))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         true
     }

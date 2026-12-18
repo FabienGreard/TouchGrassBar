@@ -136,7 +136,7 @@ pub(crate) fn apply_to_tray<R: tauri::Runtime>(
         #[cfg(target_os = "macos")]
         let applied = inner.set_icon_templated(Some(icon));
         // Linux status indicators have no template images.
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         let applied = inner.set_icon(Some(icon));
         applied.map_err(|_| "menu-bar icon unavailable")?;
         inner

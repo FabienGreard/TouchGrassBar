@@ -325,8 +325,8 @@ impl SecretCustody for MacKeychain {
 /// Secret Service has no equivalent of the protected keychain, access groups or
 /// accessibility classes. Items stay in the default collection, which the
 /// session wallet locks and unlocks. A locked or unavailable collection is an
-/// error and never a missing secret. A service with no collection holds no
-/// secrets. The first write asks the wallet to create the default collection.
+/// error and never a missing secret. A service with no stored collection holds
+/// no secrets. The first write asks the wallet to create the default collection.
 #[cfg(target_os = "linux")]
 pub(crate) struct LinuxSecretService;
 
@@ -335,7 +335,35 @@ impl LinuxSecretService {
     const APPLICATION: &'static str = "app.touchgrass.bar";
     const UNLOCK_PROMPT_SECONDS: u64 = 120;
 
-    /// Returns `None` if the service has no collection and `create` is false.
+    fn connect() -> Result<dbus_secret_service::SecretService, dbus_secret_service::Error> {
+        dbus_secret_service::SecretService::connect_with_max_prompt_timeout(
+            dbus_secret_service::EncryptionType::Dh,
+            Self::UNLOCK_PROMPT_SECONDS,
+        )
+    }
+
+    /// GNOME Keyring always has a session collection. It is only in memory.
+    fn has_stored_collection(
+        service: &dbus_secret_service::SecretService,
+    ) -> Result<bool, dbus_secret_service::Error> {
+        let session = service
+            .get_collection_by_alias("session")
+            .ok()
+            .map(|collection| collection.path);
+        Ok(service
+            .get_all_collections()?
+            .iter()
+            .any(|collection| Some(&collection.path) != session.as_ref()))
+    }
+
+    /// Report if a read can finish without an unlock prompt.
+    fn is_unlocked() -> bool {
+        Self::connect()
+            .and_then(|service| service.get_default_collection()?.is_locked())
+            .is_ok_and(|locked| !locked)
+    }
+
+    /// Returns `None` if the service has no stored collection and `create` is false.
     fn with_collection<T>(
         kind: SecretKind,
         create: bool,
@@ -344,7 +372,7 @@ impl LinuxSecretService {
             std::collections::HashMap<&str, &str>,
         ) -> Result<T, dbus_secret_service::Error>,
     ) -> Result<Option<T>, ProfileError> {
-        use dbus_secret_service::{EncryptionType, Error, SecretService};
+        use dbus_secret_service::Error;
 
         if kind == SecretKind::ConvexJwt {
             return Err(ProfileError::message(
@@ -359,17 +387,10 @@ impl LinuxSecretService {
             ("account", policy.account),
         ]);
         let unavailable = |_| ProfileError::message("secure custody unavailable");
-        let service = SecretService::connect_with_max_prompt_timeout(
-            EncryptionType::Dh,
-            Self::UNLOCK_PROMPT_SECONDS,
-        )
-        .map_err(unavailable)?;
+        let service = Self::connect().map_err(unavailable)?;
         let collection = match service.get_default_collection() {
             Err(Error::NoResult)
-                if service
-                    .get_all_collections()
-                    .map_err(unavailable)?
-                    .is_empty() =>
+                if !Self::has_stored_collection(&service).map_err(unavailable)? =>
             {
                 if !create {
                     return Ok(None);
@@ -452,6 +473,11 @@ fn visible_recovery_key(custody: &dyn SecretCustody) -> Result<Option<Secret>, P
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn production_recovery_key_suffix(lifecycle: &DesktopLifecycle) -> Option<String> {
     lifecycle.ready_touch_grass_id()?;
+    // Settings reads this on the main thread. Do not wait there for a prompt.
+    #[cfg(target_os = "linux")]
+    if !LinuxSecretService::is_unlocked() {
+        return None;
+    }
     visible_recovery_key(&PlatformCustody)
         .ok()
         .flatten()
@@ -2003,7 +2029,8 @@ impl ProfileTransport for HttpProfileTransport {
         {
             return Err(ProfileError::message("Mac list unavailable"));
         }
-        // An older server does not return the platform. This computer knows its own.
+        // The server can return no platform or the value from before this request.
+        // This computer knows its own platform.
         if let Some(mac) = macs.iter_mut().find(|mac| mac.current) {
             mac.platform = ComputerPlatform::current();
         }
@@ -2729,6 +2756,18 @@ mod tests {
             fixture.transport.touch_grass_id().to_owned(),
             fixture.coordinator,
         )
+    }
+
+    /// Run this test on a private session bus with no stored collection.
+    #[test]
+    #[ignore = "needs a disposable Secret Service"]
+    #[cfg(target_os = "linux")]
+    fn secret_service_with_no_stored_collection_has_no_secrets() {
+        let custody = LinuxSecretService;
+        let kind = SecretKind::InstallationCredential;
+        assert!(!LinuxSecretService::is_unlocked());
+        assert!(custody.read(kind).unwrap().is_none());
+        custody.delete(kind).unwrap();
     }
 
     /// Run this test on a private session bus. It writes to the Secret Service.
