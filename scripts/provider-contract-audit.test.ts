@@ -1535,6 +1535,23 @@ Short context: ≤272K input tokens. Long context: >272K input tokens.
 
     await expect(scenario.audit()).resolves.toMatchObject({ findings: [], status: "pass" });
 
+    const currentThreshold =
+      "For models and service tiers with **Long** rates, use **Short** for requests with up to 272,000 input tokens, including cached input. Above 272,000 input tokens, Long rates apply to all input and output tokens in that request.";
+    const current = pricing.replace(/^Short context: .*$/mu, currentThreshold);
+    scenario.remoteSources.set(scenario.contract.codex.pricingSourceUrl, current);
+    const check = await scenario.audit();
+    expect(check.findings.filter((item) => item.code === "invalid-source")).toEqual([]);
+    for (const invalid of [
+      current.replace("Above 272,000", "Above 273,000"),
+      current.replace("including cached", "excluding cached"),
+      pricing + "\n" + currentThreshold.replaceAll("272,000", "273,000"),
+    ]) {
+      scenario.remoteSources.set(scenario.contract.codex.pricingSourceUrl, invalid);
+      expect((await scenario.audit()).findings).toContainEqual(
+        expect.objectContaining({ code: "invalid-source", provider: "codex" }),
+      );
+    }
+
     scenario.remoteSources.set(
       scenario.contract.codex.pricingSourceUrl,
       pricing.replace("$0.8 | $10 | $20", "$0.8 | $11 | $20"),

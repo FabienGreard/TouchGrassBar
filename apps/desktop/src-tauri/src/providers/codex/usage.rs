@@ -16,6 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 mod chart;
 mod response_usage;
 mod retention;
+mod rollout;
 use chart::IndexedFiles;
 use response_usage::{ResponseCursor, ResponseRecord};
 use retention::{
@@ -2332,9 +2333,7 @@ fn collect_rollout_files(
         })?;
         if file_type.is_dir() {
             collect_rollout_files(&entry.path(), files, started, max_millis)?;
-        } else if file_type.is_file()
-            && entry.path().extension().and_then(|value| value.to_str()) == Some("jsonl")
-        {
+        } else if file_type.is_file() && rollout::supported(&entry.path()) {
             files.push(entry.path());
         }
     }
@@ -2387,24 +2386,8 @@ fn rollout_leaf_session_id(
             complete: start_offset >= MAX_ROLLOUT_METADATA_PROBE_BYTES,
         });
     }
-    let mut file = fs::File::open(path).map_err(|_| {
-        failure_capture::parser(
-            Provider::Codex,
-            ROLLOUT_PARSER_VERSION,
-            ParserReason::ReadFailed,
-        )
-    })?;
-    let file_size = file
-        .metadata()
-        .map_err(|_| {
-            failure_capture::parser(
-                Provider::Codex,
-                ROLLOUT_PARSER_VERSION,
-                ParserReason::ReadFailed,
-            )
-        })?
-        .len();
-    file.seek(SeekFrom::Start(start_offset)).map_err(|_| {
+    let file_size = rollout::size(path, &fs::metadata(path).map_err(|_| ())?).map_err(|_| ())?;
+    let file = rollout::open_at(path, start_offset).map_err(|_| {
         failure_capture::parser(
             Provider::Codex,
             ROLLOUT_PARSER_VERSION,
@@ -2586,7 +2569,10 @@ fn filename_matches_required_parent(path: &Path, required_parent_ids: &BTreeSet<
     let Some(filename) = path.file_name().and_then(|value| value.to_str()) else {
         return false;
     };
-    let Some(stem) = filename.strip_suffix(".jsonl") else {
+    let Some(stem) = filename
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| filename.strip_suffix(".jsonl"))
+    else {
         return false;
     };
     required_parent_ids
@@ -2946,8 +2932,7 @@ impl CountedResponse<'_> {
             )
             .ok()?;
         let start = offset.saturating_sub(MAX_LEGACY_PROOF_BYTES);
-        let mut file = fs::File::open(path).ok()?;
-        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut file = rollout::open_at(path, start).ok()?;
         let mut bytes = vec![0; usize::try_from(offset - start).ok()?];
         file.read_exact(&mut bytes).ok()?;
         let mut lines = bytes.strip_suffix(b"\n")?.rsplit(|b| *b == b'\n');
@@ -4581,6 +4566,13 @@ fn parsed_prefix_anchor(path: &Path, parsed_offset: u64) -> Result<Option<String
     if parsed_offset == 0 {
         return Ok(None);
     }
+    // A compressed rollout is immutable. Sample the stored frame, avoiding
+    // five passes through the decoder on every resume or parent lookup.
+    let parsed_offset = if rollout::compressed(path) {
+        fs::metadata(path).map_err(|_| ())?.len()
+    } else {
+        parsed_offset
+    };
     let sample_length = PREFIX_ANCHOR_SAMPLE_BYTES.min(parsed_offset);
     let mut starts = BTreeSet::from([
         0,
@@ -5482,7 +5474,7 @@ fn resolve_parent_snapshot(
         return Ok(None);
     };
     if file_identity(&metadata) != *identity
-        || to_i64(metadata.len())? != *size
+        || to_i64(rollout::size(source_path, &metadata).map_err(|_| ())?)? != *size
         || file_modified_ns(&metadata)? != *modified_ns
         || parsed_prefix_anchor(source_path, from_i64(*parsed_offset)?)?.as_ref() != anchor.as_ref()
     {
@@ -5665,7 +5657,7 @@ fn index_file(
     })?;
     let path_value = path.to_string_lossy().into_owned();
     let identity = file_identity(&metadata);
-    let size = metadata.len();
+    let size = rollout::size(path, &metadata).map_err(|_| ())?;
     let modified_ns = file_modified_ns(&metadata)?;
     let cutoff_modified_ns = i64::try_from(
         context
@@ -5786,21 +5778,20 @@ fn index_file(
     {
         cursor.accounting_ready = false;
     }
-    let mut file = fs::File::open(path).map_err(|_| {
+    // Restoring a compressed cursor can use up this pass on a large frame.
+    // Always allow a bounded chunk after replay so the next pass advances.
+    let resume_floor = if cursor.parsed_offset > 0 && rollout::compressed(path) {
+        remaining_bytes.saturating_sub(16 * 1024 * 1024)
+    } else {
+        *remaining_bytes
+    };
+    let file = rollout::open_at(path, cursor.parsed_offset).map_err(|_| {
         failure_capture::parser(
             Provider::Codex,
             ROLLOUT_PARSER_VERSION,
             ParserReason::ReadFailed,
         )
     })?;
-    file.seek(SeekFrom::Start(cursor.parsed_offset))
-        .map_err(|_| {
-            failure_capture::parser(
-                Provider::Codex,
-                ROLLOUT_PARSER_VERSION,
-                ParserReason::ReadFailed,
-            )
-        })?;
     let mut reader = BufReader::new(file);
     let mut rows = BTreeMap::new();
     let mut turn_ids = BTreeSet::new();
@@ -5830,7 +5821,9 @@ fn index_file(
         cursor.completion_state == FileCompletionState::DiscardingOverlongLine;
     let mut deferred_until_day = None;
     loop {
-        if *remaining_bytes == 0 || started.elapsed().as_millis() >= max_millis {
+        if *remaining_bytes == 0
+            || (*remaining_bytes <= resume_floor && started.elapsed().as_millis() >= max_millis)
+        {
             break;
         }
         let mut line = Vec::new();
@@ -5850,6 +5843,14 @@ fn index_file(
         }
         let bytes = u64::try_from(bytes).map_err(|_| ())?;
         let ends_with_newline = line.ends_with(b"\n");
+        // A live JSONL file can receive the rest of a line later. An archive
+        // cannot. Do not retry an unterminated final record on every pass.
+        if !ends_with_newline
+            && cursor.parsed_offset.saturating_add(bytes) >= size
+            && rollout::compressed(path)
+        {
+            return Err(());
+        }
         if discarding_overlong_line {
             *remaining_bytes -= bytes;
             cursor.parsed_offset = cursor.parsed_offset.checked_add(bytes).ok_or(())?;
@@ -5931,6 +5932,12 @@ fn index_file(
                 }
             }
         }
+    }
+    if rollout::compressed(path)
+        && (cursor.parsed_offset > size
+            || (cursor.parsed_offset == size && !reader.fill_buf().map_err(|_| ())?.is_empty()))
+    {
+        return Err(());
     }
     let is_deferred = deferred_until_day.is_some();
     cursor.completion_state = if deferred_until_day.is_some() {
@@ -7134,6 +7141,7 @@ fn index_local_usage_roots(
         .inspect_err(|_| failure_capture::database_failure(database_path, "codex-usage-index"))
         .ok()?;
     let mut discovered_files = Vec::with_capacity(files.len());
+    let mut unreadable_archive = false;
     let mut accepted_canonical_rollout_paths = BTreeSet::new();
     let mut duplicate_rollout_paths = BTreeSet::new();
     for path in files {
@@ -7176,7 +7184,16 @@ fn index_local_usage_roots(
             duplicate_rollout_paths.insert(path.to_string_lossy().into_owned());
             continue;
         }
-        discovered_files.push((file_identity(&metadata), modified_ns, metadata.len(), path));
+        let Ok(size) = rollout::size(&path, &metadata) else {
+            failure_capture::parser(
+                Provider::Codex,
+                ROLLOUT_PARSER_VERSION,
+                ParserReason::ReadFailed,
+            );
+            unreadable_archive = true;
+            continue;
+        };
+        discovered_files.push((file_identity(&metadata), modified_ns, size, path));
     }
 
     let mut dependency_parent_paths = BTreeSet::new();
@@ -7391,7 +7408,7 @@ fn index_local_usage_roots(
             continue;
         }
         let path = PathBuf::from(path_value);
-        if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+        if !rollout::supported(&path) {
             continue;
         }
         let Some(metadata) = rollout_roots
@@ -7404,7 +7421,9 @@ fn index_local_usage_roots(
             continue;
         };
         let identity = file_identity(&metadata);
-        let size = metadata.len();
+        let Ok(size) = rollout::size(&path, &metadata) else {
+            continue;
+        };
         let Ok(canonical_path) = fs::canonicalize(&path) else {
             continue;
         };
@@ -7461,7 +7480,7 @@ fn index_local_usage_roots(
     let discovery_elapsed_millis = discovery_started.elapsed().as_millis();
     let parse_started = Instant::now();
     let mut all_complete = traversal_complete && parent_discovery_complete;
-    let mut failed = missing_home;
+    let mut failed = missing_home || unreadable_archive;
     let mut visited_files = 0_u64;
     let mut completed_files = 0_u64;
     for (_, _, _, _, _, _, path) in &files {
@@ -11876,6 +11895,95 @@ mod tests {
     }
 
     #[test]
+    fn compressed_rollout_resumes_and_counts_the_final_response_without_a_notification() {
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        let content = jsonl([
+            session_meta_line("2026-08-06T10:00:00Z", "thread", None, false),
+            response_with_model(),
+        ]);
+        let archive = fixture.root.join("archived_sessions");
+        fs::create_dir(&archive).unwrap();
+        let compressed = archive.join("rollout-thread.jsonl.zst");
+        let frame = zstd::bulk::compress(content.as_bytes(), 1).unwrap();
+        fs::write(&compressed, &frame).unwrap();
+        let first = content.split_inclusive('\n').next().unwrap().len() as u64;
+        let partial = index_local_usage_with_budget(
+            &fixture.database,
+            &fixture.root,
+            now,
+            ScanBudget {
+                max_bytes: first,
+                max_file_bytes: first,
+                ..DEFAULT_SCAN_BUDGET
+            },
+        )
+        .unwrap();
+        assert_eq!(partial.scan_status, UsageScanStatus::Indexing);
+        let db = Connection::open(&fixture.database).unwrap();
+        let cursor: u64 = db
+            .query_row("SELECT parsed_offset FROM codex_usage_files", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(cursor, first);
+        let resumed = run_usage_passes(&fixture, now, 2);
+        let day = &resumed.daily[&now.date()];
+        assert_eq!(day.observed_tokens, 100);
+        assert_eq!(day.priced_tokens, 100);
+        assert!(day.api_equivalent_cost_usd.unwrap() > 0.0);
+        // A synchronized copy, recompression or restart must not add another request.
+        fs::write(&fixture.rollout, content).unwrap();
+        let replay = run_usage_passes(&fixture, now, 2);
+        assert_eq!(replay.daily[&now.date()].observed_tokens, 100);
+        assert_eq!(
+            replay.daily[&now.date()].api_equivalent_cost_usd,
+            day.api_equivalent_cost_usd
+        );
+    }
+
+    #[test]
+    fn compressed_rollout_corruption_marks_the_scan_incomplete_without_losing_plain_usage() {
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        fs::write(&fixture.rollout, root_rollout(100)).unwrap();
+        let compressed = fixture.root.join("sessions/damaged.jsonl.zst");
+        let mut frame = zstd::bulk::compress(root_rollout(50).as_bytes(), 1).unwrap();
+        frame.pop();
+        let incomplete = zstd::bulk::compress(root_rollout(50).trim_end().as_bytes(), 1).unwrap();
+        for bytes in [b"bad header".as_slice(), &frame, &incomplete] {
+            fs::write(&compressed, bytes).unwrap();
+            let usage = index_local_usage_at(&fixture.database, &fixture.root, now).unwrap();
+            assert_eq!(usage.scan_status, UsageScanStatus::Unavailable);
+            assert_eq!(usage.daily[&now.date()].observed_tokens, 100);
+        }
+    }
+
+    #[test]
+    fn compressed_rollout_replaces_a_plain_session_without_changing_its_total() {
+        let fixture = TempUsage::new();
+        let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
+        let content = jsonl([
+            session_meta_line("2026-08-06T10:00:00Z", "thread", None, false),
+            response_with_model(),
+        ]);
+        fs::write(&fixture.rollout, &content).unwrap();
+        let before = run_usage_passes(&fixture, now, 2);
+        fs::write(
+            fixture.rollout.with_extension("jsonl.zst"),
+            zstd::bulk::compress(content.as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(&fixture.rollout).unwrap();
+        let after = run_usage_passes(&fixture, now, 2);
+        assert_eq!(after.daily[&now.date()].observed_tokens, 100);
+        assert_eq!(
+            after.daily[&now.date()].api_equivalent_cost_usd,
+            before.daily[&now.date()].api_equivalent_cost_usd
+        );
+    }
+
+    #[test]
     fn replay_retires_only_the_legacy_copy_of_a_counted_codex_response() {
         let fixture = TempUsage::new();
         let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
@@ -13168,16 +13276,29 @@ mod tests {
 
     #[test]
     fn fresh_index_resolves_a_current_child_from_an_older_parent_file() {
+        verify_older_parent(false);
+    }
+
+    #[test]
+    fn compressed_rollout_supplies_the_parent_watermark_for_a_plain_child() {
+        verify_older_parent(true);
+    }
+
+    fn verify_older_parent(compressed: bool) {
         let fixture = TempUsage::new();
         let child = fixture.root.join("sessions/current-child.jsonl");
         let now = OffsetDateTime::parse("2026-08-06T12:00:00Z", &Rfc3339).unwrap();
-        fs::write(
-            &fixture.rollout,
-            parent_snapshot_rollout("retained-parent", 1_000, 1_200),
-        )
-        .unwrap();
+        let content = parent_snapshot_rollout("retained-parent", 1_000, 1_200);
+        let parent = if compressed {
+            let path = fixture.rollout.with_extension("jsonl.zst");
+            fs::write(&path, zstd::bulk::compress(content.as_bytes(), 1).unwrap()).unwrap();
+            path
+        } else {
+            fs::write(&fixture.rollout, content).unwrap();
+            fixture.rollout.clone()
+        };
         set_modified_at(
-            &fixture.rollout,
+            &parent,
             OffsetDateTime::parse("2026-06-01T00:00:00Z", &Rfc3339).unwrap(),
         );
         fs::write(
