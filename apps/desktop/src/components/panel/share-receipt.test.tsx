@@ -48,7 +48,7 @@ test("sharing requires the current Profile's rank on the selected board", () => 
   expect(shareButton()).toBeTruthy();
 });
 
-test("the receipt uses the display name and global rank without sharing IDs or costs", async () => {
+test("the receipt includes only the current profile’s public ID, name, rank and usage", async () => {
   const draw = vi.spyOn(receipt, "renderReceipt").mockResolvedValue(png);
   const share = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal("navigator", { share, canShare: () => true });

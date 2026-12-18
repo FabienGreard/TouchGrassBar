@@ -275,6 +275,7 @@ type FixtureSwitcherOptionProps = {
   children: ReactNode;
   doomerboardStatus?: DoomerboardPreviewStatus | undefined;
   fixture: BrowserFixtureName;
+  onSelect?: PreviewSwitcherOptionProps["onSelect"];
   syncStatus?: SyncStatus | undefined;
   updateStatus?: UpdatePreviewStatus | undefined;
 };
@@ -284,6 +285,7 @@ function FixtureSwitcherOption({
   children,
   doomerboardStatus,
   fixture,
+  onSelect,
   syncStatus,
   updateStatus,
 }: FixtureSwitcherOptionProps) {
@@ -293,6 +295,7 @@ function FixtureSwitcherOption({
   return (
     <PreviewSwitcherOption
       active={active}
+      onSelect={onSelect}
       href={`?fixture=${fixture}${updateQuery}${syncQuery}${doomerboardQuery}`}
     >
       {children}
@@ -304,7 +307,7 @@ type PreviewSwitcherOptionProps = {
   active: boolean;
   children: ReactNode;
   href: string;
-  onSelect?: (() => void) | undefined;
+  onSelect?: ((search: string) => void) | undefined;
 };
 
 function PreviewSwitcherOption({ active, children, href, onSelect }: PreviewSwitcherOptionProps) {
@@ -319,7 +322,7 @@ function PreviewSwitcherOption({ active, children, href, onSelect }: PreviewSwit
       onClick={(event) => {
         if (!onSelect || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
-        onSelect();
+        onSelect(event.currentTarget.search);
       }}
     >
       {children}
@@ -356,73 +359,45 @@ function DevFixtureSwitcher({
   );
 }
 
+const panelFixtures = [
+  ["loading", "Loading"],
+  ["unavailable", "Unavailable"],
+  ["current", "Current"],
+  ["single-bar", "Single bar"],
+  ["update", "Update"],
+  ["stale", "Stale"],
+] as const;
+
 function FixtureOptions({
   activeDoomerboardStatus,
   activeFixture,
   activeSyncStatus,
   activeUpdateStatus,
+  onSelect,
 }: {
   activeDoomerboardStatus?: DoomerboardPreviewStatus | undefined;
   activeFixture: BrowserFixtureName;
   activeSyncStatus?: SyncStatus | undefined;
   activeUpdateStatus?: UpdatePreviewStatus | undefined;
+  onSelect?: PreviewSwitcherOptionProps["onSelect"];
 }) {
   return (
     <PreviewControlRow aria-label="Panel fixtures" label="Panel">
-      <FixtureSwitcherOption
-        active={activeFixture === "loading"}
-        doomerboardStatus={activeDoomerboardStatus}
-        fixture="loading"
-        syncStatus={activeSyncStatus}
-        updateStatus={activeUpdateStatus}
-      >
-        Loading
-      </FixtureSwitcherOption>
-      <FixtureSwitcherOption
-        active={activeFixture === "unavailable"}
-        doomerboardStatus={activeDoomerboardStatus}
-        fixture="unavailable"
-        syncStatus={activeSyncStatus}
-        updateStatus={activeUpdateStatus}
-      >
-        Unavailable
-      </FixtureSwitcherOption>
-      <FixtureSwitcherOption
-        active={activeFixture === "current"}
-        doomerboardStatus={activeDoomerboardStatus}
-        fixture="current"
-        syncStatus={activeSyncStatus}
-        updateStatus={activeUpdateStatus}
-      >
-        Current
-      </FixtureSwitcherOption>
-      <FixtureSwitcherOption
-        active={activeFixture === "single-bar"}
-        doomerboardStatus={activeDoomerboardStatus}
-        fixture="single-bar"
-        syncStatus={activeSyncStatus}
-        updateStatus={activeUpdateStatus}
-      >
-        Single bar
-      </FixtureSwitcherOption>
-      <FixtureSwitcherOption
-        active={activeFixture === "update"}
-        doomerboardStatus={activeDoomerboardStatus}
-        fixture="update"
-        syncStatus={activeSyncStatus}
-        updateStatus={activeUpdateStatus === "idle" ? "available" : activeUpdateStatus}
-      >
-        Update
-      </FixtureSwitcherOption>
-      <FixtureSwitcherOption
-        active={activeFixture === "stale"}
-        doomerboardStatus={activeDoomerboardStatus}
-        fixture="stale"
-        syncStatus={activeSyncStatus}
-        updateStatus={activeUpdateStatus}
-      >
-        Stale
-      </FixtureSwitcherOption>
+      {panelFixtures.map(([fixture, label]) => (
+        <FixtureSwitcherOption
+          active={activeFixture === fixture}
+          doomerboardStatus={activeDoomerboardStatus}
+          fixture={fixture}
+          key={fixture}
+          onSelect={onSelect}
+          syncStatus={activeSyncStatus}
+          updateStatus={
+            fixture === "update" && activeUpdateStatus === "idle" ? "available" : activeUpdateStatus
+          }
+        >
+          {label}
+        </FixtureSwitcherOption>
+      ))}
     </PreviewControlRow>
   );
 }
@@ -511,25 +486,9 @@ function DevPreviewSwitcher({
         </PreviewSwitcherOption>
       </PreviewControlRow>
       {activeSurface === "panel" ? (
-        <div
-          className="border-t border-pearl-border/70 pt-1.5"
-          onClick={(event) => {
-            if (
-              !onPanelStateChange ||
-              event.defaultPrevented ||
-              event.metaKey ||
-              event.ctrlKey ||
-              event.shiftKey ||
-              event.altKey
-            )
-              return;
-            const link = event.target instanceof Element && event.target.closest("a");
-            if (!link) return;
-            event.preventDefault();
-            onPanelStateChange(link.search);
-          }}
-        >
+        <div className="border-t border-pearl-border/70 pt-1.5">
           <FixtureOptions
+            onSelect={onPanelStateChange}
             activeDoomerboardStatus={activeDoomerboardStatus}
             activeFixture={activeFixture}
             activeSyncStatus={activeSyncStatus}
@@ -537,12 +496,14 @@ function DevPreviewSwitcher({
           />
           <PreviewControlRow aria-label="Doomerboard preview states" label="Board">
             <PreviewSwitcherOption
+              onSelect={onPanelStateChange}
               active={activeDoomerboardStatus === "ready"}
               href={`?fixture=${fixture}&updateStatus=${updateStatus}&syncStatus=${syncStatus}`}
             >
               Ready
             </PreviewSwitcherOption>
             <PreviewSwitcherOption
+              onSelect={onPanelStateChange}
               active={activeDoomerboardStatus === "loading"}
               href={`?fixture=${fixture}&updateStatus=${updateStatus}&syncStatus=${syncStatus}&doomerboardStatus=loading`}
             >
@@ -552,6 +513,7 @@ function DevPreviewSwitcher({
           <PreviewControlRow aria-label="Update preview states" label="Update">
             {updatePreviewStatuses.map((status) => (
               <PreviewSwitcherOption
+                onSelect={onPanelStateChange}
                 active={activeUpdateStatus === status.key}
                 href={`?fixture=${fixture}&updateStatus=${encodeURIComponent(status.key)}&syncStatus=${syncStatus}${doomerboardStatusQuery}`}
                 key={status.key}
@@ -563,6 +525,7 @@ function DevPreviewSwitcher({
           <PreviewControlRow aria-label="Sync preview states" label="Sync">
             {syncPreviewStatuses.map((status) => (
               <PreviewSwitcherOption
+                onSelect={onPanelStateChange}
                 active={activeSyncStatus === status.key}
                 href={`?fixture=${fixture}&updateStatus=${updateStatus}&syncStatus=${encodeURIComponent(status.key)}${doomerboardStatusQuery}`}
                 key={status.key}

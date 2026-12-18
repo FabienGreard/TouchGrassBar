@@ -22,18 +22,39 @@ import {
 
 type ShareReceiptProps = UsageReceipt & { readReceiptScore?: ReadReceiptScore | undefined };
 
+type Preview = {
+  days: UsageReceipt["windowDays"];
+  image?: { file: File; labels: ReturnType<typeof receiptLabels> };
+  shareSupported?: boolean | undefined;
+  error?: string;
+};
+
+async function prepareReceipt(
+  target: HTMLCanvasElement,
+  initial: ShareReceiptProps,
+  days: Preview["days"],
+  signal: AbortSignal,
+) {
+  const score = days === initial.windowDays ? initial : await initial.readReceiptScore?.(days);
+  signal.throwIfAborted();
+  if (!score) return null;
+  const labels = receiptLabels({ ...initial, ...score, windowDays: days });
+  const file = await renderReceipt(target, labels, signal);
+  return { file, labels };
+}
+
 function ReceiptDialog(props: ShareReceiptProps) {
   // A background refresh must not change the image while the user reviews it.
   const [initial] = useState(props);
-  const [days, setDays] = useState(initial.windowDays);
-
-  const [labels, setLabels] = useState<ReturnType<typeof receiptLabels> | null>(null);
+  const [preview, setPreview] = useState<Preview>({ days: initial.windowDays });
   const canvas = useRef<HTMLCanvasElement>(null);
-  const [file, setFile] = useState<File | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-  const [copied, setCopied] = useState(false);
-  const [shareSupported, setShareSupported] = useState<boolean | null>(null);
+  const [feedback, setFeedback] = useState<"idle" | "busy" | "copied" | { error: string }>("idle");
+  const { days, image, shareSupported } = preview;
+  const file = image?.file;
+  const labels = image?.labels;
+  const busy = feedback === "busy";
+  const copied = feedback === "copied";
+  const message = typeof feedback === "object" ? feedback.error : preview.error;
   const pending = !file && !message;
   const showShare =
     shareSupported ??
@@ -42,16 +63,13 @@ function ReceiptDialog(props: ShareReceiptProps) {
   function changePeriod(value: string) {
     const next = value === "7" ? 7 : value === "30" ? 30 : 1;
     if (next === days || busy) return;
-    setDays(next);
-    setFile(null);
-    setLabels(null);
-    setMessage("");
-    setCopied(false);
+    setPreview({ days: next, shareSupported });
+    setFeedback("idle");
   }
 
   useEffect(() => {
     if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1600);
+    const timer = window.setTimeout(() => setFeedback("idle"), 1600);
     return () => window.clearTimeout(timer);
   }, [copied]);
 
@@ -60,49 +78,53 @@ function ReceiptDialog(props: ShareReceiptProps) {
     if (!element) return;
     const controller = new AbortController();
     const { signal } = controller;
-    async function prepare(target: HTMLCanvasElement) {
-      const score = days === initial.windowDays ? initial : await initial.readReceiptScore?.(days);
-      if (signal.aborted) return;
-      if (!score) {
-        setMessage("No global rank for this period.");
-        return;
-      }
-      const next = receiptLabels({ ...initial, ...score, windowDays: days });
-      const image = await renderReceipt(target, next, signal);
-      if (signal.aborted) return;
-      setShareSupported(
-        typeof navigator.share === "function" && navigator.canShare?.({ files: [image] }) === true,
-      );
-      setLabels(next);
-      setFile(image);
-      setMessage("");
-    }
-    void prepare(element).catch(() => {
-      if (!signal.aborted) setMessage("Could not load this receipt. Try another period.");
-    });
-    return () => {
-      controller.abort();
-    };
+    void prepareReceipt(element, initial, days, signal)
+      .then((result) => {
+        if (signal.aborted) return;
+        if (!result) {
+          setPreview((current) => ({ ...current, error: "No global rank for this period." }));
+          return;
+        }
+        setPreview({
+          days,
+          image: result,
+          shareSupported:
+            typeof navigator.share === "function" &&
+            navigator.canShare?.({ files: [result.file] }) === true,
+        });
+      })
+      .catch(() => {
+        if (!signal.aborted)
+          setPreview((current) => ({
+            ...current,
+            error: "Could not load this receipt. Try another period.",
+          }));
+      });
+    return () => controller.abort();
   }, [initial, days]);
 
   async function send(action: "copy" | "share") {
     if (!file || busy || (action === "copy" && copied)) return;
-    setBusy(true);
-    setMessage("");
+    setFeedback("busy");
     try {
       if (action === "share") {
         await navigator.share({ files: [file] });
+        setFeedback("idle");
       } else {
         await navigator.clipboard.write([new ClipboardItem({ "image/png": file })]);
-        setCopied(true);
+        setFeedback("copied");
       }
     } catch (error) {
-      if (action === "copy") setMessage("Could not copy the image. Try again.");
-      else if (!(error instanceof DOMException && error.name === "AbortError")) {
-        setMessage("Could not share the image. Try Copy image.");
+      if (action === "share" && error instanceof DOMException && error.name === "AbortError") {
+        setFeedback("idle");
+        return;
       }
-    } finally {
-      setBusy(false);
+      setFeedback({
+        error:
+          action === "copy"
+            ? "Could not copy the image. Try again."
+            : "Could not share the image. Try Copy image.",
+      });
     }
   }
 
@@ -185,8 +207,8 @@ function ReceiptDialog(props: ShareReceiptProps) {
         </Button>
         {showShare && (
           <Button
-            aria-hidden={shareSupported === null}
-            className={shareSupported === null ? "invisible" : undefined}
+            aria-hidden={shareSupported === undefined}
+            className={shareSupported === undefined ? "invisible" : undefined}
             aria-disabled={busy || !file}
             disabled={!file}
             onClick={() => void send("share")}
