@@ -4,6 +4,10 @@ Check your Codex and Claude limits from your Mac menu bar, and see how your toke
 
 TouchGrassBar is an open, playful consumer project. It is not an employee-monitoring or productivity product.
 
+Watch the 20-second demo. The Doomerboard shows sample scores.
+
+https://github.com/user-attachments/assets/a82179e3-2654-40b3-8721-e5133dd9fd3d
+
 ## Install on macOS
 
 Requires an Apple silicon Mac running macOS 15 or later.
