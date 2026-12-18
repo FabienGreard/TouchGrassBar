@@ -14,6 +14,7 @@ import { currentDevInstance } from "@/dev/dev-instance";
 import { RecoveryDialog } from "@/components/dialogs/recovery-dialog";
 import { currentProfile, currentDoomerboardRows, myTokenmaxxerRows } from "@/dev/panel-fixtures";
 import { resolveDevPreviewScenario, type UpdatePreviewStatus } from "@/dev/preview-scenario";
+import { setQuotaDisplay, useQuotaDisplay } from "@/native-state/quota-display";
 import { createSanitizedDesktopStateDelivery } from "@/native-state/sanitized-desktop-state-delivery";
 
 if (!("__TAURI_INTERNALS__" in window)) {
@@ -111,6 +112,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
   const [devInstance] = useState(currentDevInstance);
   const [autoUpdates, setAutoUpdates] = useState(true);
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
+  const quotaDisplay = useQuotaDisplay();
   const [updateStatus, setUpdateStatus] = useState<UpdatePreviewStatus>(scenario.updateStatus);
   const [providerEnabled, setProviderEnabled] = useState<Record<CodingProvider, boolean>>(() => ({
     ...readProviderEnablement(),
@@ -226,6 +228,8 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
                 [provider]: enabled,
               })),
             onProfileDisplayNameChange: setDisplayName,
+            onShowUsedQuotaChange: (used) => setQuotaDisplay(used ? "used" : "remaining"),
+            showUsedQuota: quotaDisplay === "used",
             onStartRecovery: () => setRecoveryOpen(true),
             onRetryUpdate: () => setUpdateStatus("downloading"),
             pendingDisplayName: displayName,

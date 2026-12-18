@@ -4,10 +4,10 @@ import { QuotaProgress } from "../index";
 
 const meta = {
   args: {
-    "aria-label": "Codex quota 26 percent used",
+    "aria-label": "Codex quota 74 percent remaining",
     provider: "codex",
     size: "primary",
-    value: 26,
+    value: 74,
   },
   argTypes: {
     "aria-label": { control: "text" },
@@ -50,9 +50,9 @@ export const Codex: Story = {};
 
 export const Claude: Story = {
   args: {
-    "aria-label": "Claude quota 82 percent used",
+    "aria-label": "Claude quota 18 percent remaining",
     provider: "claude",
-    value: 82,
+    value: 18,
   },
 };
 
