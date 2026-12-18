@@ -35,6 +35,10 @@ can hide its items. A locked, unavailable or dismissed collection is an error.
 Only a search with no result is a missing secret. This rule prevents a second
 Profile when the wallet is not ready. The app does not write a fallback file.
 
+A new desktop session can have no collection. The app then reads no secrets.
+The first write asks the wallet to create the default collection, and the owner
+selects its password.
+
 ## Platform behavior
 
 - The tray menu has **Open TouchGrassBar**. AppIndicator reports no clicks.

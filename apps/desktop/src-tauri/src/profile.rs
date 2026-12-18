@@ -325,7 +325,8 @@ impl SecretCustody for MacKeychain {
 /// Secret Service has no equivalent of the protected keychain, access groups or
 /// accessibility classes. Items stay in the default collection, which the
 /// session wallet locks and unlocks. A locked or unavailable collection is an
-/// error and never a missing secret.
+/// error and never a missing secret. A service with no collection holds no
+/// secrets. The first write asks the wallet to create the default collection.
 #[cfg(target_os = "linux")]
 pub(crate) struct LinuxSecretService;
 
@@ -334,14 +335,16 @@ impl LinuxSecretService {
     const APPLICATION: &'static str = "app.touchgrass.bar";
     const UNLOCK_PROMPT_SECONDS: u64 = 120;
 
+    /// Returns `None` if the service has no collection and `create` is false.
     fn with_collection<T>(
         kind: SecretKind,
+        create: bool,
         operation: impl FnOnce(
             &dbus_secret_service::Collection<'_>,
             std::collections::HashMap<&str, &str>,
         ) -> Result<T, dbus_secret_service::Error>,
-    ) -> Result<T, ProfileError> {
-        use dbus_secret_service::{EncryptionType, SecretService};
+    ) -> Result<Option<T>, ProfileError> {
+        use dbus_secret_service::{EncryptionType, Error, SecretService};
 
         if kind == SecretKind::ConvexJwt {
             return Err(ProfileError::message(
@@ -361,35 +364,54 @@ impl LinuxSecretService {
             Self::UNLOCK_PROMPT_SECONDS,
         )
         .map_err(unavailable)?;
-        let collection = service.get_default_collection().map_err(unavailable)?;
+        let collection = match service.get_default_collection() {
+            Err(Error::NoResult)
+                if service
+                    .get_all_collections()
+                    .map_err(unavailable)?
+                    .is_empty() =>
+            {
+                if !create {
+                    return Ok(None);
+                }
+                service.create_collection("Default keyring", "default")
+            }
+            collection => collection,
+        }
+        .map_err(unavailable)?;
         // A locked collection can hide its items from a search.
         collection.ensure_unlocked().map_err(unavailable)?;
-        operation(&collection, attributes).map_err(unavailable)
+        operation(&collection, attributes)
+            .map(Some)
+            .map_err(unavailable)
     }
 }
 
 #[cfg(target_os = "linux")]
 impl SecretCustody for LinuxSecretService {
     fn delete(&self, kind: SecretKind) -> Result<(), ProfileError> {
-        Self::with_collection(kind, |collection, attributes| {
+        Self::with_collection(kind, false, |collection, attributes| {
             for item in collection.search_items(attributes)? {
                 item.delete()?;
             }
             Ok(())
         })
+        .map(Option::unwrap_or_default)
     }
 
     fn read(&self, kind: SecretKind) -> Result<Option<Secret>, ProfileError> {
-        let value = Self::with_collection(kind, |collection, attributes| {
-            match collection.search_items(attributes)?.first() {
-                Some(item) => {
-                    item.ensure_unlocked()?;
-                    item.get_secret().map(Some)
-                }
-                None => Ok(None),
+        let value = Self::with_collection(kind, false, |collection, attributes| match collection
+            .search_items(attributes)?
+            .first()
+        {
+            Some(item) => {
+                item.ensure_unlocked()?;
+                item.get_secret().map(Some)
             }
+            None => Ok(None),
         })?;
         value
+            .flatten()
             .map(|bytes| {
                 String::from_utf8(bytes)
                     .map(Secret::new)
@@ -400,7 +422,7 @@ impl SecretCustody for LinuxSecretService {
 
     fn write(&self, kind: SecretKind, value: &Secret) -> Result<(), ProfileError> {
         let label = format!("TouchGrassBar {}", keychain_policy(kind).account);
-        Self::with_collection(kind, |collection, attributes| {
+        Self::with_collection(kind, true, |collection, attributes| {
             collection
                 .create_item(
                     &label,
@@ -410,7 +432,8 @@ impl SecretCustody for LinuxSecretService {
                     "text/plain",
                 )
                 .map(|_| ())
-        })
+        })?
+        .ok_or(ProfileError::message("secure custody unavailable"))
     }
 }
 
@@ -2669,6 +2692,23 @@ mod tests {
             fixture.transport.touch_grass_id().to_owned(),
             fixture.coordinator,
         )
+    }
+
+    /// Run this test on a private session bus. It writes to the Secret Service.
+    #[test]
+    #[ignore = "needs a disposable Secret Service"]
+    #[cfg(target_os = "linux")]
+    fn secret_service_keeps_replaces_and_deletes_a_secret() {
+        let custody = LinuxSecretService;
+        let kind = SecretKind::InstallationCredential;
+        assert!(custody.read(kind).unwrap().is_none());
+        custody.delete(kind).unwrap();
+        for value in ["first", "second"] {
+            custody.write(kind, &Secret::new(value.to_owned())).unwrap();
+            assert_eq!(custody.read(kind).unwrap().unwrap().expose(), value);
+        }
+        custody.delete(kind).unwrap();
+        assert!(custody.read(kind).unwrap().is_none());
     }
 
     #[test]
