@@ -10,6 +10,7 @@ import {
 } from "@/components/dialogs/add-tokenmaxxer";
 import { subscribeToPanelAddTokenmaxxer } from "@/components/panel/panel-add-tokenmaxxer";
 import { createPanelKeyboardHandler } from "@/components/panel/panel-keyboard";
+import type { ReadReceiptScore } from "./usage-receipt";
 import { PanelView, type PanelViewProps } from "@/components/panel/panel-view";
 import {
   addTokenmaxxer,
@@ -40,16 +41,18 @@ type PanelPresentation = Partial<
     PanelViewProps,
     | "accountActions"
     | "onSettings"
+    | "loadingProviderEnabled"
     | "nativeGlass"
     | "currentProfile"
     | "doomerboardLoading"
-    | "doomerboardRows"
     | "onUpdate"
     | "onRemoveFriend"
     | "tokenmaxxerRows"
     | "updateState"
   >
->;
+> & {
+  doomerboardRows?: (selection: DoomerboardQuery) => PanelViewProps["doomerboardRows"];
+};
 
 type PanelScreenProps = {
   doomerboardPort?: DoomerboardPort | undefined;
@@ -168,6 +171,7 @@ function useDoomerboardRows({
       displayName: row.displayName,
       rank: row.rank,
       tokenScore: compactTokenScore.format(row.tokenScore),
+      observedTokens: row.tokenScore,
       touchGrassId: `#${row.touchGrassId}`,
     };
     const isSelf = profileKey === row.touchGrassId;
@@ -329,6 +333,47 @@ function useDoomerboardCache({
   );
 }
 
+function createReceiptScoreReader({
+  client,
+  native,
+  profileKey,
+  rankingDay,
+  scope,
+  previewRows,
+}: {
+  client: QueryClient;
+  native: DoomerboardPort | null;
+  profileKey: string | undefined;
+  rankingDay: string;
+  scope: DoomerboardQuery["scope"];
+  previewRows: PanelPresentation["doomerboardRows"];
+}): ReadReceiptScore {
+  return async (windowDays) => {
+    if (!profileKey) return null;
+    const selection: DoomerboardQuery = { scope, audience: "global", windowDays };
+    if (previewRows) {
+      const row = previewRows(selection)?.find(
+        (entry) => entry.touchGrassId.replace(/^#/, "") === profileKey,
+      );
+      return row?.observedTokens === undefined
+        ? null
+        : { rank: row.rank, tokens: row.observedTokens, scoreTime: undefined };
+    }
+    if (!native) return null;
+    const options = createDoomerboardQueryOptions({ native, profileKey, rankingDay, selection });
+    const board = await client.fetchQuery(options);
+    if (board.status !== "ready") return null;
+    const row = board.rows.find((entry) => entry.touchGrassId === profileKey);
+    return row
+      ? {
+          rank: row.rank,
+          tokens: row.tokenScore,
+          scoreTime: client.getQueryState(options.queryKey)?.dataUpdatedAt,
+        }
+      : null;
+  };
+}
+
 function PanelScreen({
   doomerboardPort,
   hasNativeRuntime,
@@ -485,11 +530,13 @@ function PanelScreen({
       doomerboardLoading={
         presentation.doomerboardLoading ?? (doomerboardView.isLoading && !doomerboardView.isFetched)
       }
+      doomerboardScoreTime={doomerboardView.dataUpdatedAt || undefined}
       doomerboardRows={
-        presentation.doomerboardRows ??
+        presentation.doomerboardRows?.(doomerboardSelection) ??
         (doomerboardSelection.audience === "global" ? nativeDoomerboardRows : undefined)
       }
       doomerboardSelection={doomerboardSelection}
+      loadingProviderEnabled={presentation.loadingProviderEnabled}
       error={deliveryView.phase === "degraded"}
       nativeGlass
       onAddTokenmaxxer={(touchGrassId) => {
@@ -567,6 +614,14 @@ function PanelScreen({
           }),
         );
       }}
+      readReceiptScore={createReceiptScoreReader({
+        client: queryClient,
+        native: hasNativeRuntime ? doomerboard : null,
+        profileKey: currentProfile?.touchGrassId.replace(/^#/, ""),
+        rankingDay,
+        scope: doomerboardSelection.scope,
+        previewRows: presentation.doomerboardRows,
+      })}
       onRefresh={() => {
         void stateDelivery.requestRefresh();
       }}

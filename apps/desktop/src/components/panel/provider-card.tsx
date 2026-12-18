@@ -14,29 +14,32 @@ function accountLabel({ slot, name }: Pick<PanelProviderAccount, "slot" | "name"
   return name ?? (slot === 1 ? "Default" : `Account ${slot}`);
 }
 
-function AccountCarousel({
-  account,
-  actions,
-  card,
-}: {
-  account: PanelProviderAccount;
-  actions: PanelAccountActions;
-  card: CardProps;
+export function ProviderCard({
+  accountActions,
+  ...props
+}: CardProps & {
+  accountActions?: PanelAccountActions | undefined;
 }) {
-  const { displayName, provider } = card.presentation;
+  const quotaDisplay = useQuotaDisplay();
+  const card = { quotaDisplay, ...props };
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
   const keyboardTarget = useRef<number | null>(null);
   const swipe = useRef({ time: 0, distance: 0, moved: false });
+  const { account, displayName, provider } = card.presentation;
+  if (!account || (account.total === 1 && account.slot === 1 && !account.name))
+    return <QuotaCard {...card} />;
+  if (!accountActions || account.total < 2)
+    return <QuotaCard {...card} accountLabel={accountLabel(account)} />;
   const firstPosition =
     account.position - account.dots.findIndex((dot) => dot.slot === account.slot);
 
-  async function move(slot: number, keyboard = false) {
+  const move = async (slot: number, keyboard = false) => {
     if (pending || slot === account.slot) return;
     keyboardTarget.current = keyboard ? slot : null;
     setPending(true);
     try {
-      const saved = (await actions.select(provider, slot)) === "saved";
+      const saved = (await accountActions.select(provider, slot)) === "saved";
       if (!saved) keyboardTarget.current = null;
       setFailed(!saved);
     } catch {
@@ -45,9 +48,9 @@ function AccountCarousel({
     } finally {
       setPending(false);
     }
-  }
+  };
 
-  function onWheel(event: WheelEvent<HTMLElement>) {
+  const onWheel = (event: WheelEvent<HTMLElement>) => {
     if (event.ctrlKey || event.metaKey || Math.abs(event.deltaX) <= Math.abs(event.deltaY)) return;
     // macOS keeps sending momentum events after the fingers lift.
     const gesture = swipe.current;
@@ -61,7 +64,7 @@ function AccountCarousel({
     if (Math.abs(gesture.distance) < 44) return;
     gesture.moved = true;
     void move(gesture.distance > 0 ? account.nextSlot : account.previousSlot);
-  }
+  };
 
   return (
     <QuotaCard
@@ -79,7 +82,7 @@ function AccountCarousel({
             event.preventDefault();
             void move(event.key === "ArrowLeft" ? account.previousSlot : account.nextSlot, true);
           }}
-          className="mt-0.5 -mb-3 flex justify-center"
+          className="mt-0.5 flex h-5 items-center justify-center"
         >
           {account.dots.map((dot, index) => {
             const active = dot.slot === account.slot;
@@ -121,20 +124,4 @@ function AccountCarousel({
       }
     />
   );
-}
-
-export function ProviderCard({
-  accountActions,
-  ...props
-}: CardProps & {
-  accountActions?: PanelAccountActions | undefined;
-}) {
-  const quotaDisplay = useQuotaDisplay();
-  const card = { quotaDisplay, ...props };
-  const { account } = card.presentation;
-  if (!account || (account.total === 1 && account.slot === 1 && !account.name))
-    return <QuotaCard {...card} />;
-  if (!accountActions || account.total < 2)
-    return <QuotaCard {...card} accountLabel={accountLabel(account)} />;
-  return <AccountCarousel account={account} actions={accountActions} card={card} />;
 }

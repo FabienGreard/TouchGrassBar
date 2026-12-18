@@ -15,8 +15,8 @@ function resolvePanelKeyboardCommand(
 }
 
 function createPanelKeyboardHandler({ dispatch, enabled }: PanelKeyboardHandlerOptions) {
-  return (event: Pick<KeyboardEvent, "key" | "metaKey">) => {
-    if (!enabled) return;
+  return (event: Pick<KeyboardEvent, "key" | "metaKey"> & { defaultPrevented?: boolean }) => {
+    if (!enabled || event.defaultPrevented) return;
     const command = resolvePanelKeyboardCommand(event);
     if (command !== null) dispatch(command);
   };

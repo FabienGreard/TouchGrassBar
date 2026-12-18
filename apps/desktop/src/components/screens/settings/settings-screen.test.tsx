@@ -433,7 +433,7 @@ describe("settings screen", () => {
 
     expect(markup).toContain('data-provider-enabled="true"');
     expect(markup).toContain('data-provider-enabled="false"');
-    expect(markup).toContain("Claude shows as unavailable in the panel.");
+    expect(markup).toContain("Claude is turned off.");
     expect(markup).toContain("Its quota and usage are excluded from totals.");
     expect(markup).toContain(">Excluded<");
     expect(markup).not.toContain("Show and include");

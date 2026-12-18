@@ -9,6 +9,7 @@ import {
   RankingIcon as HugeRankingIcon,
   Refresh03Icon as HugeRefreshIcon,
   Settings01Icon,
+  Share03Icon,
   UserAdd01Icon,
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon, type HugeiconsIconProps, type IconSvgElement } from "@hugeicons/react";
@@ -79,6 +80,7 @@ const EllipsisIcon: TouchGrassIcon = createIcon(MoreHorizontalIcon, "EllipsisIco
 const RefreshIcon: TouchGrassIcon = createIcon(HugeRefreshIcon, "RefreshIcon");
 const SettingsIcon: TouchGrassIcon = createIcon(Settings01Icon, "SettingsIcon");
 const RankingIcon: TouchGrassIcon = createIcon(HugeRankingIcon, "RankingIcon");
+const ShareIcon: TouchGrassIcon = createIcon(Share03Icon, "ShareIcon");
 const InviteIcon: TouchGrassIcon = createIcon(UserAdd01Icon, "InviteIcon");
 
 export {
@@ -93,5 +95,6 @@ export {
   ProviderStatusIcon,
   RefreshIcon,
   SettingsIcon,
+  ShareIcon,
 };
 export type { TouchGrassIconProps };

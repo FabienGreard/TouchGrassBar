@@ -11,6 +11,7 @@ describe("panel shortcut mapping used by PanelScreen", () => {
     });
 
     onKeyDown({ key: "Escape", metaKey: false });
+    onKeyDown({ key: "Escape", metaKey: false, defaultPrevented: true });
     onKeyDown({ key: "w", metaKey: true });
     onKeyDown({ key: "W", metaKey: true });
     onKeyDown({ key: ",", metaKey: true });

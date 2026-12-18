@@ -1,4 +1,4 @@
-import type { ProviderPresentation } from "@touchgrass/contracts";
+import type { CodingProvider, ProviderPresentation } from "@touchgrass/contracts";
 
 import { Doomerboard } from "@/components/panel/doomerboard";
 import { ProviderCard } from "@/components/panel/provider-card";
@@ -34,9 +34,11 @@ const loadingProviders = [
 
 type LoadingPanelProps = {
   loading?: boolean;
+  providerEnabled?: Readonly<Record<CodingProvider, boolean>> | undefined;
 };
 
-function LoadingPanel({ loading = true }: LoadingPanelProps) {
+function LoadingPanel({ loading = true, providerEnabled }: LoadingPanelProps) {
+  const visible = loadingProviders.filter(({ provider }) => providerEnabled?.[provider] !== false);
   return (
     <div
       aria-busy={loading || undefined}
@@ -47,11 +49,18 @@ function LoadingPanel({ loading = true }: LoadingPanelProps) {
       {loading ? <span className="sr-only">Reading the local snapshot…</span> : null}
       <div aria-hidden="true" className="pointer-events-none" inert>
         <div>
-          {loadingProviders.map((provider) => (
-            <ProviderCard key={provider.provider} presentation={provider} />
+          {visible.map((provider) => (
+            <ProviderCard
+              key={provider.provider}
+              presentation={
+                loading
+                  ? { ...provider, usage: { ...loadingUsage, scanStatus: "indexing" } }
+                  : provider
+              }
+            />
           ))}
         </div>
-        <UsageOverview usage={loadingUsage} providers={loadingProviders} />
+        <UsageOverview usage={loadingUsage} providers={visible} />
         <Doomerboard />
       </div>
     </div>

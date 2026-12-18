@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { StrictMode } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 
+import * as receipt from "./usage-receipt";
 import { PanelScreen } from "@/components/panel/panel-screen";
 import { createBrowserSanitizedDesktopStateAdapter } from "@/dev/browser-sanitized-desktop-state-adapter";
 import type { DoomerboardPort, DoomerboardPortOutcome } from "@/native-state/doomerboard-query";
@@ -1476,4 +1477,58 @@ test("the local estimate follows the leaderboard provider and period independent
   expect(await screen.findByText("≈ $24.50")).toBeTruthy();
   await selectLeaderboard("provider", "Codex");
   expect(within(screen.getByRole("article")).queryByText(/≈/)).toBeNull();
+});
+
+test("receipt periods use the matching global scores without changing the board", async () => {
+  const draw = vi
+    .spyOn(receipt, "renderReceipt")
+    .mockResolvedValue(new File(["preview"], "receipt.png"));
+  const native = doomerboardPort();
+  native.read = vi.fn(async (_key, selection) => ({
+    ok: true as const,
+    value: {
+      contractVersion: 1,
+      status: "ready",
+      rows: [
+        {
+          displayName: "Ada",
+          touchGrassId: "TG-7K4P9D",
+          rank: selection.audience === "global" ? selection.windowDays : 2,
+          tokenScore: selection.windowDays * 1_000_000,
+        },
+      ],
+    },
+  }));
+  const stateDelivery = createSanitizedDesktopStateDelivery(
+    createBrowserSanitizedDesktopStateAdapter("current", () => new Date(), undefined, "synced"),
+  );
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <PanelScreen doomerboardPort={native} hasNativeRuntime stateDelivery={stateDelivery} />
+    </QueryClientProvider>,
+  );
+  try {
+    fireEvent.click(await screen.findByRole("button", { name: "Share my burn rate" }));
+    const dialogContainer = document.querySelector('[data-slot="panel-dialogs"]');
+    expect(screen.getByRole("dialog").parentElement).toBe(dialogContainer);
+    expect(document.querySelector('[data-slot="dialog-overlay"]')?.parentElement).toBe(
+      dialogContainer,
+    );
+    for (const days of [7, 30]) {
+      fireEvent.mouseDown(screen.getByRole("tab", { name: days + " days" }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      await screen.findByText(
+        `${days}M tokens in ${days} days, average burn rate 1M tokens per day, #${days} global`,
+        { exact: false },
+      );
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByRole("button", { name: "Select Leaderboard period" }).textContent).toBe(
+      "Today",
+    );
+  } finally {
+    draw.mockRestore();
+  }
 });

@@ -221,6 +221,7 @@ function projectProviderEnablement(
         ? presentation
         : {
             ...presentation,
+            disabled: true,
             quota: {
               availability: "unavailable",
               provider: presentation.provider,
@@ -383,7 +384,7 @@ export function createBrowserSanitizedDesktopStateAdapter(
   providerEnablement: ProviderEnablement = allProvidersEnabled,
   syncStatus: SyncStatus = "unavailable",
   accounts?: PreviewPanelAccounts,
-): SanitizedDesktopStatePort {
+): SanitizedDesktopStatePort & { initialSnapshot: SanitizedDesktopState | null } {
   const state = fixture(name, now(), syncStatus);
   const panel = name === "current" || name === "update" ? accounts : undefined;
   const snapshot = projectProviderEnablement(state, providerEnablement);
@@ -398,6 +399,7 @@ export function createBrowserSanitizedDesktopStateAdapter(
   }
 
   return {
+    initialSnapshot: name === "loading" ? null : readPanel(),
     readSnapshot: () =>
       name === "loading"
         ? new Promise<never>(() => undefined)

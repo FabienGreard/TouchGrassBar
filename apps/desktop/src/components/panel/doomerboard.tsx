@@ -16,11 +16,16 @@ import type {
   DoomerboardAudience,
   DoomerboardCurrentProfile,
   DoomerboardProvider,
-  DoomerboardRow,
+  DoomerboardRow as RankingRow,
 } from "@touchgrass/ui";
 
 import { useCopyText } from "@/components/use-copy-text";
 import { defaultDoomerboardQuery, type DoomerboardQuery } from "@/native-state/doomerboard-query";
+
+import { ShareReceipt } from "./share-receipt";
+import type { ReadReceiptScore } from "./usage-receipt";
+
+type DoomerboardRow = RankingRow & { observedTokens?: number };
 
 const emptyProviders: readonly DoomerboardProvider[] = [];
 
@@ -214,7 +219,10 @@ function Doomerboard({
   onRemoveFriend,
   onSelectionChange = () => undefined,
   onSelectionIntent = () => undefined,
+  portalContainer,
   providers = emptyProviders,
+  readReceiptScore,
+  scoreTime,
   rows,
   selection = defaultDoomerboardQuery,
   tokenmaxxerRows,
@@ -225,7 +233,10 @@ function Doomerboard({
   onRemoveFriend?: ((touchGrassId: string) => Promise<boolean>) | undefined;
   onSelectionChange?: ((selection: DoomerboardQuery) => void) | undefined;
   onSelectionIntent?: ((selection: DoomerboardQuery) => void) | undefined;
+  portalContainer?: HTMLElement | null | undefined;
   providers?: readonly DoomerboardProvider[] | undefined;
+  readReceiptScore?: ReadReceiptScore | undefined;
+  scoreTime?: number | undefined;
   rows?: readonly DoomerboardRow[] | undefined;
   selection?: DoomerboardQuery | undefined;
   tokenmaxxerRows?: readonly DoomerboardRow[] | undefined;
@@ -233,6 +244,10 @@ function Doomerboard({
   const currentProfileText = currentProfile ? currentProfile.touchGrassId.replace(/^#/, "") : "";
   const { copyStatus, copyText } = useCopyText(currentProfileText);
   const selectedRows = selection.audience === "global" ? rows : tokenmaxxerRows;
+  const ownRow =
+    !loading && selection.audience === "global" && currentProfileText
+      ? selectedRows?.find((row) => row.touchGrassId.replace(/^#/, "") === currentProfileText)
+      : undefined;
   const rowsEmpty = selectedRows !== undefined && selectedRows.length === 0;
   const period =
     selection.windowDays === 1 ? "today" : selection.windowDays === 7 ? "week" : "month";
@@ -302,6 +317,23 @@ function Doomerboard({
         period={period}
         provider={selection.scope}
         providers={providers}
+        shareAction={
+          currentProfile &&
+          ownRow?.observedTokens !== undefined && (
+            <ShareReceipt
+              key={currentProfileText}
+              portalContainer={portalContainer}
+              readReceiptScore={readReceiptScore}
+              rank={ownRow.rank}
+              displayName={currentProfile.displayName}
+              touchGrassId={currentProfile.touchGrassId}
+              scoreTime={scoreTime}
+              scope={selection.scope}
+              windowDays={selection.windowDays}
+              tokens={ownRow.observedTokens}
+            />
+          )
+        }
       />
       <div className="mt-3 h-[180px]" data-slot="doomerboard-viewport">
         {loading ? (
@@ -339,4 +371,4 @@ function Doomerboard({
 
 export { Doomerboard, TokenmaxxersEmpty };
 export type { DoomerboardCurrentProfile as CurrentProfile };
-export type { DoomerboardRow } from "@touchgrass/ui";
+export type { DoomerboardRow };

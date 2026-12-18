@@ -1,4 +1,14 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::quota_headroom::{OverallQuotaHeadroom, RevisionedOverallQuotaHeadroom};
+
+/// The "Show used quota" display setting. The webview owns the setting and
+/// sends it at startup and on each change.
+static SHOW_USED_QUOTA: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_show_used_quota(used: bool) {
+    SHOW_USED_QUOTA.store(used, Ordering::Relaxed);
+}
 
 const COMPACT_APP_BAR_MARK: &[u8] =
     include_bytes!("../../../../packages/ui/src/assets/brand/grass-glyph-white.png");
@@ -61,13 +71,23 @@ impl From<RevisionedOverallQuotaHeadroom> for MenuBarPresentation {
     fn from(value: RevisionedOverallQuotaHeadroom) -> Self {
         Self {
             revision: value.revision,
-            visible: MenuBarVisibleState::from_headroom(value.headroom),
+            visible: MenuBarVisibleState::from_headroom_as(
+                value.headroom,
+                SHOW_USED_QUOTA.load(Ordering::Relaxed),
+            ),
         }
     }
 }
 
 impl MenuBarVisibleState {
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn from_headroom(headroom: OverallQuotaHeadroom) -> Self {
+        Self::from_headroom_as(headroom, false)
+    }
+
+    /// With `used`, the meter and label show the used share instead of the
+    /// remaining share.
+    pub(crate) fn from_headroom_as(headroom: OverallQuotaHeadroom, used: bool) -> Self {
         let OverallQuotaHeadroom::Calculated {
             remaining_percent, ..
         } = headroom
@@ -75,9 +95,14 @@ impl MenuBarVisibleState {
             return Self::MarkOnly;
         };
         let remaining_percent = remaining_percent.clamp(0.0, 100.0);
+        let percent = if used {
+            100.0 - remaining_percent
+        } else {
+            remaining_percent
+        };
         Self::Meter {
-            fill_width: ((remaining_percent / 100.0) * f64::from(METER_WIDTH)).round() as u32,
-            rounded_percent: remaining_percent.round() as u8,
+            fill_width: ((percent / 100.0) * f64::from(METER_WIDTH)).round() as u32,
+            rounded_percent: percent.round() as u8,
         }
     }
 
@@ -388,6 +413,32 @@ mod tests {
                 "unavailable headroom must not draw a meter"
             );
         }
+    }
+
+    #[test]
+    fn used_display_shows_the_used_share() {
+        let headroom = calculated(
+            14.0,
+            HeadroomFreshness::Current,
+            HeadroomCompleteness::Complete,
+        );
+        let used = MenuBarVisibleState::from_headroom_as(headroom, true);
+        assert_eq!(used.label(), "TouchGrassBar — 86%");
+        assert_eq!(
+            used,
+            MenuBarVisibleState::Meter {
+                fill_width: (0.86 * f64::from(METER_WIDTH)).round() as u32,
+                rounded_percent: 86,
+            }
+        );
+        assert_eq!(
+            MenuBarVisibleState::from_headroom_as(headroom, false),
+            MenuBarVisibleState::from_headroom(headroom)
+        );
+        assert_eq!(
+            MenuBarVisibleState::from_headroom_as(OverallQuotaHeadroom::Unavailable, true),
+            MenuBarVisibleState::MarkOnly
+        );
     }
 
     #[test]

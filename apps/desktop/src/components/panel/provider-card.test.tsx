@@ -89,13 +89,22 @@ describe("provider card", () => {
     expect(markup).toContain('aria-busy="true"');
     expect(markup).not.toContain("animate-pulse");
     expect(markup).toContain("Refreshing Claude…");
+    expect(markup).toContain("Checking quota…");
   });
 
-  test("does not pulse an ordinary unavailable provider", () => {
+  test.each([
+    ["not-detected", "Not found on this Mac", null],
+    ["unavailable", "Could not check access to Claude", "Try refreshing."],
+    ["detected", "Quota unavailable", "Check your Claude sign-in, then refresh."],
+  ] as const)("explains missing quota when presence is %s", (presence, status, hint) => {
     const markup = renderToStaticMarkup(
-      <ProviderCard presentation={unavailableProvider("unavailable")} />,
+      <ProviderCard presentation={{ ...unavailableProvider("unavailable"), presence }} />,
     );
 
+    const [header, meter] = markup.split("</header>");
+    expect(header).toContain(status);
+    if (hint) expect(meter).toContain(hint);
+    expect(markup).not.toContain('data-slot="quota-progress"');
     expect(markup).not.toContain("aria-busy");
     expect(markup).not.toContain("animate-pulse");
     expect(markup).not.toContain("Refreshing Claude…");

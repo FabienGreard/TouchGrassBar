@@ -94,4 +94,5 @@ export {
   ProviderStatusIcon,
   RefreshIcon,
   SettingsIcon,
+  ShareIcon,
 } from "./icons";

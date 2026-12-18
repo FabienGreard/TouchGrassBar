@@ -1169,6 +1169,7 @@ mod tests {
                 ProviderPresentation {
                     provider: CodingProvider::Codex,
                     account: None,
+                    disabled: false,
                     display_name: "Codex".to_owned(),
                     presence: ProviderPresenceStatus::Detected,
                     quota: ProviderSnapshot::Unavailable {
@@ -1181,6 +1182,7 @@ mod tests {
                 ProviderPresentation {
                     provider: CodingProvider::Claude,
                     account: None,
+                    disabled: false,
                     display_name: "Claude".to_owned(),
                     presence: ProviderPresenceStatus::NotDetected,
                     quota: ProviderSnapshot::Unavailable {
