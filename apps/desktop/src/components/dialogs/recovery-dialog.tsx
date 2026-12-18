@@ -26,9 +26,11 @@ type MacPairing = {
   touchGrassId: string;
 };
 
+type PairingResult = boolean | "wallet-unavailable";
+
 type RecoveryDialogProps = {
   currentId?: string | undefined;
-  onConnect?: ((credentials: MacPairing) => boolean | Promise<boolean>) | undefined;
+  onConnect?: ((credentials: MacPairing) => PairingResult | Promise<PairingResult>) | undefined;
   onOpenChange: (open: boolean) => void;
   onRecover: (credentials: ProfileRecoveryCredentials) => boolean | Promise<boolean>;
   open: boolean;
@@ -46,14 +48,15 @@ function RecoveryDialog({
   const [touchGrassId, setTouchGrassId] = useState("");
   const [credential, setCredential] = useState("");
   const [useRecovery, setUseRecovery] = useState(false);
-  const [step, setStep] = useState<"enter" | "review" | "pairing" | "recovering" | "failed">(
-    "enter",
-  );
+  const [step, setStep] = useState<
+    "enter" | "review" | "pairing" | "recovering" | "failed" | "wallet-unavailable"
+  >("enter");
   const touchGrassIdInputId = useId();
   const credentialInputId = useId();
   const warningId = useId();
   const credentialInput = useRef<HTMLInputElement>(null);
   const opener = useRef<HTMLElement | null>(null);
+  const failed = step === "failed" || step === "wallet-unavailable";
   const submitting = step === "pairing" || step === "recovering";
   const reviewing = step === "review" || step === "recovering";
   const pairing = step === "pairing" || (!reviewing && !useRecovery && Boolean(onConnect));
@@ -61,8 +64,8 @@ function RecoveryDialog({
   const ready = Boolean(credential.trim()) && (!pairing || Boolean(normalizedId));
 
   useEffect(() => {
-    if (step === "failed") focusAndSelectRecoveryInput(credentialInput.current);
-  }, [step]);
+    if (failed) focusAndSelectRecoveryInput(credentialInput.current);
+  }, [failed]);
 
   function close() {
     setTouchGrassId("");
@@ -84,8 +87,8 @@ function RecoveryDialog({
         pairing && onConnect
           ? await onConnect({ pairingCode: credential.trim(), touchGrassId: normalizedId })
           : await onRecover({ recoveryKey: credential.trim(), touchGrassId: normalizedId });
-      if (recovered) close();
-      else setStep("failed");
+      if (recovered === true) close();
+      else setStep(recovered === "wallet-unavailable" ? recovered : "failed");
     } catch {
       setStep("failed");
     }
@@ -121,11 +124,11 @@ function RecoveryDialog({
       >
         <div className="relative px-8 text-center">
           <DialogTitle className="m-0 text-[14px] font-bold">
-            {pairing ? "Add this Mac" : "Recover your Profile"}
+            {pairing ? "Add this computer" : "Recover your Profile"}
           </DialogTitle>
           <DialogDescription className="mt-1 mb-0 text-[10px] leading-4 text-pearl-muted contrast-more:text-pearl-ink">
             {pairing
-              ? "Keep your other Macs connected to this Profile."
+              ? "Keep your other computers connected to this Profile."
               : reviewing
                 ? "Check what will change before you confirm."
                 : "If you forgot your TouchGrass ID, leave it blank."}
@@ -160,20 +163,20 @@ function RecoveryDialog({
             >
               {currentId && currentId !== normalizedId ? (
                 <p className="mt-0 mb-1 font-semibold">
-                  Save the key for {currentId} before you switch Profiles on this Mac.
+                  Save the key for {currentId} before you switch Profiles on this computer.
                 </p>
               ) : null}
               <p className="m-0">
-                All other Macs will sign out. They cannot send pending uploads. Usage can be partial
-                if some data never reached the server.
+                All other computers will sign out. They cannot send pending uploads. Usage can be
+                partial if some data never reached the server.
               </p>
               <p className="mt-1 mb-0">
                 You keep synced usage and My Tokenmaxxers. Connect Claude and Codex accounts on this
-                Mac.
+                computer.
               </p>
               <p className="mt-1 mb-0 font-semibold">
                 This replaces your key. Save the new Recovery Key from Settings → Profile on this
-                Mac.
+                computer.
               </p>
             </div>
           ) : (
@@ -184,7 +187,7 @@ function RecoveryDialog({
                 </label>
                 <Input
                   aria-describedby={
-                    step === "failed" ? `${credentialInputId}-error` : `${credentialInputId}-help`
+                    failed ? `${credentialInputId}-error` : `${credentialInputId}-help`
                   }
                   autoComplete="off"
                   autoFocus={credential.length > 0}
@@ -208,8 +211,8 @@ function RecoveryDialog({
                   id={`${credentialInputId}-help`}
                 >
                   {pairing
-                    ? "On a trusted Mac, open Settings → Profile and select Add a Mac. The code works once and expires in five minutes."
-                    : "On a trusted Mac, open Settings → Profile to view or replace the key. Without a trusted Mac or the current key, you cannot recover this Profile."}
+                    ? "On a trusted computer, open Settings → Profile and select Add a computer. The code works once and expires in five minutes."
+                    : "On a trusted computer, open Settings → Profile to view or replace the key. Without a trusted computer or the current key, you cannot recover this Profile."}
                 </p>
               </div>
               <div>
@@ -259,15 +262,17 @@ function RecoveryDialog({
                   {pairing ? "Use a Recovery Key" : "Use a pairing code"}
                 </Button>
               ) : null}
-              {step === "failed" ? (
+              {failed ? (
                 <p
                   className="m-0 font-semibold"
                   id={`${credentialInputId}-error`}
                   role={pairing ? "status" : "alert"}
                 >
-                  {pairing
-                    ? "Could not add this Mac. Check the ID and code. Pairing codes expire after five minutes."
-                    : "Could not connect this Mac. Check the key and ID, then try again."}
+                  {step === "wallet-unavailable"
+                    ? "Cannot access secure storage. Unlock your wallet and try again."
+                    : pairing
+                      ? "Could not add this computer. Check the ID and code. Pairing codes expire after five minutes."
+                      : "Could not connect this computer. Check the key and ID, then try again."}
                 </p>
               ) : null}
             </>
@@ -300,7 +305,7 @@ function RecoveryDialog({
               {submitting
                 ? "Connecting…"
                 : pairing
-                  ? "Add this Mac"
+                  ? "Add this computer"
                   : reviewing
                     ? "Recover Profile"
                     : "Continue"}

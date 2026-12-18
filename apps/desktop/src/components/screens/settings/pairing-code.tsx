@@ -92,7 +92,7 @@ export function PairingCode({
           }
           type="button"
         >
-          Add a Mac
+          Add a computer
         </Button>
       </DialogTrigger>
       <DialogContent
@@ -100,10 +100,10 @@ export function PairingCode({
         container={container}
         position={container ? "container" : "viewport"}
       >
-        <DialogTitle className="m-0 text-[15px] font-semibold">Add a Mac</DialogTitle>
+        <DialogTitle className="m-0 text-[15px] font-semibold">Add a computer</DialogTitle>
         <DialogDescription className="mt-1 mb-4 text-[12px] leading-[18px] text-sheet-muted">
-          On the new Mac, select “I have a Profile” during setup. Enter this ID and code within five
-          minutes. You can use the code once.
+          On the new computer, select “I have a Profile” during setup. Enter this ID and code within
+          five minutes. You can use the code once.
         </DialogDescription>
         <div className="mb-3 flex items-center justify-between text-[12px]">
           <span className="font-semibold">TouchGrass ID</span>

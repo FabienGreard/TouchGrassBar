@@ -4,6 +4,20 @@
 #[cfg(target_os = "macos")]
 use crate::lifecycle::LaunchAtLoginState;
 
+/// An XDG autostart entry records the executable path. A Nix store path stops
+/// working after an upgrade and garbage collection, so the Nix package leaves
+/// login startup to the system configuration.
+pub(crate) fn supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::current_exe().is_ok_and(|path| !path.starts_with("/nix/store"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+}
+
 /// Link the plugin's existing entry to the signed app. Keep this on every enable:
 /// the plugin replaces the plist and does not write AssociatedBundleIdentifiers.
 /// Apple documents this key under "Connect services to app names in System Settings".

@@ -52,7 +52,7 @@ export function usePreviewAccounts() {
           <DialogDescription className="mt-2 text-[11px] leading-5 text-sheet-muted">
             {choice.signIn
               ? `This preview adds a sample ${name} account. Your real account stays unchanged.`
-              : `This preview uses a sample ${name} folder. The Mac app opens a folder picker for your signed-in account.`}
+              : `This preview uses a sample ${name} folder. The desktop app opens a folder picker for your signed-in account.`}
           </DialogDescription>
           <div className="mt-4 flex justify-end gap-2">
             <Button type="button" variant="ghost" onClick={() => close(false)}>

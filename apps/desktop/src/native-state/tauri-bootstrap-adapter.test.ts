@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
 
+import { createBootstrapDelivery } from "@/native-state/bootstrap-delivery";
 import {
   createTauriBootstrapAdapter,
   type TauriBootstrapBindings,
@@ -67,4 +68,16 @@ describe("Tauri bootstrap adapter", () => {
       ok: false,
     });
   });
+});
+
+test("only a valid wallet failure reaches pairing as an unlock instruction", async () => {
+  const invoke = vi
+    .fn()
+    .mockResolvedValueOnce({ kind: "walletUnavailable" })
+    .mockResolvedValueOnce({ kind: "walletUnavailable", detail: "private" });
+  const delivery = createBootstrapDelivery(createTauriBootstrapAdapter({ invoke }));
+  const credentials = { pairingCode: "X".repeat(24), touchGrassId: "TG-234567" };
+  expect(await delivery.connectMac(credentials)).toBe("wallet-unavailable");
+  expect(await delivery.connectMac(credentials)).toBe(false);
+  expect(invoke).toHaveBeenCalledTimes(2);
 });

@@ -1,4 +1,7 @@
-#![cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#![cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 
 use std::{
     collections::BTreeMap,
@@ -53,7 +56,7 @@ fn keychain_configuration(development_service: Option<&'static str>) -> Keychain
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn build_keychain_configuration() -> KeychainConfiguration {
     keychain_configuration(option_env!("TOUCHGRASS_DEV_KEYCHAIN_SERVICE"))
 }
@@ -190,6 +193,7 @@ fn recovery_key_suffix(key: &Secret) -> String {
 enum ProfileErrorKind {
     AuthorityRejected,
     CommitRejected,
+    WalletUnavailable,
     Other,
 }
 
@@ -200,10 +204,18 @@ pub(crate) struct ProfileError {
 }
 
 impl ProfileError {
-    const fn message(message: &'static str) -> Self {
+    pub(crate) const fn message(message: &'static str) -> Self {
         Self {
             kind: ProfileErrorKind::Other,
             message,
+        }
+    }
+
+    pub(crate) fn pairing_failure(self) -> MacResult {
+        if self.kind == ProfileErrorKind::WalletUnavailable {
+            MacResult::WalletUnavailable
+        } else {
+            MacResult::Unavailable
         }
     }
 
@@ -319,6 +331,170 @@ impl SecretCustody for MacKeychain {
     }
 }
 
+/// Secret Service has no equivalent of the protected keychain, access groups or
+/// accessibility classes. Items stay in the default collection, which the
+/// session wallet locks and unlocks. A locked or unavailable collection is an
+/// error and never a missing secret. A service with no stored collection holds
+/// no secrets. The first write asks the wallet to create the default collection.
+#[cfg(target_os = "linux")]
+pub(crate) enum LinuxSecretService {
+    Interactive,
+    StatusOnly,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxSecretService {
+    const APPLICATION: &'static str = "app.touchgrass.bar";
+    const UNLOCK_PROMPT_SECONDS: u64 = 120;
+
+    fn connect() -> Result<dbus_secret_service::SecretService, dbus_secret_service::Error> {
+        dbus_secret_service::SecretService::connect_with_max_prompt_timeout(
+            dbus_secret_service::EncryptionType::Dh,
+            Self::UNLOCK_PROMPT_SECONDS,
+        )
+    }
+
+    /// GNOME Keyring always has a session collection. It is only in memory.
+    fn has_stored_collection(
+        service: &dbus_secret_service::SecretService,
+    ) -> Result<bool, dbus_secret_service::Error> {
+        let session = service
+            .get_collection_by_alias("session")
+            .ok()
+            .map(|collection| collection.path);
+        Ok(service
+            .get_all_collections()?
+            .iter()
+            .any(|collection| Some(&collection.path) != session.as_ref()))
+    }
+
+    // Check both the collection and each item at the time of access.
+    // The wallet can lock again between reads.
+    fn ensure_access(
+        &self,
+        locked: bool,
+        unlock: impl FnOnce() -> Result<(), dbus_secret_service::Error>,
+    ) -> Result<(), dbus_secret_service::Error> {
+        if !locked {
+            return Ok(());
+        }
+        match self {
+            Self::StatusOnly => Err(dbus_secret_service::Error::Locked),
+            Self::Interactive => unlock(),
+        }
+    }
+
+    fn unavailable(_: dbus_secret_service::Error) -> ProfileError {
+        ProfileError {
+            kind: ProfileErrorKind::WalletUnavailable,
+            message: "secure custody unavailable",
+        }
+    }
+
+    /// Returns `None` if the service has no stored collection and `create` is false.
+    fn with_collection<T>(
+        &self,
+        kind: SecretKind,
+        create: bool,
+        operation: impl FnOnce(
+            &dbus_secret_service::Collection<'_>,
+            std::collections::HashMap<&str, &str>,
+        ) -> Result<T, dbus_secret_service::Error>,
+    ) -> Result<Option<T>, ProfileError> {
+        use dbus_secret_service::Error;
+
+        if kind == SecretKind::ConvexJwt {
+            return Err(ProfileError::message(
+                "memory-only credential cannot be stored",
+            ));
+        }
+        let configuration = build_keychain_configuration();
+        let policy = keychain_policy(kind);
+        let attributes = std::collections::HashMap::from([
+            ("application", Self::APPLICATION),
+            ("service", configuration.service),
+            ("account", policy.account),
+        ]);
+        let unavailable = Self::unavailable;
+        let service = Self::connect().map_err(unavailable)?;
+        let collection = match service.get_default_collection() {
+            Err(Error::NoResult)
+                if !Self::has_stored_collection(&service).map_err(unavailable)? =>
+            {
+                if !create {
+                    return Ok(None);
+                }
+                service.create_collection("Default keyring", "default")
+            }
+            collection => collection,
+        }
+        .map_err(unavailable)?;
+        // A locked collection can hide its items from a search.
+        self.ensure_access(collection.is_locked().map_err(unavailable)?, || {
+            collection.unlock()
+        })
+        .map_err(unavailable)?;
+        operation(&collection, attributes)
+            .map(Some)
+            .map_err(unavailable)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SecretCustody for LinuxSecretService {
+    fn delete(&self, kind: SecretKind) -> Result<(), ProfileError> {
+        self.with_collection(kind, false, |collection, attributes| {
+            for item in collection.search_items(attributes)? {
+                item.delete()?;
+            }
+            Ok(())
+        })
+        .map(Option::unwrap_or_default)
+    }
+
+    fn read(&self, kind: SecretKind) -> Result<Option<Secret>, ProfileError> {
+        let value = self.with_collection(kind, false, |collection, attributes| match collection
+            .search_items(attributes)?
+            .first()
+        {
+            Some(item) => {
+                self.ensure_access(item.is_locked()?, || item.unlock())?;
+                item.get_secret().map(Some)
+            }
+            None => Ok(None),
+        })?;
+        value
+            .flatten()
+            .map(|bytes| {
+                String::from_utf8(bytes)
+                    .map(Secret::new)
+                    .map_err(|_| ProfileError::message("secure custody unavailable"))
+            })
+            .transpose()
+    }
+
+    fn write(&self, kind: SecretKind, value: &Secret) -> Result<(), ProfileError> {
+        let label = format!("TouchGrassBar {}", keychain_policy(kind).account);
+        self.with_collection(kind, true, |collection, attributes| {
+            collection
+                .create_item(
+                    &label,
+                    attributes,
+                    value.expose().as_bytes(),
+                    true,
+                    "text/plain",
+                )
+                .map(|_| ())
+        })?
+        .ok_or(ProfileError::message("secure custody unavailable"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use LinuxSecretService::Interactive as PlatformCustody;
+#[cfg(target_os = "macos")]
+pub(crate) use MacKeychain as PlatformCustody;
+
 fn visible_recovery_key(custody: &dyn SecretCustody) -> Result<Option<Secret>, ProfileError> {
     if custody.read(SecretKind::PendingMacRecoveryKey)?.is_some() {
         return Ok(None);
@@ -326,16 +502,20 @@ fn visible_recovery_key(custody: &dyn SecretCustody) -> Result<Option<Secret>, P
     custody.read(SecretKind::RecoveryKey)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn production_recovery_key_suffix(lifecycle: &DesktopLifecycle) -> Option<String> {
     lifecycle.ready_touch_grass_id()?;
-    visible_recovery_key(&MacKeychain)
+    #[cfg(target_os = "linux")]
+    let custody = LinuxSecretService::StatusOnly;
+    #[cfg(target_os = "macos")]
+    let custody = PlatformCustody;
+    visible_recovery_key(&custody)
         .ok()
         .flatten()
         .map(|key| recovery_key_suffix(&key))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn production_recovery_key_suffix(_lifecycle: &DesktopLifecycle) -> Option<String> {
     None
 }
@@ -475,10 +655,39 @@ enum KeyReplacement {
     },
 }
 
+/// The operating system of a connected computer. The server stores no computer
+/// name. Older apps and servers do not report a platform.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, serde::Serialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum ComputerPlatform {
+    Macos,
+    Linux,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl ComputerPlatform {
+    const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Macos
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TrustedMac {
     generation: u64,
+    #[serde(default)]
+    #[schemars(required)]
+    platform: ComputerPlatform,
     activated_at: u64,
     current: bool,
     has_current_key: bool,
@@ -491,6 +700,7 @@ impl MacCredential {
         serde_json::json!({
             "touchGrassId": self.touch_grass_id,
             "installationCredential": self.installation_credential.expose(),
+            "platform": ComputerPlatform::current(),
         })
     }
 }
@@ -699,6 +909,7 @@ pub(crate) enum MacOperation {
 )]
 pub(crate) enum MacResult {
     Connected,
+    WalletUnavailable,
     Unavailable,
     Pair {
         #[schemars(regex(
@@ -1221,6 +1432,8 @@ impl ProfileCoordinator {
     }
 
     /// Read credentials only if the verified Profile needs a new registration.
+    // Only the macOS diagnostics transport registers a reporter.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn diagnostic_registration_if_needed(
         &self,
         registered: Option<(&str, u64)>,
@@ -1484,11 +1697,11 @@ impl ProfileCoordinator {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn production_coordinator(lifecycle: DesktopLifecycle) -> ProfileCoordinator {
     ProfileCoordinator::new(
         lifecycle,
-        Arc::new(MacKeychain),
+        Arc::new(PlatformCustody),
         Arc::new(HttpProfileTransport::from_build_configuration()),
     )
 }
@@ -1526,7 +1739,7 @@ pub(crate) struct HttpProfileTransport {
 }
 
 impl HttpProfileTransport {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn from_build_configuration() -> Self {
         Self {
             auth_site_url: option_env!("CONVEX_SITE_URL").filter(|value| !value.is_empty()),
@@ -1711,6 +1924,7 @@ impl ProfileTransport for HttpProfileTransport {
                 "touchGrassId": touch_grass_id,
                 "installationCredential": installation_credential.expose(),
                 "pairingCode": pairing_code.expose(),
+                "platform": ComputerPlatform::current(),
             }),
         )?;
         if result.touch_grass_id != touch_grass_id
@@ -1833,7 +2047,7 @@ impl ProfileTransport for HttpProfileTransport {
 
         let mut payload = mac.payload();
         payload["recoveryKey"] = recovery_key.map_or("", Secret::expose).into();
-        let MacList { macs } = self.mac_request(MAC_LIST_PATH, payload)?;
+        let MacList { mut macs } = self.mac_request(MAC_LIST_PATH, payload)?;
         if macs.iter().filter(|mac| mac.current).count() != 1
             || macs.iter().any(|mac| {
                 mac.generation == 0
@@ -1846,6 +2060,11 @@ impl ProfileTransport for HttpProfileTransport {
             })
         {
             return Err(ProfileError::message("Mac list unavailable"));
+        }
+        // The server can return no platform or the value from before this request.
+        // This computer knows its own platform.
+        if let Some(mac) = macs.iter_mut().find(|mac| mac.current) {
+            mac.platform = ComputerPlatform::current();
         }
         Ok(macs)
     }
@@ -2307,6 +2526,7 @@ mod tests {
             let mut macs = vec![
                 TrustedMac {
                     generation: 1,
+                    platform: ComputerPlatform::Macos,
                     activated_at: ACTIVE_MAC_ACTIVATED_AT,
                     current: !paired,
                     last_synced_at: Some(ACTIVE_MAC_ACTIVATED_AT),
@@ -2315,6 +2535,7 @@ mod tests {
                 },
                 TrustedMac {
                     generation: 2,
+                    platform: ComputerPlatform::Linux,
                     activated_at: ACTIVE_MAC_ACTIVATED_AT + 1000,
                     current: paired,
                     has_current_key: paired && has_key,
@@ -2567,6 +2788,68 @@ mod tests {
             fixture.transport.touch_grass_id().to_owned(),
             fixture.coordinator,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settings_never_prompts_when_the_wallet_locks_between_reads() {
+        let status = LinuxSecretService::StatusOnly;
+        status
+            .ensure_access(false, || panic!("unexpected prompt"))
+            .unwrap();
+        let error = status
+            .ensure_access(true, || panic!("unexpected prompt"))
+            .unwrap_err();
+        assert!(matches!(error, dbus_secret_service::Error::Locked));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dismissing_the_wallet_prompt_returns_a_distinct_pairing_failure() {
+        let error = LinuxSecretService::Interactive
+            .ensure_access(true, || Err(dbus_secret_service::Error::Prompt))
+            .unwrap_err();
+        assert!(matches!(
+            LinuxSecretService::unavailable(error).pairing_failure(),
+            MacResult::WalletUnavailable
+        ));
+        assert!(matches!(
+            ProfileError::message(MAC_UNAVAILABLE).pairing_failure(),
+            MacResult::Unavailable
+        ));
+    }
+
+    /// Run this test on a private session bus with no stored collection.
+    #[test]
+    #[ignore = "needs a disposable Secret Service"]
+    #[cfg(target_os = "linux")]
+    fn secret_service_with_no_stored_collection_has_no_secrets() {
+        let custody = LinuxSecretService::Interactive;
+        let kind = SecretKind::InstallationCredential;
+        assert!(
+            visible_recovery_key(&LinuxSecretService::StatusOnly)
+                .unwrap()
+                .is_none()
+        );
+        assert!(custody.read(kind).unwrap().is_none());
+        custody.delete(kind).unwrap();
+    }
+
+    /// Run this test on a private session bus. It writes to the Secret Service.
+    #[test]
+    #[ignore = "needs a disposable Secret Service"]
+    #[cfg(target_os = "linux")]
+    fn secret_service_keeps_replaces_and_deletes_a_secret() {
+        let custody = LinuxSecretService::Interactive;
+        let kind = SecretKind::InstallationCredential;
+        assert!(custody.read(kind).unwrap().is_none());
+        custody.delete(kind).unwrap();
+        for value in ["first", "second"] {
+            custody.write(kind, &Secret::new(value.to_owned())).unwrap();
+            assert_eq!(custody.read(kind).unwrap().unwrap().expose(), value);
+        }
+        custody.delete(kind).unwrap();
+        assert!(custody.read(kind).unwrap().is_none());
     }
 
     #[test]
@@ -2839,6 +3122,62 @@ mod tests {
         assert_eq!(pair().unwrap().active_mac_generation, 3);
         assert_eq!(transport.mac_session(&mac).unwrap().expose(), "renewed");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn the_computer_list_accepts_missing_and_new_platforms() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            let length = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..length]);
+            assert!(request.contains(&format!(r#""platform":"{}""#, std::env::consts::OS)));
+            let mac = |generation: u64, current: bool, platform: &str| {
+                format!(
+                    r#"{{"generation":{generation},"activatedAt":10,"current":{current},"hasCurrentKey":false,"lastSyncedAt":null,"incomplete":false{platform}}}"#
+                )
+            };
+            let body = format!(
+                r#"{{"macs":[{},{},{},{}]}}"#,
+                mac(1, false, ""),
+                mac(2, true, ""),
+                mac(3, false, r#","platform":"linux""#),
+                mac(4, false, r#","platform":"new-system""#),
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let transport = HttpProfileTransport {
+            auth_site_url: Some(Box::leak(format!("http://{address}").into_boxed_str())),
+            convex_url: None,
+            client: crate::native_https_client(),
+        };
+        let mac = MacCredential {
+            touch_grass_id: "TG-234567".to_owned(),
+            installation_credential: Secret::new("A".repeat(52)),
+        };
+        let platforms = transport
+            .trusted_macs(&mac, None)
+            .unwrap()
+            .iter()
+            .map(|mac| mac.platform)
+            .collect::<Vec<_>>();
+        server.join().unwrap();
+        assert_eq!(
+            platforms,
+            [
+                ComputerPlatform::Unknown,
+                ComputerPlatform::current(),
+                ComputerPlatform::Linux,
+                ComputerPlatform::Unknown,
+            ]
+        );
     }
 
     #[test]

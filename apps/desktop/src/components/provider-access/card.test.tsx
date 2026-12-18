@@ -7,14 +7,14 @@ import type { CodingProviderAccessState } from "@/components/provider-access/pre
 const states = [
   {
     action: "Check again",
-    copy: "TouchGrassBar could not check Codex on this Mac. It will try again.",
+    copy: "TouchGrassBar could not check Codex on this computer. It will try again.",
     detail: null,
     label: "Unavailable",
     state: "unavailable",
   },
   {
     action: null,
-    copy: "Codex was detected on this Mac.",
+    copy: "Codex was detected on this computer.",
     detail: null,
     label: "Ready",
     state: "detected",

@@ -21,3 +21,7 @@ apps/desktop/src-tauri/.dev-instance/
 
 # Convex local state
 .convex/
+
+# Nix
+result
+result-*

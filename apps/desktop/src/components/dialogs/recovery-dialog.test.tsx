@@ -26,7 +26,7 @@ test("a saved key can recover the Profile without an ID after confirmation", asy
   reviewAccess();
   expect(onRecover).not.toHaveBeenCalled();
   expect(screen.getByRole("button", { name: "Back" })).toBe(document.activeElement);
-  expect(screen.getByText(/All other Macs will sign out/)).toBeDefined();
+  expect(screen.getByText(/All other computers will sign out/)).toBeDefined();
   fireEvent.click(screen.getByRole("button", { name: "Recover Profile" }));
 
   await waitFor(() => {
@@ -48,7 +48,7 @@ test("recovery requires explicit confirmation after the session and usage warnin
   reviewAccess();
   const confirm = screen.getByRole("button", { name: "Recover Profile" });
   const description = document.getElementById(confirm.getAttribute("aria-describedby") ?? "");
-  expect(description?.textContent).toContain("All other Macs will sign out");
+  expect(description?.textContent).toContain("All other computers will sign out");
   expect(description?.textContent).toContain("pending uploads");
   expect(description?.textContent).toContain("partial");
   expect(description?.textContent).toContain("new Recovery Key");
@@ -71,7 +71,7 @@ test("public information alone cannot start a request", () => {
   fireEvent.change(screen.getByLabelText(/TouchGrass ID/), { target: { value: "TG-234567" } });
   const proceed = screen.getByRole("button", { name: "Continue" });
   expect(proceed.hasAttribute("disabled")).toBe(true);
-  expect(screen.getByText(/Without a trusted Mac or the current key/)).toBeDefined();
+  expect(screen.getByText(/Without a trusted computer or the current key/)).toBeDefined();
   expect(onRecover).not.toHaveBeenCalled();
 });
 
@@ -149,18 +149,18 @@ test("a successful pairing never shows the recovery warning while onboarding clo
   );
   fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "TG-ABC234" } });
   fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: "X".repeat(24) } });
-  fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add this computer" }));
   await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
   // The refreshed native Profile is already ready while the window is still visible.
   rerender(<RecoveryDialog onOpenChange={onOpenChange} onRecover={onRecover} open />);
-  expect(screen.queryByText(/All other Macs will sign out/)).toBeNull();
-  expect(screen.getByRole("dialog", { name: "Add this Mac" })).toBeDefined();
+  expect(screen.queryByText(/All other computers will sign out/)).toBeNull();
+  expect(screen.getByRole("dialog", { name: "Add this computer" })).toBeDefined();
   finish?.(true);
   await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   expect(onRecover).not.toHaveBeenCalled();
 });
 
-test("onboarding adds a Mac with a pairing code and keeps recovery separate", async () => {
+test("onboarding adds a computer with a pairing code and keeps recovery separate", async () => {
   const onConnect = vi.fn().mockResolvedValue(false);
   const onRecover = vi.fn();
   render(
@@ -169,9 +169,9 @@ test("onboarding adds a Mac with a pairing code and keeps recovery separate", as
   fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "tg-abc234" } });
   fireEvent.change(screen.getByLabelText(/Pairing code/), { target: { value: "X".repeat(24) } });
   screen.getByLabelText("TouchGrass ID").focus();
-  fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add this computer" }));
   await waitFor(() =>
-    expect(screen.getByRole("status").textContent).toContain("Could not add this Mac"),
+    expect(screen.getByRole("status").textContent).toContain("Could not add this computer"),
   );
   expect(document.activeElement).toBe(screen.getByLabelText("Pairing code"));
   expect(document.activeElement?.getAttribute("aria-describedby")).toBe(
@@ -186,10 +186,27 @@ test("onboarding adds a Mac with a pairing code and keeps recovery separate", as
   expect((screen.getByLabelText(/Recovery Key/) as HTMLInputElement).value).toBe("");
   expect(screen.getByLabelText("Recovery Key")).toBe(document.activeElement);
   reviewAccess();
-  expect(screen.getByText(/All other Macs will sign out/)).toBeDefined();
+  expect(screen.getByText(/All other computers will sign out/)).toBeDefined();
   expect(onRecover).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Recover Profile" }));
   await waitFor(() =>
     expect(onRecover).toHaveBeenCalledWith({ recoveryKey: key, touchGrassId: "TG-ABC234" }),
   );
+});
+
+test("a wallet failure keeps pairing open for retry without blaming the code", async () => {
+  const onOpenChange = vi.fn();
+  const onConnect = vi.fn().mockResolvedValueOnce("wallet-unavailable").mockResolvedValueOnce(true);
+  render(
+    <RecoveryDialog onOpenChange={onOpenChange} onRecover={vi.fn()} onConnect={onConnect} open />,
+  );
+  fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "TG-ABC234" } });
+  fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: "X".repeat(24) } });
+  const submit = screen.getByRole("button", { name: "Add this computer" });
+  fireEvent.click(submit);
+  expect((await screen.findByRole("status")).textContent).toContain("Unlock your wallet");
+  expect(onOpenChange).not.toHaveBeenCalled();
+  fireEvent.click(submit);
+  await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  expect(onConnect.mock.calls[1]).toEqual(onConnect.mock.calls[0]);
 });

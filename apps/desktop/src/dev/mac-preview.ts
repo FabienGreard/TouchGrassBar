@@ -24,12 +24,14 @@ export function useMacPreview(
     return [
       {
         generation: 1,
+        platform: "macos",
         activatedAt: now - 7 * 86400000,
         lastSyncedAt: now - 60000,
         incomplete: false,
       },
       {
         generation: 2,
+        platform: "linux",
         activatedAt: now - 2 * 86400000,
         lastSyncedAt: now - 3600000,
         incomplete: true,
@@ -63,6 +65,7 @@ export function useMacPreview(
     if (surface !== "settings") onNewMac();
     const added = {
       generation: next,
+      platform: "macos" as const,
       activatedAt: Date.now(),
       lastSyncedAt: null,
       incomplete: true,

@@ -22,6 +22,7 @@ describe("Tauri Settings adapter", () => {
     const mac = {
       generation: 1,
       activatedAt: 12345678,
+      platform: "macos" as const,
       lastSyncedAt: null,
       incomplete: false,
       current: true,
@@ -40,6 +41,7 @@ describe("Tauri Settings adapter", () => {
     const mac = {
       generation: 1,
       activatedAt: 12345678,
+      platform: "macos" as const,
       lastSyncedAt: null,
       incomplete: false,
       current: true,

@@ -1,4 +1,7 @@
-#![cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#![cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -655,7 +658,7 @@ impl HttpDoomerboardTransport {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn from_build_configuration() -> Self {
         let runtime = tokio::runtime::Runtime::new().ok().map(Arc::new);
         Self::new(
@@ -1296,7 +1299,7 @@ fn valid_read_request_id(request_id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn production_runtime(
     coordinator: Arc<Mutex<ProfileCoordinator>>,
     online_gate: OnlineFeatureGate,
@@ -1505,16 +1508,16 @@ fn parse_selected_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[derive(Default)]
     struct CountingTransport {
         calls: AtomicUsize,
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     impl DoomerboardTransport for CountingTransport {
         fn remove(&self, _session: &Secret, _touch_grass_id: &str) -> Result<(), TransportError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
@@ -1541,13 +1544,13 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[derive(Default)]
     struct CountingTokenProvider {
         calls: AtomicUsize,
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     impl ConvexTokenProvider for CountingTokenProvider {
         fn fetch(
             &self,
@@ -1563,7 +1566,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[derive(Default)]
     struct CountingConnection {
         authentications: AtomicUsize,
@@ -1573,7 +1576,7 @@ mod tests {
         current_token: Mutex<Option<String>>,
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     impl DoomerboardConnection for CountingConnection {
         fn authenticate(
             &self,
@@ -1616,11 +1619,11 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[derive(Default)]
     struct SessionTokenProvider;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     impl ConvexTokenProvider for SessionTokenProvider {
         fn fetch(
             &self,
@@ -1640,13 +1643,13 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     struct CountingConnectionFactory {
         calls: AtomicUsize,
         connection: Arc<CountingConnection>,
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     impl DoomerboardConnectionFactory for CountingConnectionFactory {
         fn connect(
             &self,
@@ -1659,7 +1662,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn reuses_one_authenticated_convex_connection_for_the_same_session() {
         let token_provider = Arc::new(CountingTokenProvider::default());
         let connection = Arc::new(CountingConnection::default());
@@ -1693,7 +1696,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn later_read_recovers_after_the_cached_connection_request_deadline() {
         struct DeadlineConnection {
             calls: AtomicUsize,
@@ -1796,7 +1799,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn late_failed_read_does_not_discard_a_replacement_connection() {
         let connection = Arc::new(CountingConnection::default());
         let factory = Arc::new(CountingConnectionFactory {
@@ -1835,7 +1838,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn cancellation_authority_rejection_and_mutation_failures_keep_the_cached_connection() {
         let connection: Arc<dyn DoomerboardConnection> = Arc::new(CountingConnection::default());
         let canceled = DoomerboardReadCancellation::default();
@@ -1877,7 +1880,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn reauthenticates_the_reused_connection_when_the_session_changes() {
         let token_provider = Arc::new(CountingTokenProvider::default());
         let connection = Arc::new(CountingConnection::default());
@@ -1912,7 +1915,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn canceled_authentication_cannot_reuse_another_profiles_authority() {
         let connection = Arc::new(CountingConnection::default());
         let connection_factory = Arc::new(CountingConnectionFactory {
@@ -1958,7 +1961,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn refreshes_authentication_when_the_cached_jwt_reaches_its_margin() {
         let now = Arc::new(AtomicI64::new(1_000));
         let token_provider = Arc::new(CountingTokenProvider::default());
@@ -2279,7 +2282,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn read_registry_preserves_early_cancellation_and_ignores_late_cancellation() {
         let transport = Arc::new(CountingTransport::default());
         let runtime = DoomerboardRuntime::new(
@@ -2338,7 +2341,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn canceled_read_returns_while_profile_work_holds_the_coordinator() {
         use std::{sync::mpsc, thread};
 
@@ -2382,7 +2385,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn profile_bound_read_rejects_another_profile_before_transport() {
         let (profile_key, coordinator) = crate::profile::ready_test_coordinator();
         let other_profile_key = if profile_key == "TG-234567" {
@@ -2418,7 +2421,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn invalid_read_response_captures_only_fixed_selection_and_failure_fields() {
         use crate::diagnostics::{
             DoomerboardAudience, DoomerboardCode, DoomerboardContext, DoomerboardReason,
@@ -2473,7 +2476,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn token_http_failures_keep_request_response_and_deadline_categories() {
         use std::{
             io::{Read, Write},
@@ -2557,7 +2560,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn normal_read_cancellation_profile_change_and_pause_are_quiet() {
         let (profile_key, coordinator) = crate::profile::ready_test_coordinator();
         let transport = Arc::new(CountingTransport::default());
@@ -2617,7 +2620,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn recovered_auth_rejection_is_quiet_and_terminal_rejection_is_reported() {
         struct RejectingTransport {
             calls: AtomicUsize,
@@ -2682,7 +2685,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn failed_native_worker_is_reported_once_and_canceled_worker_is_quiet() {
         let (_, coordinator) = crate::profile::ready_test_coordinator();
         let runtime = DoomerboardRuntime::new(
@@ -2800,7 +2803,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn remove_is_bound_to_the_current_profile_and_online_gate() {
         let (profile_key, coordinator) = crate::profile::ready_test_coordinator();
         let friend = if profile_key == "TG-234567" {
@@ -2828,7 +2831,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn paused_online_gate_blocks_profile_and_transport_work() {
         let transport = Arc::new(CountingTransport::default());
         let runtime = DoomerboardRuntime::new(
@@ -2855,7 +2858,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn add_validates_the_public_id_and_respects_the_online_gate() {
         let transport = Arc::new(CountingTransport::default());
         let coordinator = Arc::new(Mutex::new(crate::profile::production_coordinator(

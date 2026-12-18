@@ -1,6 +1,6 @@
 # TouchGrassBar
 
-Check your Codex and Claude limits from your Mac menu bar, and see how your token usage stacks up on the Doomerboard.
+Check your Codex and Claude limits from your Mac menu bar or Linux system tray, and see how your token usage stacks up on the Doomerboard.
 
 TouchGrassBar is an open, playful consumer project. It is not an employee-monitoring or productivity product.
 
@@ -18,11 +18,47 @@ Requires an Apple silicon Mac running macOS 15 or later.
 
 [![Drag TouchGrassBar into the Applications folder to install it.](https://touchgrassbar.com/og.jpg)](https://github.com/FabienGreard/TouchGrassBar/releases/latest)
 
-## Use the same Profile on your Macs
+## Install on NixOS
 
-Open **Settings → Profile** and save your TouchGrass ID and Recovery Key in a password manager. Select **Connected Macs → Add a Mac**. On the new Mac, select **I have a Profile** during setup. Enter your TouchGrass ID and the pairing code within five minutes. Your Macs can now send usage to the same Doomerboard score.
+Linux support is in preview. The first supported configuration is x86-64 NixOS
+with KDE Plasma 6 on Wayland. The app keeps its secrets in the Secret Service,
+so a wallet such as KWallet or GNOME Keyring must run in your session.
 
-To disconnect a lost Mac, open **Settings → Profile → Connected Macs** on a trusted Mac and select **Forget Mac**. Save the replacement Recovery Key after you forget a Mac. See [Profile and recovery](docs/product.md#profile-and-recovery) if you lose the key or replace all your Macs.
+Run the app once:
+
+```sh
+nix run github:FabienGreard/TouchGrassBar
+```
+
+Or add the flake to your system configuration:
+
+```nix
+{
+  inputs.touchgrassbar.url = "github:FabienGreard/TouchGrassBar";
+
+  outputs = { nixpkgs, touchgrassbar, ... }: {
+    nixosConfigurations.my-computer = nixpkgs.lib.nixosSystem {
+      modules = [
+        ({ pkgs, ... }: {
+          environment.systemPackages = [
+            touchgrassbar.packages.${pkgs.stdenv.hostPlatform.system}.default
+          ];
+        })
+      ];
+    };
+  };
+}
+```
+
+Open the app from the application launcher. Then select **Open TouchGrassBar**
+in the tray menu. Nix updates the app, so the in-app updater is off. To start
+the app at login, add `touchgrassbar` to your desktop autostart settings.
+
+## Use the same Profile on your computers
+
+Open **Settings → Profile** and save your TouchGrass ID and Recovery Key in a password manager. Select **Connected computers → Add a computer**. On the new computer, select **I have a Profile** during setup. Enter your TouchGrass ID and the pairing code within five minutes. Your computers can now send usage to the same Doomerboard score.
+
+To disconnect a lost computer, open **Settings → Profile → Connected computers** on a trusted computer and select **Forget computer**. Save the replacement Recovery Key after you forget a computer. See [Profile and recovery](docs/product.md#profile-and-recovery) if you lose the key or replace all your computers.
 
 ## Contribute
 

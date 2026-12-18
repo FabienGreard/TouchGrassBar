@@ -19,7 +19,7 @@ describe("onboarding screen", () => {
     expect(markup).toContain("Settings → Profile");
     expect(markup).toContain("Save your TouchGrass ID and Recovery Key");
     expect(markup).toContain(
-      "If you lose the key and all trusted Macs, you cannot recover this Profile.",
+      "If you lose the key and all trusted computers, you cannot recover this Profile.",
     );
   });
 
@@ -119,7 +119,7 @@ describe("onboarding screen", () => {
     expect(finishMarkup).not.toContain("Recovery Key");
     expect(finishMarkup).not.toContain("Reveal key");
     expect(finishMarkup).not.toContain("Restore it");
-    expect(finishMarkup).not.toContain("Recover on this Mac");
+    expect(finishMarkup).not.toContain("Recover on this computer");
     expect(finishMarkup).not.toContain("TG-RK-");
     expect(pendingFinishMarkup).toMatch(/<button[^>]*>Retry Profile creation<\/button>/);
     expect(submittingFinishMarkup).toContain("Creating your Profile…");

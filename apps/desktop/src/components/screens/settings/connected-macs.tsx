@@ -22,6 +22,12 @@ type ProfileAccess = {
   replaceRecoveryKey: () => Promise<boolean>;
 };
 
+const PLATFORM_NAMES = { macos: "Mac", linux: "Linux", unknown: "Computer" } as const;
+
+function computerName({ generation, platform }: TrustedMac) {
+  return `${PLATFORM_NAMES[platform]} ${generation}`;
+}
+
 function formatMacTime(value: number) {
   return new Date(value).toLocaleString(undefined, {
     day: "numeric",
@@ -72,9 +78,9 @@ function ProfileAccessSettings({
   return (
     <>
       {profile && access ? (
-        <section aria-label="Connected Macs" className="grid gap-2.5">
+        <section aria-label="Connected computers" className="grid gap-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="m-0 text-[15px] font-semibold">Connected Macs</h2>
+            <h2 className="m-0 text-[15px] font-semibold">Connected computers</h2>
             <div className="flex items-center gap-2">
               <Button size="settings" type="button" variant="ghost" onClick={access.refreshMacs}>
                 Refresh list
@@ -93,8 +99,8 @@ function ProfileAccessSettings({
                 <li className="flex items-center justify-between gap-2 py-3.5" key={mac.generation}>
                   <span>
                     <strong className="mb-0.5 block text-[13px] font-medium">
-                      Mac {mac.generation}
-                      {mac.current ? " (This Mac)" : ""}
+                      {computerName(mac)}
+                      {mac.current ? " (This computer)" : ""}
                     </strong>
                     <small className="block text-[12px] leading-[18px] text-sheet-muted tabular-nums">
                       Connected {formatMacTime(mac.activatedAt)}
@@ -110,12 +116,12 @@ function ProfileAccessSettings({
                     <Button
                       size="settings"
                       className="-mr-3"
-                      aria-label={`Forget Mac ${mac.generation}`}
+                      aria-label={`Forget ${computerName(mac)}`}
                       onClick={(event) => confirm(event.currentTarget, mac)}
                       type="button"
                       variant="ghost"
                     >
-                      Forget Mac…
+                      Forget computer…
                     </Button>
                   ) : null}
                 </li>
@@ -124,8 +130,8 @@ function ProfileAccessSettings({
           ) : (
             <p className="m-0 text-[12px] text-sheet-muted">
               {access.macs === null
-                ? "Cannot check connected Macs. Check your connection and refresh the list."
-                : "Checking connected Macs…"}
+                ? "Cannot check connected computers. Check your connection and refresh the list."
+                : "Checking connected computers…"}
             </p>
           )}
         </section>
@@ -176,13 +182,13 @@ function ProfileAccessSettings({
           }}
         >
           <DialogTitle className="m-0 text-[15px] font-semibold">
-            {target && !replacing ? `Forget Mac ${target.generation}?` : "Replace Recovery Key?"}
+            {target && !replacing ? `Forget ${computerName(target)}?` : "Replace Recovery Key?"}
           </DialogTitle>
           <DialogDescription className="my-3 text-[12px] leading-[18px] text-pearl-muted contrast-more:text-pearl-ink">
-            {replacing
-              ? "All Macs stay connected. The old key will stop working."
-              : `Mac ${target?.generation} will lose access to the Profile and cannot send pending uploads. Usage can be partial. Other Macs stay connected.`}{" "}
-            Save the new Recovery Key on this Mac.
+            {target === null || replacing
+              ? "All computers stay connected. The old key will stop working."
+              : `${computerName(target)} will lose access to the Profile and cannot send pending uploads. Usage can be partial. Other computers stay connected.`}{" "}
+            Save the new Recovery Key on this computer.
           </DialogDescription>
           {status === "failed" ? (
             <p className="text-[12px]" role="alert">
@@ -196,7 +202,7 @@ function ProfileAccessSettings({
               </Button>
             </DialogClose>
             <Button size="settings" disabled={saving} onClick={() => void submit()} type="button">
-              {saving ? "Saving…" : replacing ? "Replace key" : "Forget Mac"}
+              {saving ? "Saving…" : replacing ? "Replace key" : "Forget computer"}
             </Button>
           </div>
         </DialogContent>

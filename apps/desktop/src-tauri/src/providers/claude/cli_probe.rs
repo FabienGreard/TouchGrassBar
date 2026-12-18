@@ -799,15 +799,19 @@ fn reset_bounds(section: &str) -> Option<(usize, usize)> {
 }
 
 /// Split a weekly reset into its date and clock halves, without case, so a
-/// relabelled screen still parses.
+/// relabelled screen still parses. Claude Code writes `Dec 25 at 7am` or
+/// `Dec 25, 7am`.
 fn split_reset_at(local_reset: &str) -> Option<(&str, &str)> {
-    const SEPARATOR: &str = "at";
+    const SEPARATORS: [&str; 2] = [",", "at"];
 
-    let index = local_reset.to_ascii_lowercase().find(SEPARATOR)?;
-    Some((
-        &local_reset[..index],
-        &local_reset[index + SEPARATOR.len()..],
-    ))
+    let lower = local_reset.to_ascii_lowercase();
+    SEPARATORS.iter().find_map(|separator| {
+        let index = lower.find(separator)?;
+        Some((
+            &local_reset[..index],
+            &local_reset[index + separator.len()..],
+        ))
+    })
 }
 
 fn parse_reset(reset: &str, observed_at: OffsetDateTime, horizon: ResetHorizon) -> Result<i64, ()> {
@@ -1250,6 +1254,30 @@ Resets 6:50pm (Not/AZone)"[..],
     }
 
     #[test]
+    fn cli_usage_reads_a_weekly_only_plan_with_a_comma_before_the_clock() {
+        // Claude Code 2.1.352 shows no session window on this plan.
+        for (clock, resets_at) in [
+            ("7am", "2026-08-12T05:00:00Z"),
+            ("6:59am", "2026-08-12T04:59:00Z"),
+        ] {
+            let output = format!(
+                "Current week (all models)\r\n0% used\r\nResets Aug 12, {clock} (Europe/Paris)\r\n\
+                 Current week (Fable)\r\n3% used\r\nResets Aug 12, {clock} (Europe/Paris)\r\n"
+            );
+            let observation = parse_usage_output(output.as_bytes(), test_time()).unwrap();
+            assert!(observation.five_hour.is_none());
+            let weekly = observation.seven_day.unwrap();
+            assert_eq!(weekly.used_percentage, 0.0);
+            assert_eq!(
+                weekly.resets_at,
+                OffsetDateTime::parse(resets_at, &Rfc3339)
+                    .unwrap()
+                    .unix_timestamp()
+            );
+        }
+    }
+
+    #[test]
     fn cli_usage_keeps_the_latest_all_model_window_across_a_redraw() {
         // The marker selects the supported window; between two windows carrying
         // it, the later rendering is the current one.
@@ -1642,7 +1670,7 @@ while :; do sleep 1; done
 
         assert!(matches!(result, Err(ProbeFailure::Cancelled)));
         assert!(
-            !Command::new("/bin/kill")
+            !Command::new("kill")
                 .args(["-0", &pid.to_string()])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

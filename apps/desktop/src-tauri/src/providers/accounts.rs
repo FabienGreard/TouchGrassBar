@@ -403,6 +403,18 @@ fn read_summaries(
         .map_err(|_| ())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn folder_prompt(provider: CodingProvider) -> &'static str {
+    match provider {
+        CodingProvider::Codex => {
+            "Select the CODEX_HOME folder for the other signed-in Codex account."
+        }
+        CodingProvider::Claude => {
+            "Select the CLAUDE_CONFIG_DIR folder for the other signed-in Claude account."
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn choose_folder(provider: CodingProvider) -> Result<Option<PathBuf>, ()> {
     use objc2::MainThreadMarker;
@@ -414,14 +426,7 @@ pub(crate) fn choose_folder(provider: CodingProvider) -> Result<Option<PathBuf>,
     panel.setCanCreateDirectories(false);
     panel.setShowsHiddenFiles(true);
     panel.setPrompt(Some(&NSString::from_str("Connect")));
-    panel.setMessage(Some(&NSString::from_str(match provider {
-        CodingProvider::Codex => {
-            "Select the CODEX_HOME folder for the other signed-in Codex account."
-        }
-        CodingProvider::Claude => {
-            "Select the CLAUDE_CONFIG_DIR folder for the other signed-in Claude account."
-        }
-    })));
+    panel.setMessage(Some(&NSString::from_str(folder_prompt(provider))));
     let response = panel.runModal();
     if response == NSModalResponseOK {
         panel
@@ -436,7 +441,31 @@ pub(crate) fn choose_folder(provider: CodingProvider) -> Result<Option<PathBuf>,
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Runs on the GTK main thread. KDE and GNOME show their own dialog through the
+/// XDG desktop portal.
+#[cfg(target_os = "linux")]
+pub(crate) fn choose_folder(provider: CodingProvider) -> Result<Option<PathBuf>, ()> {
+    use gtk::prelude::{FileChooserExt, NativeDialogExt};
+    let dialog = gtk::FileChooserNative::new(
+        Some(folder_prompt(provider)),
+        None::<&gtk::Window>,
+        gtk::FileChooserAction::SelectFolder,
+        Some("Connect"),
+        None,
+    );
+    dialog.set_create_folders(false);
+    dialog.set_show_hidden(true);
+    let response = dialog.run();
+    let folder = dialog.filename();
+    dialog.destroy();
+    match response {
+        gtk::ResponseType::Accept => folder.map(Some).ok_or(()),
+        gtk::ResponseType::Cancel | gtk::ResponseType::DeleteEvent => Ok(None),
+        _ => Err(()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn choose_folder(_: CodingProvider) -> Result<Option<PathBuf>, ()> {
     Err(())
 }

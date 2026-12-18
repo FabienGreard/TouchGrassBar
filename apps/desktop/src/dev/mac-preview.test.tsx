@@ -28,16 +28,16 @@ async function pairMac(code: string) {
   fireEvent.click(screen.getByRole("button", { name: "I have a Profile" }));
   fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: code } });
   fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "TG-7K4P9D" } });
-  fireEvent.click(screen.getByRole("button", { name: "Add this Mac" }));
-  await screen.findByText("Mac 3 (This Mac)");
+  fireEvent.click(screen.getByRole("button", { name: "Add this computer" }));
+  await screen.findByText("Mac 3 (This computer)");
 }
 
-test("the desktop viewer pairs a Mac and can forget it without using native credentials", async () => {
+test("the desktop viewer pairs a computer and can forget it without using native credentials", async () => {
   openPreview();
   expect(screen.getByRole("complementary", { name: "Development preview" })).toBeDefined();
-  const opener = screen.getByRole("button", { name: "Add a Mac" });
+  const opener = screen.getByRole("button", { name: "Add a computer" });
   fireEvent.click(opener);
-  const popup = within(await screen.findByRole("dialog", { name: "Add a Mac" }));
+  const popup = within(await screen.findByRole("dialog", { name: "Add a computer" }));
   const first = (await popup.findByLabelText<HTMLInputElement>("Pairing code")).value;
   fireEvent.click(popup.getByRole("button", { name: "New code" }));
   const code = (await popup.findByLabelText<HTMLInputElement>("Pairing code")).value;
@@ -46,16 +46,16 @@ test("the desktop viewer pairs a Mac and can forget it without using native cred
   fireEvent.click(popup.getByRole("button", { name: "Done" }));
   await waitFor(() => expect(document.activeElement).toBe(opener));
   expect(screen.queryByLabelText("Pairing code")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Open second Mac" }));
+  fireEvent.click(screen.getByRole("button", { name: "Open second computer" }));
   expect(screen.queryByText(code)).toBeNull();
   await pairMac(code);
   fireEvent.click(screen.getByRole("button", { name: "Forget Mac 1" }));
-  fireEvent.click(screen.getByRole("button", { name: "Forget Mac" }));
+  fireEvent.click(screen.getByRole("button", { name: "Forget computer" }));
   await waitFor(() => expect(screen.queryByRole("button", { name: "Forget Mac 1" })).toBeNull());
-  expect(screen.getByText("Mac 2")).toBeDefined();
+  expect(screen.getByText("Linux 2")).toBeDefined();
 });
 
-test("the desktop viewer warns before key-only recovery and shows the new key on the remaining Mac", async () => {
+test("the desktop viewer warns before key-only recovery and shows the new key on the remaining computer", async () => {
   openPreview();
   fireEvent.click(screen.getByRole("button", { name: "Enter Recovery Key…" }));
   const dialog = within(screen.getByRole("dialog"));
@@ -63,19 +63,19 @@ test("the desktop viewer warns before key-only recovery and shows the new key on
   fireEvent.click(dialog.getByRole("button", { name: "Continue" }));
   expect(dialog.getByText(/Save the key for TG-7K4P9D/)).toBeDefined();
   fireEvent.click(dialog.getByRole("button", { name: "Recover Profile" }));
-  await screen.findByText("Mac 3 (This Mac)");
-  expect(screen.queryByRole("button", { name: /Forget Mac/ })).toBeNull();
+  await screen.findByText("Mac 3 (This computer)");
+  expect(screen.queryByRole("button", { name: /^Forget Mac/ })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "View Recovery Key" }));
   expect(screen.getByLabelText<HTMLTextAreaElement>("Recovery Key").value).toBe("demo-2");
 });
 
-test("the viewer can open the second Mac from either screen without losing the code", async () => {
+test("the viewer can open the second computer from either screen without losing the code", async () => {
   openPreview("/?window=onboarding&onboardingStep=providers");
   fireEvent.click(screen.getByRole("button", { name: "Back to Settings" }));
-  fireEvent.click(screen.getByRole("button", { name: "Open second Mac" }));
+  fireEvent.click(screen.getByRole("button", { name: "Open second computer" }));
   expect(screen.getByRole("button", { name: "I have a Profile" })).toBeDefined();
   fireEvent.click(screen.getByRole("button", { name: "Back to Settings" }));
-  fireEvent.click(screen.getByRole("button", { name: "Add a Mac" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add a computer" }));
   const code = (await screen.findByLabelText<HTMLInputElement>("Pairing code")).value;
   fireEvent.keyDown(document, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -84,20 +84,20 @@ test("the viewer can open the second Mac from either screen without losing the c
   await pairMac(code);
 });
 
-test("the viewer keeps local provider changes on the original Mac", async () => {
+test("the viewer keeps local provider changes on the original computer", async () => {
   openPreview();
   openAccounts();
   fireEvent.click(await screen.findByRole("button", { name: "Disconnect Codex account 1" }));
   await screen.findByRole("button", { name: "Reconnect Codex account 1" });
   fireEvent.click(screen.getByRole("button", { name: "Profile" }));
-  fireEvent.click(screen.getByRole("button", { name: "Open second Mac" }));
+  fireEvent.click(screen.getByRole("button", { name: "Open second computer" }));
   fireEvent.click(screen.getByRole("button", { name: "I have a Profile" }));
   fireEvent.click(screen.getByRole("button", { name: "Use a Recovery Key" }));
   const dialog = within(screen.getByRole("dialog"));
   fireEvent.change(dialog.getByLabelText("Recovery Key"), { target: { value: "demo-1" } });
   fireEvent.click(dialog.getByRole("button", { name: "Continue" }));
   fireEvent.click(dialog.getByRole("button", { name: "Recover Profile" }));
-  await screen.findByText("Mac 3 (This Mac)");
+  await screen.findByText("Mac 3 (This computer)");
   openAccounts();
   await screen.findByRole("button", { name: "Disconnect Codex account 1" });
 });

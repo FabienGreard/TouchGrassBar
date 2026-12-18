@@ -48,6 +48,13 @@ unicode-normalization = "=0.1.25"
 zeroize = "1"
 zstd = { version = "0.13.3", default-features = false }
 
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service = { version = "=4.1.0", features = ["crypto-rust"] }
+gtk = "=0.19.0"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "=0.6.4", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "=0.3.2", features = [

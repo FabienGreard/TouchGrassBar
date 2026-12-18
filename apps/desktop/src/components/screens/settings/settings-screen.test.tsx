@@ -100,7 +100,7 @@ describe("settings screen", () => {
     expect(markup).toMatch(/<h2[^>]*>Recovery<\/h2>/);
     expect(markup).toContain("Save your TouchGrass ID and Recovery Key");
     expect(markup).toContain("Recovery Key unavailable");
-    expect(markup).not.toContain("Stored in this Mac’s Keychain.");
+    expect(markup).not.toContain("Stored in the secure storage of this computer.");
     expect(markup).not.toContain("local macOS Keychain");
     expect(markup).not.toContain('type="password"');
     expect(markup).not.toContain('data-slot="masked-recovery-key"');
@@ -108,11 +108,11 @@ describe("settings screen", () => {
     expect(markup).toMatch(
       /<button[^>]*data-variant="primary"[^>]*disabled=""[^>]*>Enter Recovery Key…<\/button>/,
     );
-    expect(markup).not.toContain("Recover on this Mac");
+    expect(markup).not.toContain("Recover on this computer");
     expect(markup).not.toContain("TG-RK-");
     expect(developmentMarkup).toMatch(/<button[^>]*>Enter Recovery Key…<\/button>/);
     expect(developmentMarkup).not.toContain('type="password"');
-    expect(readyMarkup).toContain("Stored in this Mac’s Keychain.");
+    expect(readyMarkup).toContain("Stored in the secure storage of this computer.");
     expect(readyMarkup).toContain('aria-label="Copy TouchGrass ID TG-234567"');
     expect(readyMarkup).toContain('data-copy-status="idle"');
     expect(readyMarkup).toContain('data-copy-feedback="idle"');

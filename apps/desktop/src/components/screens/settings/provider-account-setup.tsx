@@ -28,7 +28,7 @@ function failureMessage(
   tool: string,
 ) {
   if (result === "busy") return "Finish or cancel the other sign-in first.";
-  if (result === "missingCli") return `Install ${tool} on this Mac, then try again.`;
+  if (result === "missingCli") return `Install ${tool} on this computer, then try again.`;
   if (result === "timedOut") return "Sign-in timed out. Start again to open a new sign-in page.";
   if (step === "folder") return `Choose a signed-in ${tool} folder that is not already connected.`;
   return `Could not verify sign-in with ${tool}. Try again or connect an existing profile.`;

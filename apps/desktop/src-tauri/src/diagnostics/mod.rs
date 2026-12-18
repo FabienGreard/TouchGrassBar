@@ -109,6 +109,7 @@ fn initialize_inner(directory: Option<&Path>, app_version: &str) -> Result<(), D
             _ => Architecture::Unknown,
         },
     };
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut queue = Queue::open(directory, app, now());
     #[cfg(target_os = "macos")]
     let suspended = transport::initialize_binding(&mut queue).unwrap_or(false);
