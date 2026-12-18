@@ -160,6 +160,8 @@ All JavaScript and TypeScript dependency management and scripts run through Bun.
 
 Read [CONTEXT.md](./CONTEXT.md), [the product definition](./docs/product.md), and [the architecture](./docs/architecture.md) before changing domain behavior.
 
+Use `bun run audit:usage` to compare local token counts and API price estimates with ccusage and Tokscale. See the [usage audit guide](./docs/usage-audit.md) for privacy, scope, and tests with synthetic data.
+
 ## License
 
 TouchGrassBar is available under the [MIT License](./LICENSE). Copyright (c) 2026 Fabien Greard.

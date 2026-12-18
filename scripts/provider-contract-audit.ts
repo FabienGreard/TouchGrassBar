@@ -1278,12 +1278,20 @@ function openAiRates(
 }
 
 function openAiContextThreshold(source: string): number {
-  const match =
-    /^Short context: ≤([1-9]\d*)K input tokens\. Long context: >\1K input tokens\.$/mu.exec(
-      normalizedMarkdownSource(source),
-    );
-  const threshold = Number(match?.[1]) * 1_000;
-  if (!Number.isSafeInteger(threshold)) {
+  const thresholds = new Set<number>();
+  for (const line of normalizedMarkdownSource(source).split("\n")) {
+    const text = plainMarkdown(line);
+    const legacy =
+      /^Short context: ≤([1-9]\d*)K input tokens\. Long context: >\1K input tokens\.$/u.exec(text);
+    if (legacy) thresholds.add(Number(legacy[1]) * 1_000);
+    const current =
+      /^For models and service tiers with Long rates, use Short for requests with up to ([1-9]\d{0,2}(?:,\d{3})+) input tokens, including cached input\. Above \1 input tokens, Long rates apply to all input and output tokens in that request\.$/u.exec(
+        text,
+      );
+    if (current) thresholds.add(Number(current[1]!.replaceAll(",", "")));
+  }
+  const [threshold] = thresholds;
+  if (thresholds.size !== 1 || threshold === undefined || !Number.isSafeInteger(threshold)) {
     throw new SourceShapeError("The OpenAI long-context pricing threshold changed.");
   }
   return threshold;
