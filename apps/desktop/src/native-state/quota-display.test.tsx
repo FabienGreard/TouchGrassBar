@@ -4,6 +4,9 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { readQuotaDisplay, setQuotaDisplay, useQuotaDisplay } from "./quota-display";
 
+const invoke = vi.hoisted(() => vi.fn(() => Promise.resolve()));
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+
 // Node's own localStorage hides the happy-dom one, so give each test a fresh store.
 beforeEach(() => {
   const values = new Map<string, string>();
@@ -16,6 +19,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  invoke.mockClear();
+  Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
 });
 
 function Probe() {
@@ -43,4 +48,15 @@ test("follows a change made in another window", () => {
     window.dispatchEvent(new StorageEvent("storage", { key: "touchgrass.quota-display" }));
   });
   expect(screen.getByText("used")).toBeTruthy();
+});
+
+test("tells the menu bar about a change in the native app", () => {
+  setQuotaDisplay("used");
+  expect(invoke).not.toHaveBeenCalled();
+
+  Object.assign(window, { __TAURI_INTERNALS__: {} });
+  setQuotaDisplay("used");
+  expect(invoke).toHaveBeenCalledWith("set_menu_bar_quota_display", { used: true });
+  setQuotaDisplay("remaining");
+  expect(invoke).toHaveBeenLastCalledWith("set_menu_bar_quota_display", { used: false });
 });

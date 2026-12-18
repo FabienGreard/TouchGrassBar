@@ -1543,6 +1543,32 @@ fn set_provider_enabled(
 }
 
 #[tauri::command]
+fn set_menu_bar_quota_display(
+    window: WebviewWindow,
+    app: AppHandle,
+    core: State<'_, NativeCore>,
+    used: bool,
+) -> Result<(), String> {
+    require_panel_or_settings(&window)?;
+    menu_bar::set_show_used_quota(used);
+    #[cfg(debug_assertions)]
+    if app
+        .try_state::<menu_bar::PhysicalMenuBarFixture>()
+        .is_some()
+    {
+        return Ok(());
+    }
+    // Redraw now. A later revision notice can redraw the same state again,
+    // which is harmless.
+    let headroom = core.menu_bar_headroom().map_err(str::to_owned)?;
+    if let Some(tray) = app.tray_by_id("touchgrassbar") {
+        apply_to_tray(&tray, &MenuBarPresentation::from(headroom).visible)
+            .map_err(str::to_owned)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn select_settings_section(
     window: WebviewWindow,
     lifecycle: State<'_, DesktopLifecycle>,
@@ -1752,6 +1778,7 @@ pub fn run() {
             provider_setup::rename_provider_account,
             provider_setup::copy_provider_launch_command,
             set_provider_account_connected,
+            set_menu_bar_quota_display,
             set_provider_enabled,
             update_profile_display_name,
             take_panel_add_tokenmaxxer_request
