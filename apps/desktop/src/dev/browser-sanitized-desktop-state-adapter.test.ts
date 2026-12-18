@@ -78,6 +78,7 @@ describe("browser sanitized desktop state fixtures", () => {
       createBrowserSanitizedDesktopStateAdapter("current", fixedNow, {
         claude: false,
         codex: true,
+        kiro: true,
       }),
     );
     const unsubscribe = delivery.subscribe(() => undefined);
@@ -85,7 +86,7 @@ describe("browser sanitized desktop state fixtures", () => {
     await waitForRevision(delivery, "2");
 
     const snapshot = delivery.getSnapshot().snapshot;
-    expect(snapshot?.providers).toHaveLength(2);
+    expect(snapshot?.providers).toHaveLength(3);
     expect(snapshot?.providers[1]).toMatchObject({
       provider: "claude",
       quota: { availability: "unavailable", quotaLanes: [] },
@@ -106,12 +107,14 @@ describe("browser sanitized desktop state fixtures", () => {
       createBrowserSanitizedDesktopStateAdapter("current", fixedNow, {
         claude: true,
         codex: true,
+        kiro: true,
       }),
     );
     const claudeDelivery = createSanitizedDesktopStateDelivery(
       createBrowserSanitizedDesktopStateAdapter("current", fixedNow, {
         claude: true,
         codex: false,
+        kiro: true,
       }),
     );
     const stopBoth = bothDelivery.subscribe(() => undefined);

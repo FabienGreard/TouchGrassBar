@@ -1162,7 +1162,9 @@ fn current_utc_daily_aggregates_with_corrections(
         if !seen.insert(presentation.provider) {
             return Err(UsageSyncError::INVALID_VALUE);
         }
-        if !enabled_providers.contains(&presentation.provider) {
+        if !presentation.provider.tracks_tokens()
+            || !enabled_providers.contains(&presentation.provider)
+        {
             continue;
         }
         let Some(mut aggregate) = aggregate_from_total(
@@ -1752,6 +1754,7 @@ pub(crate) fn queue_usage_for_commit(
     let all_providers = PROVIDER_REGISTRY
         .iter()
         .map(|descriptor| descriptor.provider)
+        .filter(|provider| provider.tracks_tokens())
         .collect::<BTreeSet<_>>();
     let current_providers = if profile_backfill_is_pending {
         &all_providers
@@ -3999,7 +4002,8 @@ fn validate_enabled_providers(enabled_providers: &[CodingProvider]) -> Result<()
     }
     let mut providers = BTreeSet::new();
     for provider in enabled_providers {
-        if !providers.insert(*provider) {
+        // The backend knows only token providers.
+        if !provider.tracks_tokens() || !providers.insert(*provider) {
             return Err(UsageSyncError::INVALID_VALUE);
         }
     }
@@ -4396,6 +4400,9 @@ fn provider_database_value(provider: CodingProvider) -> &'static str {
     match provider {
         CodingProvider::Codex => "codex",
         CodingProvider::Claude => "claude",
+        // Kiro never reaches usage sync: its usage has no tokens. The
+        // usage_sync tables reject this value, so a mistake fails closed.
+        CodingProvider::Kiro => "kiro",
     }
 }
 
@@ -4589,6 +4596,7 @@ mod tests {
             evidence_basis: match provider {
                 CodingProvider::Codex => SyncEvidenceBasis::ProviderReported,
                 CodingProvider::Claude => SyncEvidenceBasis::LocallyDerived,
+                CodingProvider::Kiro => unreachable!("Kiro has no token usage"),
             },
             coverage: SyncCoverage::Complete,
             observed_at: DAY_START_MILLIS + observed_offset_millis,
@@ -5042,6 +5050,7 @@ mod tests {
                         match provider {
                             CodingProvider::Codex => UsageEvidenceBasis::ProviderReported,
                             CodingProvider::Claude => UsageEvidenceBasis::LocallyDerived,
+                            CodingProvider::Kiro => unreachable!("Kiro has no token usage"),
                         },
                         100 + u64::try_from(offset).unwrap(),
                         NOW,
@@ -6893,6 +6902,7 @@ mod tests {
                 Some(match snapshot.provider {
                     CodingProvider::Codex => CorrectionReason::ProviderReplacement,
                     CodingProvider::Claude => CorrectionReason::ParserCorrection,
+                    CodingProvider::Kiro => unreachable!("Kiro has no token usage"),
                 })
             );
             let stored_pair = connection
@@ -8074,6 +8084,7 @@ mod tests {
                     match snapshot.provider {
                         CodingProvider::Codex => AcknowledgementOutcome::Committed,
                         CodingProvider::Claude => AcknowledgementOutcome::Idempotent,
+                        CodingProvider::Kiro => unreachable!("Kiro has no token usage"),
                     },
                     4,
                 )

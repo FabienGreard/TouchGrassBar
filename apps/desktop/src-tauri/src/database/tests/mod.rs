@@ -179,7 +179,7 @@ fn prepares_one_complete_versioned_database() {
             ("claude-usage-index".to_owned(), 9),
             ("codex-usage-index".to_owned(), 13),
             ("database-coordinator".to_owned(), 1),
-            ("desktop-lifecycle".to_owned(), 7),
+            ("desktop-lifecycle".to_owned(), 8),
             ("sanitized-desktop-state".to_owned(), 7),
             ("update-state".to_owned(), 3),
         ]
@@ -805,7 +805,7 @@ fn rejects_unknown_legacy_definitions_before_backup_or_write() {
             "ALTER TABLE provider_settings RENAME TO provider_settings_old;
              CREATE TABLE provider_settings (
                provider TEXT PRIMARY KEY CHECK (
-                 provider IN ('codex', 'claude', 'future')
+                 provider IN ('codex', 'claude', 'kiro', 'future')
                ),
                enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
              );
@@ -841,7 +841,7 @@ fn rejects_unknown_legacy_definitions_before_backup_or_write() {
             "default",
             "ALTER TABLE provider_settings RENAME TO provider_settings_old;
              CREATE TABLE provider_settings (
-               provider TEXT PRIMARY KEY CHECK (provider IN ('codex', 'claude')),
+               provider TEXT PRIMARY KEY CHECK (provider IN ('codex', 'claude', 'kiro')),
                enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))
              );
              INSERT INTO provider_settings(provider, enabled)

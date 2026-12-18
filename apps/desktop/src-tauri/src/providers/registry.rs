@@ -17,6 +17,22 @@ use serde::{Deserialize, Serialize};
 pub enum CodingProvider {
     Codex,
     Claude,
+    Kiro,
+}
+
+impl CodingProvider {
+    /// Whether the provider reports token counts. Kiro reports only credits, so
+    /// it stays out of Observed Usage, Token Score, the Doomerboard, and usage
+    /// synchronization. Its quota lane still counts.
+    pub(crate) const fn tracks_tokens(self) -> bool {
+        !matches!(self, Self::Kiro)
+    }
+
+    /// Whether TouchGrassBar can manage several signed-in accounts for the
+    /// provider. Kiro has one sign-in and no profile directory variable.
+    pub(crate) const fn supports_accounts(self) -> bool {
+        !matches!(self, Self::Kiro)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -35,7 +51,7 @@ pub(crate) struct ProviderDescriptor {
     application: &'static str,
 }
 
-pub(crate) const PROVIDER_REGISTRY: [ProviderDescriptor; 2] = [
+pub(crate) const PROVIDER_REGISTRY: [ProviderDescriptor; 3] = [
     ProviderDescriptor {
         provider: CodingProvider::Codex,
         display_name: "Codex",
@@ -47,6 +63,12 @@ pub(crate) const PROVIDER_REGISTRY: [ProviderDescriptor; 2] = [
         display_name: "Claude",
         command: "claude",
         application: "Claude.app",
+    },
+    ProviderDescriptor {
+        provider: CodingProvider::Kiro,
+        display_name: "Kiro",
+        command: "kiro-cli",
+        application: "Kiro.app",
     },
 ];
 

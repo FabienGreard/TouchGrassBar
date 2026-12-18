@@ -1,6 +1,6 @@
 use crate::{lifecycle, providers, sanitized, updater};
 
-pub(super) const DATABASE_FORMAT_VERSION: i64 = 11;
+pub(super) const DATABASE_FORMAT_VERSION: i64 = 12;
 pub(super) const COORDINATOR_SCHEMA_MODULE: &str = "database-coordinator";
 pub(super) const COORDINATOR_SCHEMA_VERSION: i64 = 1;
 
@@ -485,6 +485,11 @@ pub(super) const KNOWN_OBJECT_DEFINITIONS: &[&str] = &[
     concat!(
         "createtableprovider_settings(",
         "providertextprimarykeycheck(providerin('codex','claude')),",
+        "enabledintegernotnullcheck(enabledin(0,1)))"
+    ),
+    concat!(
+        "createtableprovider_settings(",
+        "providertextprimarykeycheck(providerin('codex','claude','kiro')),",
         "enabledintegernotnullcheck(enabledin(0,1)))"
     ),
     concat!(
@@ -1191,7 +1196,7 @@ pub(super) const TABLE_CHECKS: &[(&str, &[&str])] = &[
     (
         "provider_settings",
         &[
-            "check(providerin('codex','claude'))",
+            "check(providerin('codex','claude','kiro'))",
             "check(enabledin(0,1))",
         ],
     ),

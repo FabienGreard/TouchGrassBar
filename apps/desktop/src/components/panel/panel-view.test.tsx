@@ -114,9 +114,11 @@ describe("panel states", () => {
     expect(markup).not.toContain('data-slot="quota-progress"');
     expect(markup).toContain("Check your Claude sign-in, then refresh.");
     expect(markup).toContain("Check your Codex sign-in, then refresh.");
+    expect(markup).toContain("Check your Kiro sign-in, then refresh.");
     expect(markup).not.toContain("Weekly limit");
     expect(markup).not.toContain("5-hour limit");
-    expect(markup.match(/data-provider-availability="unavailable"/g)).toHaveLength(2);
+    expect(markup).not.toContain("Monthly credits");
+    expect(markup.match(/data-provider-availability="unavailable"/g)).toHaveLength(3);
     expect(markup).not.toContain("1970-01-01");
     expect(markup).not.toMatch(/>(?:laura|nora|max)<|#TG-/i);
     expect(markup).not.toContain('data-slot="skeleton"');
@@ -147,11 +149,11 @@ describe("panel states", () => {
     expect(markup).toContain('aria-busy="true"');
     expect(markup).not.toContain("Weekly limit");
     expect(markup).not.toContain("5-hour limit");
-    expect(markup.match(/data-provider-availability="unavailable"/g)).toHaveLength(2);
+    expect(markup.match(/data-provider-availability="unavailable"/g)).toHaveLength(3);
     expect(markup).not.toContain("1970-01-01");
     expect(markup).toContain("Leaderboard unavailable");
     expect(markup).not.toContain('data-slot="provider-quota-lane"');
-    expect(markup.match(/data-slot="quota-progress"/g)).toHaveLength(2);
+    expect(markup.match(/data-slot="quota-progress"/g)).toHaveLength(3);
     expect(markup).not.toContain('data-slot="skeleton"');
     expect(markup).toContain("contrast-more:border-pearl-ink");
     expect(markup).not.toContain("animate-pulse");
@@ -387,6 +389,11 @@ describe("panel states", () => {
     expect(markup).toContain('data-slot="provider-quota-lane"');
     expect(markup.match(/data-quota-tone="codex"/g)).toHaveLength(2);
     expect(markup.match(/data-quota-tone="claude"/g)).toHaveLength(2);
+    // Kiro reports credits: it has a quota card but no usage chart or leaderboard scope.
+    expect(markup.match(/data-quota-tone="kiro"/g)).toHaveLength(1);
+    expect(markup).toContain("Monthly credits · 13d 9h left");
+    expect(markup).toContain('aria-label="Kiro quota 64 percent remaining"');
+    expect(markup).not.toContain('data-provider="kiro"');
     expect(markup).toContain('aria-label="Codex quota 74 percent remaining"');
     expect(markup).toContain('aria-label="5-hour limit quota 62 percent remaining"');
     expect(markup).toContain('data-quota-value="74"');
@@ -424,7 +431,11 @@ describe("panel states", () => {
     const loading = renderToStaticMarkup(
       <PanelView
         error={false}
-        loadingProviderEnabled={{ codex: disabled !== "codex", claude: disabled !== "claude" }}
+        loadingProviderEnabled={{
+          codex: disabled !== "codex",
+          claude: disabled !== "claude",
+          kiro: true,
+        }}
         onRefresh={() => undefined}
         onSettings={() => undefined}
         refreshing={false}

@@ -5,7 +5,7 @@ TouchGrassBar helps people understand their AI coding consumption and compare se
 ## Usage
 
 **Coding Provider**:
-An AI coding service whose usage TouchGrassBar can observe. The MVP providers are Codex and Claude.
+An AI coding service whose usage TouchGrassBar can observe. The providers are Codex, Claude, and Kiro. Kiro is a quota-only provider: it reports monthly credits and no token counts. It has a credits Quota Lane, and that lane contributes to Overall Quota Headroom. It has no Observed Usage, API-Equivalent Cost, Token Score, or Doomerboard scope, and its usage is never synchronized.
 _Avoid_: AI, model, vendor
 
 **Provider Presence**:

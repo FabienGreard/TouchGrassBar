@@ -62,13 +62,18 @@ type ProviderEnablement = Record<CodingProvider, boolean>;
 const defaultProviderEnablement: ProviderEnablement = {
   claude: true,
   codex: true,
+  kiro: true,
 };
 const providerEnablementStorageKey = "touchgrass:dev-provider-enablement:v1";
 
 function isProviderEnablement(value: unknown): value is ProviderEnablement {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Record<string, unknown>;
-  return typeof candidate.claude === "boolean" && typeof candidate.codex === "boolean";
+  return (
+    typeof candidate.claude === "boolean" &&
+    typeof candidate.codex === "boolean" &&
+    typeof candidate.kiro === "boolean"
+  );
 }
 
 function readProviderEnablement(): ProviderEnablement {
@@ -267,6 +272,12 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
                 enabled: providerEnabled.claude,
                 provider: "claude",
                 state: scenario.settingsProviderState,
+              },
+              {
+                displayName: "Kiro",
+                enabled: providerEnabled.kiro,
+                provider: "kiro",
+                state: "detected",
               },
             ],
             updateState,

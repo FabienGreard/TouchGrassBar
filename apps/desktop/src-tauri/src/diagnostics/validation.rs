@@ -130,6 +130,8 @@ pub(crate) fn model_identifier(provider: super::Provider, value: &str) -> bool {
                 || value.starts_with("codex-")
         }
         super::Provider::Claude => value.starts_with("claude-"),
+        // Kiro failures are not reported, so no Kiro model identifier is sent.
+        super::Provider::Kiro => false,
     };
     family_matches
         && (2..=96).contains(&value.len())

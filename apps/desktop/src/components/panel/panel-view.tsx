@@ -1,8 +1,9 @@
-import type {
-  CodingProvider,
-  ProviderPresentation,
-  SanitizedDesktopState,
-  UpdateState,
+import {
+  providerTracksTokens,
+  type CodingProvider,
+  type ProviderPresentation,
+  type SanitizedDesktopState,
+  type UpdateState,
 } from "@touchgrass/contracts";
 import { PanelShell } from "@touchgrass/ui";
 import { useState } from "react";
@@ -20,6 +21,11 @@ import { ProviderCard, type PanelAccountActions } from "@/components/panel/provi
 import type { ReadReceiptScore } from "./usage-receipt";
 import { UsageOverview } from "@/components/panel/usage-overview";
 import { defaultDoomerboardQuery, type DoomerboardQuery } from "@/native-state/doomerboard-query";
+
+// Kiro reports credits, not tokens: it keeps its quota card only.
+function tracksTokens({ provider }: ProviderPresentation) {
+  return providerTracksTokens(provider);
+}
 
 function updateActionPresentation(
   updateState: UpdateState | null,
@@ -171,7 +177,7 @@ function PanelView({
               </div>
               <UsageOverview
                 history={state.usageHistory}
-                providers={visibleProviders}
+                providers={visibleProviders.filter(tracksTokens)}
                 topModelUsage={state.topModelUsage}
                 usage={state.combinedUsage}
               />
@@ -184,7 +190,7 @@ function PanelView({
                 onSelectionChange={onDoomerboardSelectionChange}
                 onSelectionIntent={onDoomerboardSelectionIntent}
                 portalContainer={dialogContainer}
-                providers={state.providers}
+                providers={state.providers.filter(tracksTokens)}
                 readReceiptScore={readReceiptScore}
                 scoreTime={doomerboardScoreTime}
                 rows={doomerboardRows}

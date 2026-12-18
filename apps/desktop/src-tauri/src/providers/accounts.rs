@@ -217,6 +217,7 @@ fn default_root(provider: CodingProvider) -> Option<PathBuf> {
     let (variable, fallback) = match provider {
         CodingProvider::Codex => ("CODEX_HOME", ".codex"),
         CodingProvider::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
+        CodingProvider::Kiro => return None,
     };
     let path = env::var_os(variable)
         .filter(|value| !value.is_empty())
@@ -421,6 +422,7 @@ pub(crate) fn choose_folder(provider: CodingProvider) -> Result<Option<PathBuf>,
         CodingProvider::Claude => {
             "Select the CLAUDE_CONFIG_DIR folder for the other signed-in Claude account."
         }
+        CodingProvider::Kiro => return Err(()),
     })));
     let response = panel.runModal();
     if response == NSModalResponseOK {
@@ -483,6 +485,7 @@ fn connect_folder(
             CodingProvider::Claude => {
                 folder.join("projects").is_dir() || folder.join(".claude.json").is_file()
             }
+            CodingProvider::Kiro => false,
         };
     if !folder.is_dir() || !valid {
         return Err(());

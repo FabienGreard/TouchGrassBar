@@ -3,7 +3,7 @@ import type { ComponentProps, CSSProperties } from "react";
 
 import { cn } from "#lib/utils";
 
-type QuotaProvider = "claude" | "codex";
+type QuotaProvider = "claude" | "codex" | "kiro";
 type QuotaProgressSize = "primary" | "secondary";
 
 type QuotaProgressProps = Omit<ComponentProps<typeof ProgressPrimitive.Root>, "style" | "value"> & {

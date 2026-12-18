@@ -274,7 +274,7 @@ impl ProviderObservationAdapter for ClaudeProviderObservationAdapter {
         cached: &ProviderPresentation,
         attempt: &RefreshAttempt,
     ) -> Result<Option<ProviderObservation>, RefreshFailure> {
-        let skip_quota = attempt.should_skip_claude_quota_probe();
+        let skip_quota = attempt.should_skip_cli_quota_probe();
         let scan_usage = !skip_quota || attempt.includes_local_usage_catch_up();
         if skip_quota && !scan_usage {
             debug_event("refresh_skipped reason=claude_irrelevant_sources");

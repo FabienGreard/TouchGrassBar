@@ -36,6 +36,7 @@ impl ScenarioEnablement {
         match provider {
             CodingProvider::Codex => self.codex.store(enabled, Ordering::Release),
             CodingProvider::Claude => self.claude.store(enabled, Ordering::Release),
+            CodingProvider::Kiro => {}
         }
     }
 }
@@ -45,6 +46,7 @@ impl ProviderEnablementPolicy for ScenarioEnablement {
         match provider {
             CodingProvider::Codex => self.codex.load(Ordering::Acquire),
             CodingProvider::Claude => self.claude.load(Ordering::Acquire),
+            CodingProvider::Kiro => false,
         }
     }
 }
@@ -297,6 +299,7 @@ fn observed_total(
         evidence_basis: match provider {
             CodingProvider::Codex => UsageEvidenceBasis::ProviderReported,
             CodingProvider::Claude => UsageEvidenceBasis::LocallyDerived,
+            CodingProvider::Kiro => unreachable!("Kiro has no token usage"),
         },
         coverage: UsageCoverage::Complete,
         observed_at: format_time(now),
@@ -307,10 +310,12 @@ fn observed_total(
         api_equivalent_cost_basis: Some(match provider {
             CodingProvider::Codex => "openai-fixture-v1".to_owned(),
             CodingProvider::Claude => "anthropic-fixture-v1".to_owned(),
+            CodingProvider::Kiro => unreachable!("Kiro has no token usage"),
         }),
         api_equivalent_cost_quality: Some(match provider {
             CodingProvider::Codex => ApiEquivalentCostQuality::Reconciled,
             CodingProvider::Claude => ApiEquivalentCostQuality::LocalOnly,
+            CodingProvider::Kiro => unreachable!("Kiro has no token usage"),
         }),
         api_equivalent_cost_coverage_percent: None,
     }
@@ -333,6 +338,7 @@ fn observed(
                 remaining: Some(match provider {
                     CodingProvider::Codex => 40.0,
                     CodingProvider::Claude => 60.0,
+                    CodingProvider::Kiro => unreachable!("Kiro has no token usage"),
                 }),
                 reset_at: None,
             }],
@@ -684,7 +690,11 @@ fn enabling_both_providers_restores_both_contributions() {
         [100, 300, 1_000],
         [10.0, 30.0, 100.0],
     );
-    for provider in &restored.providers {
+    for provider in restored
+        .providers
+        .iter()
+        .filter(|p| p.provider.tracks_tokens())
+    {
         assert_eq!(provider.usage.scan_status, UsageScanStatus::Complete);
         assert!(matches!(provider.quota, ProviderSnapshot::Current { .. }));
     }

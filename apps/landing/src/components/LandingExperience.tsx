@@ -370,6 +370,8 @@ const sampleAccounts = {
 };
 
 function SampleAccounts({ provider, displayName }: ProviderPresentation) {
+  // Kiro has one sign-in, so the demo has no sample accounts for it.
+  if (provider === "kiro") return null;
   return (
     <fieldset className="d-account-switcher">
       <legend className="sr-only">{displayName} sample accounts</legend>

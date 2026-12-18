@@ -47,10 +47,11 @@ impl Drop for ManagedProfile {
     }
 }
 
-pub(crate) fn profile_variable(provider: CodingProvider) -> &'static str {
+pub(crate) fn profile_variable(provider: CodingProvider) -> Option<&'static str> {
     match provider {
-        CodingProvider::Claude => "CLAUDE_CONFIG_DIR",
-        CodingProvider::Codex => "CODEX_HOME",
+        CodingProvider::Claude => Some("CLAUDE_CONFIG_DIR"),
+        CodingProvider::Codex => Some("CODEX_HOME"),
+        CodingProvider::Kiro => None,
     }
 }
 
@@ -81,7 +82,9 @@ pub(super) fn configure_profile(
             command.env_remove(key);
         }
     }
-    command.env(profile_variable(provider), root);
+    if let Some(variable) = profile_variable(provider) {
+        command.env(variable, root);
+    }
 }
 
 fn profile_parent(path: &Path, provider: CodingProvider) -> Result<PathBuf, LoginFailure> {
@@ -177,6 +180,7 @@ fn sign_in_with(
         CodingProvider::Codex => {
             r#"{ "$1" login && "$1" login status; } >/dev/null 2>&1 && echo ok"#
         }
+        CodingProvider::Kiro => return Err(LoginFailure::Unavailable),
     };
     let mut command = ProviderCommand::new("/bin/sh");
     command

@@ -21,7 +21,7 @@ type FixtureDefinition = {
   sourceCommit: string;
   releaseStatus: ReleaseStatus;
   revision: string;
-  lifecycleVersion: 4 | 5 | 6 | 7;
+  lifecycleVersion: 4 | 5 | 6 | 7 | 8;
   updateStateVersion: 1 | 2 | 3;
   codexUsageIndexVersion: 2 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13;
   hasClaudeUsageIndex: boolean;
@@ -974,10 +974,22 @@ const definitions: FixtureDefinition[] = [
   },
   {
     tag: "v0.4.8",
-    sourceCommit: "candidate",
-    releaseStatus: "candidate",
+    sourceCommit: "60e24e8ad6ee765992d34e0350cddb6ad06cb8b8",
+    releaseStatus: "official",
     revision: "385",
     lifecycleVersion: 7,
+    updateStateVersion: 3,
+    codexUsageIndexVersion: 13,
+    hasClaudeUsageIndex: true,
+    hasTopModelUsage: true,
+    hasExplicitVersions: true,
+  },
+  {
+    tag: "v0.4.9",
+    sourceCommit: "candidate",
+    releaseStatus: "candidate",
+    revision: "386",
+    lifecycleVersion: 8,
     updateStateVersion: 3,
     codexUsageIndexVersion: 13,
     hasClaudeUsageIndex: true,
@@ -999,6 +1011,7 @@ function readModelContractVersion(definition: FixtureDefinition): 3 | 4 {
 
 function databaseFormatFor(definition: FixtureDefinition): number {
   if (!definition.hasExplicitVersions) return definition.lifecycleVersion;
+  if (definition.lifecycleVersion >= 8) return 12;
   if (definition.codexUsageIndexVersion >= 13) return 11;
   if (definition.codexUsageIndexVersion >= 12) return 10;
   if (definition.codexUsageIndexVersion >= 11) return 9;
@@ -1225,7 +1238,16 @@ function createLifecycleSchema(database: Database, definition: FixtureDefinition
        ) VALUES (1, 1, 'ready', 1, 0, 30, ?1, ?2, 0)`,
     )
     .run(profileDisplayName, touchGrassId(definition));
-  if (definition.lifecycleVersion >= 5) {
+  if (definition.lifecycleVersion >= 8) {
+    database.exec(`
+      CREATE TABLE provider_settings (
+        provider TEXT PRIMARY KEY CHECK (provider IN ('codex', 'claude', 'kiro')),
+        enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+      );
+      INSERT INTO provider_settings (provider, enabled)
+      VALUES ('codex', 0), ('claude', 1), ('kiro', 1);
+    `);
+  } else if (definition.lifecycleVersion >= 5) {
     database.exec(`
       CREATE TABLE provider_settings (
         provider TEXT PRIMARY KEY CHECK (provider IN ('codex', 'claude')),

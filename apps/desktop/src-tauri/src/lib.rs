@@ -1444,6 +1444,9 @@ async fn get_provider_accounts(
     page: u32,
 ) -> Result<AccountPage, String> {
     require_settings(&window)?;
+    if !provider.supports_accounts() {
+        return Ok(AccountPage::Unavailable);
+    }
     let Some(path) = account_database(&window) else {
         return Ok(AccountPage::Unavailable);
     };
@@ -1462,6 +1465,9 @@ async fn add_provider_account(
     name: String,
 ) -> Result<AccountChange, String> {
     require_settings(&window)?;
+    if !provider.supports_accounts() {
+        return Ok(AccountChange::Unavailable);
+    }
     if !providers::accounts::valid_name(&name) {
         return Ok(AccountChange::Unavailable);
     }
@@ -1503,6 +1509,9 @@ async fn set_provider_account_connected(
     connected: bool,
 ) -> Result<AccountChange, String> {
     require_settings(&window)?;
+    if !provider.supports_accounts() {
+        return Ok(AccountChange::Unavailable);
+    }
     let Some(path) = account_database(&window) else {
         return Ok(AccountChange::Unavailable);
     };

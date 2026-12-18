@@ -292,11 +292,13 @@ export function SettingsProviderCard({
 }: Omit<ComponentProps<typeof CodingProviderAccessCard>, "accountAction" | "children"> &
   Pick<ProviderProps, "accountAdapter">) {
   const [expanded, setExpanded] = useState(false);
+  // Kiro has one sign-in, so there are no accounts to manage.
+  const managesAccounts = props.provider !== "kiro";
   return (
     <CodingProviderAccessCard
       {...props}
       accountAction={
-        props.enabled ? (
+        props.enabled && managesAccounts ? (
           <Button
             aria-label={`Manage ${props.displayName} accounts`}
             aria-expanded={expanded}
@@ -314,7 +316,7 @@ export function SettingsProviderCard({
         ) : null
       }
     >
-      {props.enabled && expanded ? (
+      {props.enabled && managesAccounts && expanded ? (
         <AccountList
           accountAdapter={accountAdapter}
           displayName={props.displayName}

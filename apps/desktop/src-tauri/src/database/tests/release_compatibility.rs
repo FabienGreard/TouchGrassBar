@@ -19,12 +19,12 @@ use crate::{
     updater,
 };
 
-const CURRENT_DATABASE_FORMAT: i64 = 11;
+const CURRENT_DATABASE_FORMAT: i64 = 12;
 const CURRENT_MODULE_VERSIONS: &[(&str, i64)] = &[
     ("claude-usage-index", 9),
     ("codex-usage-index", 13),
     ("database-coordinator", 1),
-    ("desktop-lifecycle", 7),
+    ("desktop-lifecycle", 8),
     ("sanitized-desktop-state", 7),
     ("update-state", 3),
 ];
@@ -440,7 +440,7 @@ fn every_release_fixture_upgrades_and_reopens_without_loss() {
 
 fn source_requires_upgrade(source: &SourceSchema) -> bool {
     source.database_format != CURRENT_DATABASE_FORMAT
-        || source.lifecycle != 7
+        || source.lifecycle != 8
         || source.sanitized_desktop_state != 7
         || source.codex_usage_index != 13
         || source.claude_usage_index != Some(9)

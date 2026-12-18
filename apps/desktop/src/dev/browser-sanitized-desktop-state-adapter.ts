@@ -1,6 +1,7 @@
 import { createUsageDemoHistory } from "@touchgrass/ui/lib/usage-demo";
 import {
   CONTRACT_VERSION,
+  providerTracksTokens,
   type CodingProvider,
   type SanitizedDesktopState,
   type SyncState,
@@ -22,6 +23,7 @@ type ObservedUsageTotal = Exclude<UsageTotal, { availability: "unavailable" }>;
 const allProvidersEnabled: ProviderEnablement = {
   claude: true,
   codex: true,
+  kiro: true,
 };
 
 function unavailableUsage(): UsagePeriods {
@@ -63,6 +65,13 @@ function unavailableFixture(now: Date, syncStatus: SyncStatus): SanitizedDesktop
         presence: "detected",
         provider: "claude",
         quota: { availability: "unavailable", provider: "claude", quotaLanes: [] },
+        usage: unavailableUsage(),
+      },
+      {
+        displayName: "Kiro",
+        presence: "detected",
+        provider: "kiro",
+        quota: { availability: "unavailable", provider: "kiro", quotaLanes: [] },
         usage: unavailableUsage(),
       },
     ],
@@ -201,20 +210,19 @@ function projectProviderEnablement(
   providerEnablement: ProviderEnablement,
 ): SanitizedDesktopState {
   const includedUsage: UsagePeriods[] = [];
-  for (const presentation of state.providers) {
-    if (providerEnablement[presentation.provider]) {
-      includedUsage.push(presentation.usage);
-    }
+  // Kiro reports credits, not tokens, so it stays out of Observed Usage.
+  const tokenProviders = state.providers.filter(
+    (p) => providerTracksTokens(p.provider) && providerEnablement[p.provider],
+  );
+  for (const presentation of tokenProviders) {
+    includedUsage.push(presentation.usage);
   }
 
   return {
     ...state,
     combinedUsage: combinedUsage(includedUsage),
     usageHistory: includedUsage.length
-      ? createUsageDemoHistory(
-          state.providers.filter((p) => providerEnablement[p.provider]),
-          state.generatedAt,
-        )
+      ? createUsageDemoHistory(tokenProviders, state.generatedAt)
       : null,
     providers: state.providers.map((presentation) =>
       providerEnablement[presentation.provider]
@@ -353,6 +361,26 @@ function populatedFixture(
         },
         usage: claudeUsage,
       },
+      {
+        displayName: "Kiro",
+        presence: "detected",
+        provider: "kiro",
+        quota: {
+          availability,
+          observedAt,
+          provider: "kiro",
+          quotaLanes: [
+            {
+              allowance: 1_000,
+              label: "Monthly credits",
+              remaining: 640,
+              resetAt: resetAfter((13 * 24 + 9) * 60),
+              unit: "credits",
+            },
+          ],
+        },
+        usage: unavailableUsage(),
+      },
     ],
     revision: availability === "current" ? "2" : "3",
     sync: previewSyncState(syncStatus, observedAt),
@@ -391,7 +419,8 @@ export function createBrowserSanitizedDesktopStateAdapter(
   function readPanel() {
     if (panel) {
       for (const presentation of snapshot.providers) {
-        if (providerEnablement[presentation.provider])
+        // Kiro has one sign-in, so its quota does not come from an account.
+        if (providerEnablement[presentation.provider] && presentation.provider !== "kiro")
           Object.assign(presentation, panel.panelAccount(presentation.provider));
       }
     }

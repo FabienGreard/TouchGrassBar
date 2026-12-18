@@ -58,6 +58,9 @@ function missingQuotaMessage({ presence, displayName }: ProviderPresentation) {
   };
 }
 
+// A weekly or monthly lane resets on a later day, so its label shows the date.
+const longWindowLane = /week|month/i;
+
 function quotaLabel(lane: QuotaLane, referenceTime?: string, timeZone?: string) {
   if (!lane.resetAt) return lane.label;
 
@@ -69,7 +72,7 @@ function quotaLabel(lane: QuotaLane, referenceTime?: string, timeZone?: string) 
     ? Date.now()
     : referenceTimeMilliseconds;
   if (resetAt.getTime() <= referenceMilliseconds) {
-    const reset = /week/i.test(lane.label)
+    const reset = longWindowLane.test(lane.label)
       ? exactResetDate(resetAt, timeZone)
       : resetTimeFormatter(timeZone).format(resetAt);
     return `${lane.label} · reset ${reset}`;
@@ -89,7 +92,7 @@ function quotaLabel(lane: QuotaLane, referenceTime?: string, timeZone?: string) 
         : `${minutesLeft}m`;
 
   const time = resetTimeFormatter(timeZone).format(resetAt);
-  if (!/week/i.test(lane.label)) return `${lane.label} · resets ${time}`;
+  if (!longWindowLane.test(lane.label)) return `${lane.label} · resets ${time}`;
 
   const exactReset = exactResetDate(resetAt, timeZone);
   return `${lane.label} · ${timeLeft} left · ${exactReset}`;

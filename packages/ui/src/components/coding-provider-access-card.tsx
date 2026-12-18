@@ -12,6 +12,7 @@ import { Switch } from "./switch";
 const providerInstallationGuides: Record<CodingProvider, string> = {
   claude: "https://docs.anthropic.com/en/docs/claude-code/getting-started",
   codex: "https://developers.openai.com/codex/cli/",
+  kiro: "https://kiro.dev/docs/cli/",
 };
 
 function CodingProviderAccessCard({

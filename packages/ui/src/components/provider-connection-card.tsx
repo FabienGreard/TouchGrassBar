@@ -9,7 +9,7 @@ type ProviderConnectionCardProps = ComponentProps<"article"> & {
   description?: ReactNode;
   detail?: ReactNode;
   label: ReactNode;
-  provider: "claude" | "codex";
+  provider: "claude" | "codex" | "kiro";
   status: ReactNode;
   statusTone?: "attention" | "neutral" | "ready";
 };

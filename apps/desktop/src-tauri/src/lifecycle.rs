@@ -19,7 +19,7 @@ pub const LIFECYCLE_CONTRACT_VERSION: u8 = 4;
 pub const SETTINGS_CONTRACT_VERSION: u8 = 5;
 pub const SETTINGS_NAVIGATION_EVENT: &str = "settings-navigation-requested";
 pub const SETTINGS_RECOVERY_CLEAR_EVENT: &str = "settings-recovery-clear-requested";
-pub(crate) const DATABASE_SCHEMA_VERSION: i64 = 7;
+pub(crate) const DATABASE_SCHEMA_VERSION: i64 = 8;
 pub(crate) const DATABASE_SCHEMA_MODULE: &str = "desktop-lifecycle";
 const PUBLIC_BACKFILL_WINDOW_DAYS: u8 = 30;
 
@@ -439,6 +439,26 @@ impl SqliteLifecycleStore {
                 )
                 .map_err(|_| "lifecycle persistence unavailable")?;
         }
+        if version <= 7 {
+            // SQLite cannot change a CHECK constraint in place. Rebuild the
+            // table to accept Kiro and keep every existing setting.
+            connection
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                     ALTER TABLE provider_settings RENAME TO provider_settings_v7;
+                     CREATE TABLE provider_settings (
+                       provider TEXT PRIMARY KEY CHECK (provider IN ('codex', 'claude', 'kiro')),
+                       enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+                     );
+                     INSERT INTO provider_settings (provider, enabled)
+                     SELECT provider, enabled FROM provider_settings_v7;
+                     INSERT INTO provider_settings (provider, enabled) VALUES ('kiro', 1);
+                     DROP TABLE provider_settings_v7;
+                     UPDATE touchgrassbar_schema_versions SET version = 8 WHERE module = 'desktop-lifecycle';
+                     COMMIT;",
+                )
+                .map_err(|_| "lifecycle persistence unavailable")?;
+        }
         Ok(())
     }
 
@@ -739,6 +759,7 @@ pub(crate) fn provider_storage_key(provider: CodingProvider) -> &'static str {
     match provider {
         CodingProvider::Codex => "codex",
         CodingProvider::Claude => "claude",
+        CodingProvider::Kiro => "kiro",
     }
 }
 
@@ -1102,6 +1123,7 @@ mod tests {
             match provider {
                 CodingProvider::Codex => self.codex,
                 CodingProvider::Claude => self.claude,
+                CodingProvider::Kiro => ProviderPresenceStatus::NotDetected,
             }
         }
     }
@@ -1341,6 +1363,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 ProviderPresenceStatus::Detected,
+                ProviderPresenceStatus::NotDetected,
                 ProviderPresenceStatus::NotDetected
             ]
         );

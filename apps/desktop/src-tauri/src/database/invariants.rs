@@ -511,9 +511,10 @@ fn verify_lifecycle(
     }
     let valid_settings = connection
         .query_row(
-            "SELECT COUNT(*) = 2
+            "SELECT COUNT(*) = 3
                AND SUM(provider = 'codex') = 1
                AND SUM(provider = 'claude') = 1
+               AND SUM(provider = 'kiro') = 1
                AND SUM(enabled NOT IN (0, 1)) = 0
                AND (SELECT COUNT(*) FROM provider_accounts WHERE slot = 1) = 2
                AND NOT EXISTS (

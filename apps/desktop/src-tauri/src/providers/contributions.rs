@@ -48,6 +48,7 @@ pub(super) fn record(
     let provider = match provider {
         CodingProvider::Claude => "claude",
         CodingProvider::Codex => "codex",
+        CodingProvider::Kiro => return Err(()),
     };
     let account = matches!(source, Source::Account);
     connection

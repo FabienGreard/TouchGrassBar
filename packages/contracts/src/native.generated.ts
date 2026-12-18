@@ -15,7 +15,7 @@ export const UPDATE_CONTRACT_VERSION = 2 as const;
 export const UPDATE_STATE_CHANGED_EVENT = "update-state-changed" as const;
 
 export const accountReadingSchema = z.enum(["complete","partial","failed"]);
-export const codingProviderSchema = z.enum(["codex","claude"]);
+export const codingProviderSchema = z.enum(["codex","claude","kiro"]);
 export const quotaLaneSchema = z.object({ label: z.string().min(1), unit: z.string().min(1), allowance: z.number().nullable().optional(), remaining: z.number().nullable().optional(), resetAt: z.string().datetime().nullable().optional() }).strict();
 export const providerSnapshotSchema = z.discriminatedUnion("availability", [z.object({ provider: codingProviderSchema, quotaLanes: z.tuple([]), availability: z.literal("unavailable") }).strict(), z.object({ provider: codingProviderSchema, observedAt: z.string().datetime(), quotaLanes: z.array(quotaLaneSchema).min(1), availability: z.literal("current") }).strict(), z.object({ provider: codingProviderSchema, observedAt: z.string().datetime(), quotaLanes: z.array(quotaLaneSchema).min(1), availability: z.literal("stale") }).strict()]);
 export const accountSummarySchema = z.object({ slot: z.number().int().nonnegative().min(1), name: z.string().min(1).max(32).nullable().optional(), selected: z.boolean(), managed: z.boolean(), connected: z.boolean(), reading: accountReadingSchema, quota: providerSnapshotSchema.nullable().optional() }).strict();

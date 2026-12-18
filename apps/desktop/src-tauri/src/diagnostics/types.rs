@@ -520,6 +520,14 @@ impl Failure {
     }
 
     pub(super) fn valid(&self) -> bool {
+        // The diagnostics service accepts Codex and Claude reports only. Kiro
+        // failures stay local.
+        if serde_json::to_value(self)
+            .ok()
+            .is_some_and(|value| value["provider"] == "kiro")
+        {
+            return false;
+        }
         let strings_valid = match self {
             Self::Doomerboard {
                 provider, context, ..

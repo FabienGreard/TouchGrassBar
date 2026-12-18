@@ -9,6 +9,7 @@ fn guide_url(provider: CodingProvider) -> &'static str {
     match provider {
         CodingProvider::Claude => "https://docs.anthropic.com/en/docs/claude-code/getting-started",
         CodingProvider::Codex => "https://developers.openai.com/codex/cli/",
+        CodingProvider::Kiro => "https://kiro.dev/docs/cli/",
     }
 }
 

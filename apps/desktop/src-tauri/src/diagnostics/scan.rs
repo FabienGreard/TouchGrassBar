@@ -115,6 +115,8 @@ pub(crate) fn read(
     let _deadline = Deadline(connection);
     use crate::providers::CodingProvider;
     let files_sql = match provider {
+        // Kiro has no token usage index to scan.
+        CodingProvider::Kiro => return Err(()),
         CodingProvider::Claude => {
             "SELECT COALESCE(SUM(completion_state = 'complete'), 0), COALESCE(SUM(completion_state = 'indexing' OR (completion_state = 'error' AND parsed_offset < size_bytes)), 0), COALESCE(SUM(completion_state = 'error'), 0), COALESCE(SUM(completion_state = 'missing'), 0), COALESCE(SUM(parser_version < ?1), 0), NULL, NULL FROM claude_usage_files"
         }
@@ -146,6 +148,7 @@ pub(crate) fn read(
     let mut statement = connection
         .prepare(
             match provider {
+              CodingProvider::Kiro => return Err(()),
               CodingProvider::Claude => "SELECT day, observed_tokens, priced_tokens, cost_usd, pricing_basis, revision FROM claude_usage_daily WHERE ?3 >= 0 AND day >= ?1 AND day <= ?2 ORDER BY day DESC LIMIT 30",
               CodingProvider::Codex => "WITH basis AS (
                 SELECT d.day, CASE WHEN COUNT(*) = COUNT(d.pricing_basis) AND COUNT(DISTINCT d.pricing_basis) = 1 THEN MIN(d.pricing_basis) END AS pricing_basis

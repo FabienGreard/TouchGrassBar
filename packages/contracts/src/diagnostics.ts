@@ -1,6 +1,8 @@
 import * as z from "zod";
 
-import { codingProviderSchema } from "./native.generated";
+// The diagnostics service accepts Codex and Claude reports only. The native
+// app keeps Kiro failures local, so a Kiro report is invalid here too.
+const diagnosticProviderSchema = z.enum(["codex", "claude"]);
 
 export const DIAGNOSTIC_MAX_BYTES = 32 * 1024;
 export const DIAGNOSTIC_LOCAL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -416,7 +418,7 @@ export const diagnosticFailureSchema = z.discriminatedUnion("area", [
   z
     .object({
       area: z.literal("parser"),
-      provider: codingProviderSchema,
+      provider: diagnosticProviderSchema,
       code: z.enum(["parser_scan_failed", "parser_record_invalid", "parser_invariant_failed"]),
       context: diagnosticParserContextSchema,
     })
@@ -424,7 +426,7 @@ export const diagnosticFailureSchema = z.discriminatedUnion("area", [
   z
     .object({
       area: z.literal("pricing"),
-      provider: codingProviderSchema,
+      provider: diagnosticProviderSchema,
       code: z.enum(["pricing_calculation_failed", "pricing_catalog_not_approved"]),
       context: diagnosticPricingContextSchema,
     })
@@ -432,7 +434,7 @@ export const diagnosticFailureSchema = z.discriminatedUnion("area", [
   z
     .object({
       area: z.literal("sync"),
-      provider: codingProviderSchema.nullable(),
+      provider: diagnosticProviderSchema.nullable(),
       code: z.enum(["sync_request_failed", "sync_revision_conflict"]),
       context: diagnosticSyncContextSchema,
     })
@@ -440,7 +442,7 @@ export const diagnosticFailureSchema = z.discriminatedUnion("area", [
   z
     .object({
       area: z.literal("provider_access"),
-      provider: codingProviderSchema,
+      provider: diagnosticProviderSchema,
       code: z.literal("provider_access_failed"),
       context: diagnosticProviderAccessContextSchema,
     })

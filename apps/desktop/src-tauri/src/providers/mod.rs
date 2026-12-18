@@ -3,6 +3,7 @@ mod claude;
 mod codex;
 pub(crate) mod contributions;
 pub(crate) mod failure_capture;
+mod kiro;
 pub(crate) mod login;
 mod process;
 mod registry;
@@ -66,6 +67,7 @@ pub(crate) fn current_pricing_basis(provider: CodingProvider) -> Option<&'static
     match provider {
         CodingProvider::Codex => codex::current_pricing_basis(),
         CodingProvider::Claude => claude::current_pricing_basis(),
+        CodingProvider::Kiro => None,
     }
 }
 
@@ -73,6 +75,7 @@ fn retained_pricing_bases(provider: CodingProvider) -> &'static [&'static str] {
     match provider {
         CodingProvider::Codex => RETAINED_CODEX_PRICING_BASES,
         CodingProvider::Claude => RETAINED_CLAUDE_PRICING_BASES,
+        CodingProvider::Kiro => &[],
     }
 }
 
@@ -687,6 +690,7 @@ pub(crate) fn production_observation_coordinator(
 ) -> ProviderObservationCoordinator {
     let codex_processes = process::ProviderProcessSupervisor::default();
     let claude_processes = process::ProviderProcessSupervisor::default();
+    let kiro_processes = process::ProviderProcessSupervisor::default();
     let codex: Arc<dyn ProviderObservationAdapter> =
         Arc::new(codex::CodexProviderObservationAdapter::production(
             Arc::clone(&clock),
@@ -695,15 +699,22 @@ pub(crate) fn production_observation_coordinator(
         ));
     let claude: Arc<dyn ProviderObservationAdapter> =
         Arc::new(claude::ClaudeProviderObservationAdapter::production(
-            clock,
-            database_path,
+            Arc::clone(&clock),
+            database_path.clone(),
             claude_processes.clone(),
         ));
+    let kiro: Arc<dyn ProviderObservationAdapter> =
+        Arc::new(kiro::KiroProviderObservationAdapter::production(
+            clock,
+            database_path,
+            kiro_processes.clone(),
+        ));
     ProviderObservationCoordinator::with_processes_and_enablement(
-        vec![codex, claude],
+        vec![codex, claude, kiro],
         BTreeMap::from([
             (CodingProvider::Codex, codex_processes),
             (CodingProvider::Claude, claude_processes),
+            (CodingProvider::Kiro, kiro_processes),
         ]),
         enablement,
     )
@@ -1120,6 +1131,11 @@ mod tests {
                         .refresh(unavailable_state(1), &RefreshAttempt::test())
                         .unwrap();
                 });
+                if !provider.tracks_tokens() {
+                    // The diagnostics service rejects Kiro, so its failures stay local.
+                    assert!(failures.is_empty());
+                    continue;
+                }
                 assert_eq!(failures.len(), 1);
                 let Failure::ProviderAccess {
                     provider: reported_provider,
@@ -1243,6 +1259,7 @@ mod tests {
                 (CodingProvider::Codex, _) => 42,
                 (CodingProvider::Claude, 0) => 999,
                 (CodingProvider::Claude, _) => 58,
+                (CodingProvider::Kiro, _) => unreachable!("Kiro has no token usage"),
             };
             Ok(Some(ProviderObservation {
                 quota: ProviderSnapshot::Unavailable {
@@ -1580,6 +1597,7 @@ mod tests {
                 usage: usage_with_tokens(match self.provider {
                     CodingProvider::Codex => 42,
                     CodingProvider::Claude => 58,
+                    CodingProvider::Kiro => unreachable!("Kiro has no token usage"),
                 }),
                 top_model_usage: None,
                 correction: None,
@@ -1921,6 +1939,7 @@ mod tests {
                             model: Some(match provider {
                                 CodingProvider::Codex => "GPT 5.6 Sol".to_owned(),
                                 CodingProvider::Claude => "Claude Sonnet 4.5".to_owned(),
+                                CodingProvider::Kiro => unreachable!("Kiro has no token usage"),
                             }),
                             observed_tokens: tokens,
                         }),

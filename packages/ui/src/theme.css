@@ -143,6 +143,8 @@
   --quota-codex-high: #2f61ee;
   --quota-claude-low: #ffc7a3;
   --quota-claude-high: #d6551f;
+  --quota-kiro-low: #d9c6ff;
+  --quota-kiro-high: #7b3fe4;
   --usage-unavailable: #858997;
 
   /* Standalone native windows share the pearl material with stronger structure. */

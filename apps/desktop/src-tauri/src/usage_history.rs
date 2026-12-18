@@ -243,7 +243,7 @@ fn project(
 ) -> UsageHistory {
     let visible: Vec<_> = providers
         .iter()
-        .filter(|p| enabled.contains(&p.provider) && p.is_visible())
+        .filter(|p| p.provider.tracks_tokens() && enabled.contains(&p.provider) && p.is_visible())
         .collect();
     // A cached total for today takes priority over persisted daily evidence.
     let mut by_day = BTreeMap::<_, Vec<&ModelDay>>::new();

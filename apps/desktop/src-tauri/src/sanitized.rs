@@ -147,10 +147,12 @@ struct LegacyUsageByProvider {
 }
 
 impl LegacyUsageByProvider {
-    fn get(&self, provider: CodingProvider) -> &UsagePeriods {
+    fn get(&self, provider: CodingProvider) -> UsagePeriods {
         match provider {
-            CodingProvider::Codex => &self.codex,
-            CodingProvider::Claude => &self.claude,
+            CodingProvider::Codex => self.codex.clone(),
+            CodingProvider::Claude => self.claude.clone(),
+            // Legacy states predate Kiro.
+            CodingProvider::Kiro => unavailable_periods(),
         }
     }
 }
@@ -192,7 +194,7 @@ impl LegacySanitizedDesktopState {
                     display_name: descriptor.display_name.to_owned(),
                     presence: detect_provider_presence(provider),
                     quota,
-                    usage: usage.get(provider).clone(),
+                    usage: usage.get(provider),
                     top_model_usage: None,
                 }
             })
@@ -233,7 +235,9 @@ impl SanitizedDesktopStateV3 {
         let visible = self
             .providers
             .iter()
-            .filter(|presentation| presentation.is_visible())
+            .filter(|presentation| {
+                presentation.provider.tracks_tokens() && presentation.is_visible()
+            })
             .collect::<Vec<_>>();
         let periods = visible
             .iter()
@@ -272,7 +276,9 @@ impl SanitizedDesktopStateV3 {
             .providers
             .iter()
             .filter(|presentation| {
-                enablement.is_provider_enabled(presentation.provider) && presentation.is_visible()
+                presentation.provider.tracks_tokens()
+                    && enablement.is_provider_enabled(presentation.provider)
+                    && presentation.is_visible()
             })
             .map(|presentation| &presentation.usage)
             .collect::<Vec<_>>();
@@ -282,7 +288,8 @@ impl SanitizedDesktopStateV3 {
                 .providers
                 .iter()
                 .filter(|presentation| {
-                    enablement.is_provider_enabled(presentation.provider)
+                    presentation.provider.tracks_tokens()
+                        && enablement.is_provider_enabled(presentation.provider)
                         && presentation.is_visible()
                 })
                 .collect::<Vec<_>>(),
@@ -632,7 +639,7 @@ impl RefreshAttempt {
         self.sources.contains(RefreshSource::LocalUsageCatchUp)
     }
 
-    pub(crate) fn should_skip_claude_quota_probe(&self) -> bool {
+    pub(crate) fn should_skip_cli_quota_probe(&self) -> bool {
         self.sources.contains_only(&[
             RefreshSource::ProviderNotification,
             RefreshSource::LocalUsageCatchUp,
@@ -4391,7 +4398,9 @@ fn validate_snapshot(snapshot: &SanitizedDesktopStateV3) -> Result<(), &'static 
         &snapshot
             .providers
             .iter()
-            .filter(|presentation| presentation.is_visible())
+            .filter(|presentation| {
+                presentation.provider.tracks_tokens() && presentation.is_visible()
+            })
             .map(|presentation| &presentation.usage)
             .collect::<Vec<_>>(),
     );
@@ -4406,7 +4415,9 @@ fn validate_snapshot(snapshot: &SanitizedDesktopStateV3) -> Result<(), &'static 
         &snapshot
             .providers
             .iter()
-            .filter(|presentation| presentation.is_visible())
+            .filter(|presentation| {
+                presentation.provider.tracks_tokens() && presentation.is_visible()
+            })
             .collect::<Vec<_>>(),
     );
     if snapshot.top_model_usage != expected_top_model {
@@ -5158,7 +5169,8 @@ mod tests {
 
     impl ProviderEnablementPolicy for ClaudeTogglePolicy {
         fn is_provider_enabled(&self, provider: CodingProvider) -> bool {
-            provider == CodingProvider::Codex || self.enabled.load(Ordering::Acquire)
+            provider == CodingProvider::Codex
+                || (provider == CodingProvider::Claude && self.enabled.load(Ordering::Acquire))
         }
     }
 
@@ -5363,9 +5375,10 @@ mod tests {
                 .and_then(|top| top.model.as_deref()),
             Some("Claude Sonnet 4.5")
         );
-        assert_eq!(panel.providers.len(), 2);
+        assert_eq!(panel.providers.len(), 3);
         assert_eq!(panel.providers[0].provider, CodingProvider::Codex);
         assert_eq!(panel.providers[1].provider, CodingProvider::Claude);
+        assert_eq!(panel.providers[2].provider, CodingProvider::Kiro);
         let claude = panel.provider(CodingProvider::Claude).unwrap();
         assert!(matches!(
             claude.quota,
@@ -5464,9 +5477,10 @@ mod tests {
 
         let panel = core.panel_state().unwrap();
 
-        assert_eq!(panel.providers.len(), 2);
+        assert_eq!(panel.providers.len(), 3);
         assert_eq!(panel.providers[0].provider, CodingProvider::Codex);
         assert_eq!(panel.providers[1].provider, CodingProvider::Claude);
+        assert_eq!(panel.providers[2].provider, CodingProvider::Kiro);
         let claude = panel.provider(CodingProvider::Claude).unwrap();
         assert!(!claude.disabled);
         assert!(matches!(
@@ -5497,7 +5511,7 @@ mod tests {
             Arc::new(CachedProjectionRefreshAdapter),
             enablement,
         );
-        assert_eq!(core.panel_state().unwrap().providers.len(), 2);
+        assert_eq!(core.panel_state().unwrap().providers.len(), 3);
 
         policy.enabled.store(true, Ordering::Release);
         core.provider_enablement_changed(CodingProvider::Claude, true)
@@ -5505,8 +5519,8 @@ mod tests {
         let cached = core.inner.projection.snapshot().unwrap();
         let panel = core.panel_state().unwrap();
 
-        assert_eq!(cached.providers.len(), 2);
-        assert_eq!(panel.providers.len(), 2);
+        assert_eq!(cached.providers.len(), 3);
+        assert_eq!(panel.providers.len(), 3);
         let claude = panel.provider(CodingProvider::Claude).unwrap();
         assert!(matches!(
             claude.quota,
@@ -5830,7 +5844,7 @@ mod tests {
             &after.provider(CodingProvider::Codex).unwrap().usage.today,
             UsageTotal::Current { .. }
         ));
-        assert_eq!(after.providers.len(), 2);
+        assert_eq!(after.providers.len(), 3);
         assert!(matches!(
             after.provider(CodingProvider::Claude).unwrap().quota,
             ProviderSnapshot::Unavailable {
@@ -8364,6 +8378,7 @@ mod tests {
             let bit = match provider {
                 CodingProvider::Codex => 1,
                 CodingProvider::Claude => 2,
+                CodingProvider::Kiro => 4,
             };
             self.cancelled.fetch_or(bit, Ordering::AcqRel);
         }
@@ -9116,6 +9131,7 @@ mod tests {
                     evidence_basis: match provider {
                         CodingProvider::Codex => SyncEvidenceBasis::ProviderReported,
                         CodingProvider::Claude => SyncEvidenceBasis::LocallyDerived,
+                        CodingProvider::Kiro => unreachable!("Kiro has no token usage"),
                     },
                     coverage: SyncCoverage::Complete,
                     observed_at,

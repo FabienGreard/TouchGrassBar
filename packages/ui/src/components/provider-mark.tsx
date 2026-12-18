@@ -2,16 +2,18 @@ import type { ComponentProps } from "react";
 
 import claudeLogo from "../assets/providers/claude.svg?url";
 import codexLogo from "../assets/providers/codex-color.svg?url";
+import kiroLogo from "../assets/providers/kiro.svg?url";
 import { cn } from "#lib/utils";
 
 type ProviderMarkProps = Omit<ComponentProps<"img">, "src"> & {
-  provider: "claude" | "codex";
+  provider: "claude" | "codex" | "kiro";
   size?: "default" | "large";
 };
 
 const providerLogos = {
   claude: claudeLogo,
   codex: codexLogo,
+  kiro: kiroLogo,
 } satisfies Record<ProviderMarkProps["provider"], string>;
 
 function ProviderMark({

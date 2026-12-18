@@ -65,6 +65,8 @@ export function createPreviewAccounts(
       sampleAccount("claude", 1, 80, null),
       sampleAccount("claude", 2, 65, 27, secondReading),
     ],
+    // Kiro has one sign-in and no account management.
+    kiro: [] as ReturnType<typeof sampleAccount>[],
   };
 
   const preferred: Partial<Record<CodingProvider, number>> = {};

@@ -167,6 +167,9 @@ pub(crate) async fn sign_in_provider_account(
     request_id: String,
 ) -> Result<AccountChange, String> {
     require_settings(&window)?;
+    if !provider.supports_accounts() {
+        return Ok(AccountChange::Unavailable);
+    }
     let Some(path) = account_database(&window) else {
         return Ok(AccountChange::Unavailable);
     };
@@ -210,6 +213,9 @@ pub(crate) async fn rename_provider_account(
     name: String,
 ) -> Result<AccountChange, String> {
     require_settings(&window)?;
+    if !provider.supports_accounts() {
+        return Ok(AccountChange::Unavailable);
+    }
     edit_account(&window, &core, provider, move |path| {
         accounts::rename(path, provider, slot, &name)
     })
@@ -224,6 +230,9 @@ pub(crate) async fn select_provider_account(
     slot: u32,
 ) -> Result<AccountChange, String> {
     require_panel_or_settings(&window)?;
+    if !provider.supports_accounts() {
+        return Ok(AccountChange::Unavailable);
+    }
     edit_account(&window, &core, provider, move |path| {
         accounts::select(path, provider, slot)
     })
@@ -292,8 +301,9 @@ fn launch_command(provider: CodingProvider, root: &Path) -> Result<String, ()> {
             ),
             "codex",
         ),
+        CodingProvider::Kiro => return Err(()),
     };
-    let variable = login::profile_variable(provider);
+    let variable = login::profile_variable(provider).ok_or(())?;
     let quoted = path.replace('\'', r#"'\''"#);
     Ok(format!("/usr/bin/env {unset} {variable}='{quoted}' {cli}"))
 }
@@ -307,6 +317,9 @@ pub(crate) async fn copy_provider_launch_command(
     slot: u32,
 ) -> Result<AccountChange, String> {
     require_settings(&window)?;
+    if !provider.supports_accounts() {
+        return Ok(AccountChange::Unavailable);
+    }
     with_account_database(&window, move |path| {
         let root = accounts::managed_root(path, provider, slot)?;
         if !login::is_managed_root(path, provider, &root) {
@@ -408,10 +421,12 @@ mod tests {
                         assert!(cmd.contains(&format!("-u {var} ")), "{var}");
                     }
                 }
+                CodingProvider::Kiro => unreachable!("Kiro has no launch command"),
             }
             assert!(cmd.ends_with(suffix));
             assert!(!cmd.contains('\n'));
             assert!(launch_command(provider, Path::new("/bad\npath")).is_err());
         }
+        assert!(launch_command(CodingProvider::Kiro, path).is_err());
     }
 }

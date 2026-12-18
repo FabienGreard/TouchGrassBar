@@ -30,6 +30,13 @@ const loadingProviders = [
     },
     usage: loadingUsage,
   },
+  {
+    displayName: "Kiro",
+    presence: "unavailable",
+    provider: "kiro",
+    quota: { availability: "unavailable", provider: "kiro", quotaLanes: [] },
+    usage: loadingUsage,
+  },
 ] as const satisfies readonly ProviderPresentation[];
 
 type LoadingPanelProps = {
