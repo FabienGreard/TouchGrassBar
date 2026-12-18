@@ -24,6 +24,10 @@ Open **Settings → Profile** and save your TouchGrass ID and Recovery Key in a 
 
 To disconnect a lost Mac, open **Settings → Profile → Connected Macs** on a trusted Mac and select **Forget Mac**. Save the replacement Recovery Key after you forget a Mac. See [Profile and recovery](docs/product.md#profile-and-recovery) if you lose the key or replace all your Macs.
 
+## Contribute
+
+See [Contributing to TouchGrassBar](CONTRIBUTING.md) to report a bug, propose a feature, or prepare a pull request. You can preview the desktop UI with sample data without a Mac signing identity.
+
 ## Workspace
 
 - `apps/desktop` — Tauri, React, Vite, and Tailwind CSS
@@ -35,7 +39,7 @@ To disconnect a lost Mac, open **Settings → Profile → Connected Macs** on a 
 
 ## Commands
 
-Install [Bun](https://bun.sh), the stable Rust toolchain, and the macOS prerequisites for Tauri, then run:
+Install [Bun](https://bun.sh), the stable Rust toolchain, and the macOS prerequisites for Tauri. For a fresh checkout, run the commands below. **`bun setup` replaces the root `.env.local` file.** Skip that step if you already have a local setup.
 
 ```sh
 bun setup
@@ -44,9 +48,8 @@ bun quality
 bun dev
 ```
 
-On first use, `setup` creates an anonymous local Convex deployment with no
-Convex account. If `.env.local` already selects a deployment, `setup` validates
-and preserves that selection. All development commands read the root
+`bun setup` installs dependencies and selects or creates an anonymous local
+Convex deployment. You do not need a Convex account. Development commands read the root
 `.env.local`, including commands started inside a workspace package.
 
 `bun dev` starts the selected Convex backend, the signed native desktop app,
