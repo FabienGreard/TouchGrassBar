@@ -1,6 +1,6 @@
 # TouchGrassBar
 
-Check your Codex and Claude limits from your Mac menu bar, and see how your token usage stacks up on the Doomerboard.
+Check your Codex and Claude limits from your Mac menu bar or Linux system tray, and see how your token usage stacks up on the Doomerboard.
 
 TouchGrassBar is an open, playful consumer project. It is not an employee-monitoring or productivity product.
 

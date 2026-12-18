@@ -151,7 +151,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Check your Codex and Claude limits from the desktop status area";
-    homepage = "https://touchgrass.bar";
+    homepage = "https://touchgrassbar.com";
     license = lib.licenses.mit;
     mainProgram = "touchgrassbar";
     platforms = lib.platforms.linux;

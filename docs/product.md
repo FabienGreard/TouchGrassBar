@@ -22,7 +22,7 @@ My Tokenmaxxers is synchronized with the owner's Profile so it follows a Profile
 
 ## Product surfaces
 
-The macOS app owns all interactive product behavior: onboarding, provider status, usage history, Doomerboards, Profile recovery, My Tokenmaxxers management, and settings.
+The desktop app owns all interactive product behavior: onboarding, provider status, usage history, Doomerboards, Profile recovery, My Tokenmaxxers management, and settings.
 
 The landing site is a static marketing and distribution surface containing product explanation, screenshots, supported providers, the privacy boundary, installation links, and a GitHub link. It exposes no live Doomerboard, Tokenmaxxer Profile, Profile recovery, My Tokenmaxxers management, or authentication.
 

@@ -5,7 +5,8 @@ Tokenmaxxer's Mac. Collection and upload run automatically during normal app
 work. The person does not need to copy a report, start a session, or approve
 a diagnostic request. Support reads reports already received by the backend.
 The module implements
-[ADR-0021](adr/0021-send-bounded-failure-diagnostics.md).
+[ADR-0021](adr/0021-send-bounded-failure-diagnostics.md). The Linux app sends no
+reports. See [ADR-0023](adr/0023-run-on-linux-with-secret-service-custody.md).
 
 ## Read reports
 
@@ -195,7 +196,7 @@ counters are unknown. A process exit, inaccessible storage, or no later failure
 can prevent their delivery.
 
 A successful operation sends nothing. No reports can mean no captured
-failure, an older app, first registration not complete, inaccessible
+failure, a Linux computer, an older app, first registration not complete, inaccessible
 Keychain, offline delivery, expired reports, or revoked report authority.
 The bounded memory handoff can also discard reports when full or if the app
 exits before the worker saves them. The disk queue removes old entries when

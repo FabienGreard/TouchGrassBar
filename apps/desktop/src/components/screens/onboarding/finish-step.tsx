@@ -52,7 +52,7 @@ function FinishStep({ setupState }: { setupState: OnboardingSetupState }) {
         <span>
           <strong className="block text-[12px]">Open TouchGrassBar anytime</strong>
           <small className="mt-1 block text-[9px] leading-4 text-sheet-muted">
-            Click the highlighted menu bar icon whenever you want to check your limits.
+            Use the highlighted icon in the menu bar or system tray to check your limits.
           </small>
         </span>
         <MacMenuBarPreview />

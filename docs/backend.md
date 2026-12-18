@@ -28,7 +28,7 @@ contract. Convex generates its own TypeScript API and data-model types in
 `convex/_generated`. Shared sanitized fixtures check the Failure Report wire
 format against both TypeScript validation and Rust serialization.
 
-Rust is the only desktop Convex client. It exchanges its Keychain-held Better Auth session for a short-lived memory-only Convex JWT, then uses the official Convex Rust client through typed native operations. React receives sanitized results and has no Convex client, JWT, session material, or generic backend forwarding command.
+Rust is the only desktop Convex client. It exchanges the Better Auth session that it keeps in Keychain or the Linux Secret Service for a short-lived memory-only Convex JWT, then uses the official Convex Rust client through typed native operations. React receives sanitized results and has no Convex client, JWT, session material, or generic backend forwarding command.
 
 ## Failure Reports
 
