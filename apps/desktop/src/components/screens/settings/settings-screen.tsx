@@ -48,6 +48,7 @@ type SettingsScreenProps = {
     | ((displayName: string) => boolean | Promise<boolean> | void)
     | undefined;
   onProviderEnabledChange?: ((provider: CodingProvider, enabled: boolean) => void) | undefined;
+  onShowUsedQuotaChange?: ((value: boolean) => void) | undefined;
   onHideRecoveryKey?: (() => void) | undefined;
   onRevealRecoveryKey?: (() => void) | undefined;
   onStartRecovery?: (() => void) | undefined;
@@ -62,6 +63,7 @@ type SettingsScreenProps = {
   revealingRecoveryKey?: boolean | undefined;
   savingProviders?: readonly CodingProvider[] | undefined;
   section?: SettingsSection | undefined;
+  showUsedQuota?: boolean | undefined;
   updateActionPending?: boolean | undefined;
   updateState?: UpdateState | null | undefined;
 };
@@ -83,6 +85,7 @@ function SettingsScreen({
   onOpenSource,
   onProfileDisplayNameChange,
   onProviderEnabledChange,
+  onShowUsedQuotaChange,
   onHideRecoveryKey,
   onRevealRecoveryKey,
   onStartRecovery,
@@ -97,6 +100,7 @@ function SettingsScreen({
   revealingRecoveryKey = false,
   savingProviders = [],
   section: controlledSection,
+  showUsedQuota = false,
   updateActionPending = false,
   updateState = null,
 }: SettingsScreenProps) {
@@ -217,6 +221,16 @@ function SettingsScreen({
                     </div>
                   ) : null}
                 </div>
+              </section>
+              <section className="grid gap-2.5">
+                <h2 className="m-0 text-[15px] font-semibold">Quota</h2>
+                <SettingsToggleRow
+                  checked={showUsedQuota}
+                  description="Fill the bars with what you used, like Claude /usage."
+                  disabled={onShowUsedQuotaChange === undefined}
+                  label="Show used quota"
+                  onCheckedChange={onShowUsedQuotaChange}
+                />
               </section>
               <section className="grid gap-2.5">
                 <h2 className="m-0 text-[15px] font-semibold">Updates</h2>

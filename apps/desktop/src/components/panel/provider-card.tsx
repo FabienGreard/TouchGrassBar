@@ -1,6 +1,7 @@
 import type { PanelProviderAccount } from "@touchgrass/contracts";
 import { Button, ProviderCard as QuotaCard } from "@touchgrass/ui";
 import { type ComponentProps, useRef, useState, type WheelEvent } from "react";
+import { useQuotaDisplay } from "@/native-state/quota-display";
 import type { providerAccounts } from "@/native-state/tauri-provider-accounts-adapter";
 
 export type PanelAccountActions = Pick<typeof providerAccounts, "select">;
@@ -124,10 +125,12 @@ function AccountCarousel({
 
 export function ProviderCard({
   accountActions,
-  ...card
+  ...props
 }: CardProps & {
   accountActions?: PanelAccountActions | undefined;
 }) {
+  const quotaDisplay = useQuotaDisplay();
+  const card = { quotaDisplay, ...props };
   const { account } = card.presentation;
   if (!account || (account.total === 1 && account.slot === 1 && !account.name))
     return <QuotaCard {...card} />;

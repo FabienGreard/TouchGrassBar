@@ -5,6 +5,7 @@ import { createNativeWindowKeyboardHandler } from "@/components/screens/native-w
 import { RecoveryDialog } from "@/components/dialogs/recovery-dialog";
 import { bindRecoveryKeyClearEvents } from "@/components/screens/settings/recovery-key-input";
 import { SettingsScreen } from "@/components/screens/settings/settings-screen";
+import { setQuotaDisplay, useQuotaDisplay } from "@/native-state/quota-display";
 import { createSettingsDelivery } from "@/native-state/settings-delivery";
 import { createTauriSettingsAdapter } from "@/native-state/tauri-settings-adapter";
 import { createTauriUpdateAdapter } from "@/native-state/tauri-update-adapter";
@@ -27,6 +28,7 @@ function SettingsCoordinator({
     updates.getSnapshot,
     updates.getSnapshot,
   );
+  const quotaDisplay = useQuotaDisplay();
   const [checkingProviders, setCheckingProviders] = useState(false);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
 
@@ -147,6 +149,7 @@ function SettingsCoordinator({
         onProviderEnabledChange={(provider, enabled) => {
           void delivery.setProviderEnabled(provider, enabled);
         }}
+        onShowUsedQuotaChange={(used) => setQuotaDisplay(used ? "used" : "remaining")}
         onHideRecoveryKey={() => {
           void delivery.hideRecoveryKey();
         }}
@@ -169,6 +172,7 @@ function SettingsCoordinator({
         recoveryKey={view.recoveryKey}
         revealingRecoveryKey={view.revealingRecoveryKey}
         section={state?.section}
+        showUsedQuota={quotaDisplay === "used"}
         savingProviders={view.savingProviders}
         updateActionPending={updateView.pendingAction !== null}
         updateState={updateView.state}

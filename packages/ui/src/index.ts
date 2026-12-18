@@ -68,7 +68,7 @@ export { PanelShell } from "./components/panel-shell";
 export type { PanelShellProps } from "./components/panel-shell";
 export { ProfileCard } from "./components/profile-card";
 export type { ProfileCardProps } from "./components/profile-card";
-export { ProviderCard } from "./components/provider-card";
+export { ProviderCard, type QuotaDisplay } from "./components/provider-card";
 export { ProviderConnectionCard } from "./components/provider-connection-card";
 export type { ProviderConnectionCardProps } from "./components/provider-connection-card";
 export { ProviderMark } from "./components/provider-mark";
