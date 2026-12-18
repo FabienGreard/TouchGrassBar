@@ -129,7 +129,7 @@ function ReceiptDialog(props: ShareReceiptProps) {
       )}
       <DialogDescription aria-live="polite" className="sr-only">
         {labels &&
-          `${labels.displayName}, ${labels.total} ${labels.totalLabel}, average burn rate ${labels.rate}, ${labels.rank}.`}
+          `${labels.displayName}, ${labels.touchGrassId}, ${labels.total} ${labels.totalLabel}, average burn rate ${labels.rate}, ${labels.rank}.`}
       </DialogDescription>
       <div className="relative" aria-busy={pending}>
         <canvas

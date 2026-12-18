@@ -4,6 +4,7 @@ import type { DoomerboardQuery } from "@/native-state/doomerboard-query";
 
 type UsageReceipt = Pick<DoomerboardQuery, "scope" | "windowDays"> & {
   displayName: string;
+  touchGrassId: string;
   rank: number;
   scoreTime: number | undefined;
   tokens: number;
@@ -15,7 +16,15 @@ type ReadReceiptScore = (
 
 const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
 
-function receiptLabels({ displayName, rank, scope, windowDays, scoreTime, tokens }: UsageReceipt) {
+function receiptLabels({
+  displayName,
+  touchGrassId,
+  rank,
+  scope,
+  windowDays,
+  scoreTime,
+  tokens,
+}: UsageReceipt) {
   const time = new Date(scoreTime ?? Date.now());
   const today = windowDays === 1;
   const midnight = new Date(time).setUTCHours(0, 0, 0, 0);
@@ -26,6 +35,7 @@ function receiptLabels({ displayName, rank, scope, windowDays, scoreTime, tokens
   const period = today ? "today" : `in ${windowDays} days`;
   return {
     displayName,
+    touchGrassId: `#${touchGrassId.replace(/^#/, "")}`,
     rank: `#${rank.toLocaleString("en-US")} global`,
     total: compact.format(tokens),
     totalLabel: `${provider}tokens ${period}`,
@@ -119,8 +129,12 @@ async function renderReceipt(
   ctx.fillText(labels.rank, 895 - badgeWidth / 2, 256, badgeWidth - 54);
   ctx.textAlign = "left";
   ctx.font = `bold 62px ${sans}`;
-  ctx.fillText(labels.displayName, 185, 265, 674 - badgeWidth);
+  ctx.fillText(labels.displayName, 185, 244, 674 - badgeWidth);
+  ctx.fillStyle = "#616575";
+  ctx.font = "36px Menlo, monospace";
+  ctx.fillText(labels.touchGrassId, 185, 296, 674 - badgeWidth);
 
+  ctx.fillStyle = ink;
   ctx.textAlign = "center";
   ctx.font = `bold 230px ${sans}`;
   ctx.letterSpacing = "-8px";

@@ -326,6 +326,7 @@ function Doomerboard({
               readReceiptScore={readReceiptScore}
               rank={ownRow.rank}
               displayName={currentProfile.displayName}
+              touchGrassId={currentProfile.touchGrassId}
               scoreTime={scoreTime}
               scope={selection.scope}
               windowDays={selection.windowDays}

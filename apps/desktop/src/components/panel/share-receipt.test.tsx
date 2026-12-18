@@ -68,7 +68,7 @@ test("the receipt uses the display name and global rank without sharing IDs or c
   expect(draw).toHaveBeenCalledExactlyOnceWith(
     expect.any(HTMLCanvasElement),
     {
-      displayName: "Ada",
+      ...profile,
       rank: "#2 global",
       total: "4.2M",
       totalLabel: "Claude tokens in 7 days",
@@ -94,6 +94,7 @@ test("Copy image works without file sharing and supports retry", async () => {
   const copy = await screen.findByRole("button", { name: "Copy image" });
   await waitFor(() => expect(copy.hasAttribute("disabled")).toBe(false));
   expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+  expect(screen.getByRole("dialog").textContent).toContain("Ada, #TG-7K4P9D,");
   expect(screen.getByRole("dialog").textContent).toContain("#103 global");
   fireEvent.click(copy);
   await screen.findByText(/Could not copy/);
@@ -121,7 +122,7 @@ test("canceling the share sheet leaves the preview open and does not copy anythi
 
 test("today's average uses the exact score and elapsed hours since midnight UTC", () => {
   const values: receipt.UsageReceipt = {
-    displayName: "Ada",
+    ...profile,
     rank: 1,
     scope: "combined",
     scoreTime: Date.parse("2026-12-18T03:30:00Z"),
@@ -140,6 +141,7 @@ test("today's average uses the exact score and elapsed hours since midnight UTC"
 test("the receipt shows one usage total for the selected provider and period", () => {
   const labels = receipt.receiptLabels({
     displayName: "Ada",
+    touchGrassId: "TG-7K4P9D",
     rank: 12,
     scope: "codex",
     scoreTime: Date.parse("2026-12-18T12:00:00Z"),
@@ -147,7 +149,7 @@ test("the receipt shows one usage total for the selected provider and period", (
     windowDays: 30,
   });
   expect(labels).toEqual({
-    displayName: "Ada",
+    ...profile,
     rank: "#12 global",
     total: "36M",
     totalLabel: "Codex tokens in 30 days",
@@ -180,7 +182,9 @@ test("switching periods keeps the canvas and buttons in place and blocks stale e
   expect(screen.getByRole("button", { name: "Copy image" }).hasAttribute("disabled")).toBe(true);
   draw.mockResolvedValueOnce(monthly);
   selectPeriod("30 days");
-  await screen.findByText(/90M tokens in 30 days, average burn rate 3M tokens per day, #6 global/);
+  await screen.findByText(
+    /Ada, #TG-7K4P9D, 90M tokens in 30 days, average burn rate 3M tokens per day, #6 global/,
+  );
   finishWeek(null);
   await week;
   fireEvent.click(screen.getByRole("button", { name: "Share" }));
