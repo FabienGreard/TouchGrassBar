@@ -43,6 +43,9 @@ function createTauriBootstrapAdapter(
       });
       if (!outcome.ok) return outcome;
       const result = macResultSchema.safeParse(outcome.value);
+      if (result.success && result.data.kind === "walletUnavailable") {
+        return { ok: false, fault: { code: "wallet-unavailable" } };
+      }
       return result.success && result.data.kind === "connected"
         ? { ok: true, value: undefined }
         : { ok: false, fault: { code: "mac-connection-unavailable" } };

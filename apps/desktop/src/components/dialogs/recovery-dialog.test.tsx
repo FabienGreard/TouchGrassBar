@@ -193,3 +193,20 @@ test("onboarding adds a computer with a pairing code and keeps recovery separate
     expect(onRecover).toHaveBeenCalledWith({ recoveryKey: key, touchGrassId: "TG-ABC234" }),
   );
 });
+
+test("a wallet failure keeps pairing open for retry without blaming the code", async () => {
+  const onOpenChange = vi.fn();
+  const onConnect = vi.fn().mockResolvedValueOnce("wallet-unavailable").mockResolvedValueOnce(true);
+  render(
+    <RecoveryDialog onOpenChange={onOpenChange} onRecover={vi.fn()} onConnect={onConnect} open />,
+  );
+  fireEvent.change(screen.getByLabelText("TouchGrass ID"), { target: { value: "TG-ABC234" } });
+  fireEvent.change(screen.getByLabelText("Pairing code"), { target: { value: "X".repeat(24) } });
+  const submit = screen.getByRole("button", { name: "Add this computer" });
+  fireEvent.click(submit);
+  expect((await screen.findByRole("status")).textContent).toContain("Unlock your wallet");
+  expect(onOpenChange).not.toHaveBeenCalled();
+  fireEvent.click(submit);
+  await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  expect(onConnect.mock.calls[1]).toEqual(onConnect.mock.calls[0]);
+});

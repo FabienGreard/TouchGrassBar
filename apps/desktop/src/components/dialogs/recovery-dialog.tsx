@@ -26,9 +26,11 @@ type MacPairing = {
   touchGrassId: string;
 };
 
+type PairingResult = boolean | "wallet-unavailable";
+
 type RecoveryDialogProps = {
   currentId?: string | undefined;
-  onConnect?: ((credentials: MacPairing) => boolean | Promise<boolean>) | undefined;
+  onConnect?: ((credentials: MacPairing) => PairingResult | Promise<PairingResult>) | undefined;
   onOpenChange: (open: boolean) => void;
   onRecover: (credentials: ProfileRecoveryCredentials) => boolean | Promise<boolean>;
   open: boolean;
@@ -46,14 +48,15 @@ function RecoveryDialog({
   const [touchGrassId, setTouchGrassId] = useState("");
   const [credential, setCredential] = useState("");
   const [useRecovery, setUseRecovery] = useState(false);
-  const [step, setStep] = useState<"enter" | "review" | "pairing" | "recovering" | "failed">(
-    "enter",
-  );
+  const [step, setStep] = useState<
+    "enter" | "review" | "pairing" | "recovering" | "failed" | "wallet-unavailable"
+  >("enter");
   const touchGrassIdInputId = useId();
   const credentialInputId = useId();
   const warningId = useId();
   const credentialInput = useRef<HTMLInputElement>(null);
   const opener = useRef<HTMLElement | null>(null);
+  const failed = step === "failed" || step === "wallet-unavailable";
   const submitting = step === "pairing" || step === "recovering";
   const reviewing = step === "review" || step === "recovering";
   const pairing = step === "pairing" || (!reviewing && !useRecovery && Boolean(onConnect));
@@ -61,8 +64,8 @@ function RecoveryDialog({
   const ready = Boolean(credential.trim()) && (!pairing || Boolean(normalizedId));
 
   useEffect(() => {
-    if (step === "failed") focusAndSelectRecoveryInput(credentialInput.current);
-  }, [step]);
+    if (failed) focusAndSelectRecoveryInput(credentialInput.current);
+  }, [failed]);
 
   function close() {
     setTouchGrassId("");
@@ -84,8 +87,8 @@ function RecoveryDialog({
         pairing && onConnect
           ? await onConnect({ pairingCode: credential.trim(), touchGrassId: normalizedId })
           : await onRecover({ recoveryKey: credential.trim(), touchGrassId: normalizedId });
-      if (recovered) close();
-      else setStep("failed");
+      if (recovered === true) close();
+      else setStep(recovered === "wallet-unavailable" ? recovered : "failed");
     } catch {
       setStep("failed");
     }
@@ -184,7 +187,7 @@ function RecoveryDialog({
                 </label>
                 <Input
                   aria-describedby={
-                    step === "failed" ? `${credentialInputId}-error` : `${credentialInputId}-help`
+                    failed ? `${credentialInputId}-error` : `${credentialInputId}-help`
                   }
                   autoComplete="off"
                   autoFocus={credential.length > 0}
@@ -259,15 +262,17 @@ function RecoveryDialog({
                   {pairing ? "Use a Recovery Key" : "Use a pairing code"}
                 </Button>
               ) : null}
-              {step === "failed" ? (
+              {failed ? (
                 <p
                   className="m-0 font-semibold"
                   id={`${credentialInputId}-error`}
                   role={pairing ? "status" : "alert"}
                 >
-                  {pairing
-                    ? "Could not add this computer. Check the ID and code. Pairing codes expire after five minutes."
-                    : "Could not connect this computer. Check the key and ID, then try again."}
+                  {step === "wallet-unavailable"
+                    ? "Cannot access secure storage. Unlock your wallet and try again."
+                    : pairing
+                      ? "Could not add this computer. Check the ID and code. Pairing codes expire after five minutes."
+                      : "Could not connect this computer. Check the key and ID, then try again."}
                 </p>
               ) : null}
             </>

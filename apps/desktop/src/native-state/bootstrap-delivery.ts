@@ -7,7 +7,8 @@ type BootstrapPortFaultCode =
   | "bootstrap-state-unavailable"
   | "mac-connection-unavailable"
   | "profile-recovery-unavailable"
-  | "surface-unavailable";
+  | "surface-unavailable"
+  | "wallet-unavailable";
 
 type BootstrapPortOutcome<Value> =
   | { ok: true; value: Value }
@@ -34,7 +35,7 @@ function createBootstrapDelivery(port: BootstrapPort) {
     submitting: false,
   };
   let readInFlight: Promise<void> | null = null;
-  let submissionInFlight: Promise<boolean> | null = null;
+  let submissionInFlight: Promise<boolean | "wallet-unavailable"> | null = null;
   const listeners = new Set<() => void>();
 
   const publish = (next: BootstrapDeliverySnapshot) => {
@@ -77,7 +78,9 @@ function createBootstrapDelivery(port: BootstrapPort) {
           : await port.recoverProfile(credentials);
       if (!recovered.ok) {
         publish({ ...current, submitting: false });
-        return false;
+        return recovered.fault.code === "wallet-unavailable"
+          ? ("wallet-unavailable" as const)
+          : false;
       }
       // A failed refresh must not prompt for the consumed key or pairing code.
       const state = await port.read();
@@ -130,7 +133,8 @@ function createBootstrapDelivery(port: BootstrapPort) {
     },
     read,
     connectMac: (credentials: MacPairing) => openExistingProfile(credentials),
-    recoverProfile: (credentials: ProfileRecoveryCredentials) => openExistingProfile(credentials),
+    recoverProfile: async (credentials: ProfileRecoveryCredentials) =>
+      (await openExistingProfile(credentials)) === true,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);

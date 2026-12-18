@@ -193,6 +193,7 @@ fn recovery_key_suffix(key: &Secret) -> String {
 enum ProfileErrorKind {
     AuthorityRejected,
     CommitRejected,
+    WalletUnavailable,
     Other,
 }
 
@@ -203,10 +204,18 @@ pub(crate) struct ProfileError {
 }
 
 impl ProfileError {
-    const fn message(message: &'static str) -> Self {
+    pub(crate) const fn message(message: &'static str) -> Self {
         Self {
             kind: ProfileErrorKind::Other,
             message,
+        }
+    }
+
+    pub(crate) fn pairing_failure(self) -> MacResult {
+        if self.kind == ProfileErrorKind::WalletUnavailable {
+            MacResult::WalletUnavailable
+        } else {
+            MacResult::Unavailable
         }
     }
 
@@ -328,7 +337,10 @@ impl SecretCustody for MacKeychain {
 /// error and never a missing secret. A service with no stored collection holds
 /// no secrets. The first write asks the wallet to create the default collection.
 #[cfg(target_os = "linux")]
-pub(crate) struct LinuxSecretService;
+pub(crate) enum LinuxSecretService {
+    Interactive,
+    StatusOnly,
+}
 
 #[cfg(target_os = "linux")]
 impl LinuxSecretService {
@@ -356,15 +368,32 @@ impl LinuxSecretService {
             .any(|collection| Some(&collection.path) != session.as_ref()))
     }
 
-    /// Report if a read can finish without an unlock prompt.
-    fn is_unlocked() -> bool {
-        Self::connect()
-            .and_then(|service| service.get_default_collection()?.is_locked())
-            .is_ok_and(|locked| !locked)
+    // Check both the collection and each item at the time of access.
+    // The wallet can lock again between reads.
+    fn ensure_access(
+        &self,
+        locked: bool,
+        unlock: impl FnOnce() -> Result<(), dbus_secret_service::Error>,
+    ) -> Result<(), dbus_secret_service::Error> {
+        if !locked {
+            return Ok(());
+        }
+        match self {
+            Self::StatusOnly => Err(dbus_secret_service::Error::Locked),
+            Self::Interactive => unlock(),
+        }
+    }
+
+    fn unavailable(_: dbus_secret_service::Error) -> ProfileError {
+        ProfileError {
+            kind: ProfileErrorKind::WalletUnavailable,
+            message: "secure custody unavailable",
+        }
     }
 
     /// Returns `None` if the service has no stored collection and `create` is false.
     fn with_collection<T>(
+        &self,
         kind: SecretKind,
         create: bool,
         operation: impl FnOnce(
@@ -386,7 +415,7 @@ impl LinuxSecretService {
             ("service", configuration.service),
             ("account", policy.account),
         ]);
-        let unavailable = |_| ProfileError::message("secure custody unavailable");
+        let unavailable = Self::unavailable;
         let service = Self::connect().map_err(unavailable)?;
         let collection = match service.get_default_collection() {
             Err(Error::NoResult)
@@ -401,7 +430,10 @@ impl LinuxSecretService {
         }
         .map_err(unavailable)?;
         // A locked collection can hide its items from a search.
-        collection.ensure_unlocked().map_err(unavailable)?;
+        self.ensure_access(collection.is_locked().map_err(unavailable)?, || {
+            collection.unlock()
+        })
+        .map_err(unavailable)?;
         operation(&collection, attributes)
             .map(Some)
             .map_err(unavailable)
@@ -411,7 +443,7 @@ impl LinuxSecretService {
 #[cfg(target_os = "linux")]
 impl SecretCustody for LinuxSecretService {
     fn delete(&self, kind: SecretKind) -> Result<(), ProfileError> {
-        Self::with_collection(kind, false, |collection, attributes| {
+        self.with_collection(kind, false, |collection, attributes| {
             for item in collection.search_items(attributes)? {
                 item.delete()?;
             }
@@ -421,12 +453,12 @@ impl SecretCustody for LinuxSecretService {
     }
 
     fn read(&self, kind: SecretKind) -> Result<Option<Secret>, ProfileError> {
-        let value = Self::with_collection(kind, false, |collection, attributes| match collection
+        let value = self.with_collection(kind, false, |collection, attributes| match collection
             .search_items(attributes)?
             .first()
         {
             Some(item) => {
-                item.ensure_unlocked()?;
+                self.ensure_access(item.is_locked()?, || item.unlock())?;
                 item.get_secret().map(Some)
             }
             None => Ok(None),
@@ -443,7 +475,7 @@ impl SecretCustody for LinuxSecretService {
 
     fn write(&self, kind: SecretKind, value: &Secret) -> Result<(), ProfileError> {
         let label = format!("TouchGrassBar {}", keychain_policy(kind).account);
-        Self::with_collection(kind, true, |collection, attributes| {
+        self.with_collection(kind, true, |collection, attributes| {
             collection
                 .create_item(
                     &label,
@@ -459,7 +491,7 @@ impl SecretCustody for LinuxSecretService {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use LinuxSecretService as PlatformCustody;
+pub(crate) use LinuxSecretService::Interactive as PlatformCustody;
 #[cfg(target_os = "macos")]
 pub(crate) use MacKeychain as PlatformCustody;
 
@@ -473,12 +505,11 @@ fn visible_recovery_key(custody: &dyn SecretCustody) -> Result<Option<Secret>, P
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn production_recovery_key_suffix(lifecycle: &DesktopLifecycle) -> Option<String> {
     lifecycle.ready_touch_grass_id()?;
-    // Settings reads this on the main thread. Do not wait there for a prompt.
     #[cfg(target_os = "linux")]
-    if !LinuxSecretService::is_unlocked() {
-        return None;
-    }
-    visible_recovery_key(&PlatformCustody)
+    let custody = LinuxSecretService::StatusOnly;
+    #[cfg(target_os = "macos")]
+    let custody = PlatformCustody;
+    visible_recovery_key(&custody)
         .ok()
         .flatten()
         .map(|key| recovery_key_suffix(&key))
@@ -878,6 +909,7 @@ pub(crate) enum MacOperation {
 )]
 pub(crate) enum MacResult {
     Connected,
+    WalletUnavailable,
     Unavailable,
     Pair {
         #[schemars(regex(
@@ -2758,14 +2790,47 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settings_never_prompts_when_the_wallet_locks_between_reads() {
+        let status = LinuxSecretService::StatusOnly;
+        status
+            .ensure_access(false, || panic!("unexpected prompt"))
+            .unwrap();
+        let error = status
+            .ensure_access(true, || panic!("unexpected prompt"))
+            .unwrap_err();
+        assert!(matches!(error, dbus_secret_service::Error::Locked));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dismissing_the_wallet_prompt_returns_a_distinct_pairing_failure() {
+        let error = LinuxSecretService::Interactive
+            .ensure_access(true, || Err(dbus_secret_service::Error::Prompt))
+            .unwrap_err();
+        assert!(matches!(
+            LinuxSecretService::unavailable(error).pairing_failure(),
+            MacResult::WalletUnavailable
+        ));
+        assert!(matches!(
+            ProfileError::message(MAC_UNAVAILABLE).pairing_failure(),
+            MacResult::Unavailable
+        ));
+    }
+
     /// Run this test on a private session bus with no stored collection.
     #[test]
     #[ignore = "needs a disposable Secret Service"]
     #[cfg(target_os = "linux")]
     fn secret_service_with_no_stored_collection_has_no_secrets() {
-        let custody = LinuxSecretService;
+        let custody = LinuxSecretService::Interactive;
         let kind = SecretKind::InstallationCredential;
-        assert!(!LinuxSecretService::is_unlocked());
+        assert!(
+            visible_recovery_key(&LinuxSecretService::StatusOnly)
+                .unwrap()
+                .is_none()
+        );
         assert!(custody.read(kind).unwrap().is_none());
         custody.delete(kind).unwrap();
     }
@@ -2775,7 +2840,7 @@ mod tests {
     #[ignore = "needs a disposable Secret Service"]
     #[cfg(target_os = "linux")]
     fn secret_service_keeps_replaces_and_deletes_a_secret() {
-        let custody = LinuxSecretService;
+        let custody = LinuxSecretService::Interactive;
         let kind = SecretKind::InstallationCredential;
         assert!(custody.read(kind).unwrap().is_none());
         custody.delete(kind).unwrap();

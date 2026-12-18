@@ -434,14 +434,14 @@ impl ProfileRuntime {
     fn manage_macs<T>(
         &self,
         operation: impl FnOnce(&profile::ProfileCoordinator) -> Result<T, profile::ProfileError>,
-    ) -> Result<T, String> {
-        let unavailable = || "Connected Macs unavailable".to_owned();
+    ) -> Result<T, profile::ProfileError> {
+        let unavailable = || profile::ProfileError::message("Connected Macs unavailable");
         if self.online_gate.is_paused() {
             return Err(unavailable());
         }
         let _attempt = self.admission.try_start(None).ok_or_else(unavailable)?;
         let coordinator = self.coordinator.lock().map_err(|_| unavailable())?;
-        operation(&coordinator).map_err(|_| unavailable())
+        operation(&coordinator)
     }
 
     fn reveal_recovery_key(
@@ -1231,10 +1231,11 @@ async fn connect_mac(
     let pairing_code = profile::Secret::new(pairing_code);
     let runtime = profile_runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let Ok(linked) = runtime
+        let linked = match runtime
             .manage_macs(|coordinator| coordinator.connect_mac(&touch_grass_id, &pairing_code))
-        else {
-            return profile::MacResult::Unavailable;
+        {
+            Ok(linked) => linked,
+            Err(error) => return error.pairing_failure(),
         };
         if runtime
             .usage_sync
@@ -1373,7 +1374,8 @@ fn settings_state_with_recovery_key_suffix(
     state
 }
 
-#[tauri::command]
+#[cfg_attr(target_os = "linux", tauri::command(async))]
+#[cfg_attr(not(target_os = "linux"), tauri::command)]
 fn get_settings_state(
     window: WebviewWindow,
     app: AppHandle,
@@ -1388,7 +1390,8 @@ fn get_settings_state(
     ))
 }
 
-#[tauri::command]
+#[cfg_attr(target_os = "linux", tauri::command(async))]
+#[cfg_attr(not(target_os = "linux"), tauri::command)]
 fn set_launch_at_login(
     window: WebviewWindow,
     app: AppHandle,
@@ -1517,7 +1520,8 @@ async fn set_provider_account_connected(
     }
 }
 
-#[tauri::command]
+#[cfg_attr(target_os = "linux", tauri::command(async))]
+#[cfg_attr(not(target_os = "linux"), tauri::command)]
 fn set_provider_enabled(
     window: WebviewWindow,
     app: AppHandle,
@@ -1591,6 +1595,7 @@ async fn list_profile_macs(
     })
     .await
     .map_err(|_| "Connected Macs unavailable".to_owned())?
+    .map_err(|_| "Connected Macs unavailable".to_owned())
 }
 
 async fn rotate_recovery_key(
@@ -1609,7 +1614,8 @@ async fn rotate_recovery_key(
         })
     })
     .await
-    .map_err(|_| "Recovery Key unavailable".to_owned())??;
+    .map_err(|_| "Recovery Key unavailable".to_owned())?
+    .map_err(|_| "Recovery Key unavailable".to_owned())?;
     Ok(settings_state_with_recovery_key_suffix(
         &lifecycle,
         launch_at_login_state(&app),
