@@ -94,7 +94,12 @@ Distinct records of 30 and 20 more tokens increase it to 190 in either order.
 If an account total can include local work, adding the two could count the
 work twice. Keep the known lower bound and mark incomplete coverage when the
 overlap is unresolved. The total can be low until more evidence arrives.
-Withhold the cost if no snapshot covers the merged total.
+Keep the stored daily cost empty if no snapshot covers the merged total.
+The leaderboard can still show a modeled estimate from the priced part of
+the day. Add Claude prices only when all message batches are complete and
+their counts sum to the distinct local work total. Otherwise use one priced
+snapshot and report its share of the total. Never add overlapping account
+reports or charge for the remaining tokens.
 
 Send up to 256 keys for one provider and day per request. Acknowledge only
 the values that the server accepted. A changed value stays pending. Pending

@@ -2,12 +2,13 @@ import type { GenericId } from "convex/values";
 
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
-import { trustedDevices } from "./profile";
+import { MAX_TRUSTED_MACS, trustedDevices } from "./profile";
 import { doomerboard, doomerboardKey } from "./doomerboard";
 import {
   SCOPES,
   WINDOWS,
   boardKey,
+  rankingDayAt,
   subtractRankingDays,
   type ApiEquivalentCost,
   type ScoreScope,
@@ -110,6 +111,83 @@ export function calculateScore(
   return {
     apiEquivalentCost,
     tokenScore,
+  };
+}
+
+// Keep the stored daily amount strict for recovery. A public estimate can also
+// show the priced part of a merged day, including days recorded by older apps.
+async function mergedDayCost(
+  ctx: MutationCtx,
+  day: Doc<"userDailyUsage">,
+  devices: Doc<"devices">[],
+): Promise<ApiEquivalentCost | null> {
+  const total = day.observedTokens;
+  if (!total || day.recoveryBaseline || day.retiredTokens) return null;
+  if (!day.localTokens && !day.accountTokens && devices.length < 2) return null;
+
+  const copies = await ctx.db
+    .query("usageBuckets")
+    .withIndex("by_tokenmaxxerId_provider_rankingDay_linked_keyed_observedTokens", (q) =>
+      q
+        .eq("tokenmaxxerId", day.tokenmaxxerId)
+        .eq("provider", day.provider)
+        .eq("rankingDay", day.rankingDay),
+    )
+    .take(MAX_TRUSTED_MACS + 1);
+  // Skip truncated sets, recovery segments and late transfers.
+  if (copies.length > MAX_TRUSTED_MACS || copies.filter((b) => !b.linked).length > 1) return null;
+  for (const copy of copies) {
+    const device = devices.find((d) => d._id === copy.deviceId);
+    if (
+      !device ||
+      (device.generation > 1 &&
+        rankingDayAt(device.createdAt) === day.rankingDay &&
+        rankingDayAt(copy.syncedAt) !== day.rankingDay)
+    ) {
+      return null;
+    }
+  }
+
+  // An unpriced primary can tie a priced copy of the same work.
+  for (const copy of copies) {
+    if (copy.observedTokens !== total) continue;
+    const cost = copy.apiEquivalentCost ?? copy.retainedApiEquivalentCost;
+    if (cost) return cost;
+  }
+
+  // Completed Claude batches confirm the per-Mac totals. Combine them only
+  // when their sum reconciles with the distinct message count for this day.
+  if (
+    day.provider === "claude" &&
+    day.localTokens === total &&
+    !day.accountTokens &&
+    copies.length > 1 &&
+    copies.every((b) => b.keyed) &&
+    copies.reduce((sum, b) => sum + b.observedTokens, 0) === total
+  ) {
+    // Keys are scoped to the Profile. The server cannot prove which Mac
+    // owned each message, so a sum across Macs is still an estimate.
+    const cost = calculateScore(copies, day.provider, 1, day.rankingDay).apiEquivalentCost;
+    return cost && { ...cost, quality: "modeled", coveragePercent: cost.coveragePercent ?? 100 };
+  }
+
+  // Copies can overlap. Use one current price, without charging for the gap.
+  let best: Doc<"usageBuckets"> | undefined;
+  for (const copy of copies) {
+    if (
+      copy.apiEquivalentCost &&
+      copy.observedTokens < total &&
+      copy.observedTokens > (best?.observedTokens ?? 0)
+    ) {
+      best = copy;
+    }
+  }
+  if (!best?.apiEquivalentCost) return null;
+  const cost = best.apiEquivalentCost;
+  return {
+    ...cost,
+    quality: "modeled",
+    coveragePercent: ((cost.coveragePercent ?? 100) * best.observedTokens) / total,
   };
 }
 
@@ -233,6 +311,11 @@ export async function recomputeScores(
         ),
     )
   ).flat();
+  await Promise.all(
+    dailyRows.map(async (row) => {
+      row.apiEquivalentCost ??= await mergedDayCost(ctx, row, devices);
+    }),
+  );
   const publicUsages = await ctx.db
     .query("publicUsages")
     .withIndex("by_tokenmaxxer_id", (q) => q.eq("tokenmaxxerId", tokenmaxxer._id))
