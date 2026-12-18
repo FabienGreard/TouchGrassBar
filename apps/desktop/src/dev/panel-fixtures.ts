@@ -1,5 +1,7 @@
 import type { CurrentProfile, DoomerboardRow } from "@/components/panel/doomerboard";
 
+import type { DoomerboardQuery } from "@/native-state/doomerboard-query";
+
 export const currentDoomerboardRows = [
   {
     apiEquivalentCost: "≈ $214.96",
@@ -14,7 +16,8 @@ export const currentDoomerboardRows = [
     displayName: "Fabien",
     note: "YOU",
     rank: 2,
-    tokenScore: "12.8M",
+    observedTokens: 14_800_000,
+    tokenScore: "14.8M",
     touchGrassId: "#TG-7K4P9D",
   },
   {
@@ -61,6 +64,39 @@ export const currentDoomerboardRows = [
     touchGrassId: "#TG-SLEEP8",
   },
 ] as const satisfies readonly DoomerboardRow[];
+
+// Match the personal usage totals in the browser preview for every selection.
+export function previewDoomerboardRows({
+  scope,
+  windowDays,
+}: DoomerboardQuery): readonly DoomerboardRow[] {
+  if (scope === "combined" && windowDays === 1) return currentDoomerboardRows;
+  const totals = {
+    combined: { 1: 14.8, 7: 79.4, 30: 304.6 },
+    codex: { 1: 12.8, 7: 71.4, 30: 284.6 },
+    claude: { 1: 2, 7: 8, 30: 20 },
+  };
+  const tokens = totals[scope][windowDays];
+  const selfRank = { 1: 2, 7: 1, 30: 3 }[windowDays];
+  const rows = [...currentDoomerboardRows];
+  rows.splice(1, 1);
+  rows.splice(selfRank - 1, 0, currentDoomerboardRows[1]);
+  return rows.map((row, index) => {
+    const rank = index + 1;
+    const millions = tokens * 1.2 ** (selfRank - rank);
+    const entry: DoomerboardRow = {
+      displayName: row.displayName,
+      touchGrassId: row.touchGrassId,
+      rank,
+      tokenScore: `${Number(millions.toFixed(1))}M`,
+    };
+    if (rank === selfRank) {
+      entry.note = "YOU";
+      entry.observedTokens = Math.round(tokens * 1_000_000);
+    }
+    return entry;
+  });
+}
 
 export const myTokenmaxxerRows = [
   {

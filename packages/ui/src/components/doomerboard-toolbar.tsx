@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { CodingProvider } from "@touchgrass/contracts";
 
 import { InviteIcon } from "../icons";
@@ -97,6 +98,7 @@ function DoomerboardToolbar({
   period,
   provider,
   providers,
+  shareAction,
 }: {
   audience: DoomerboardAudience;
   copyStatus?: CopyStatus;
@@ -110,6 +112,7 @@ function DoomerboardToolbar({
   period: string;
   provider: string;
   providers: readonly DoomerboardProvider[];
+  shareAction?: ReactNode;
 }) {
   const providerOptions: QueryOption[] = [
     { label: "Combined", value: "combined" },
@@ -177,18 +180,21 @@ function DoomerboardToolbar({
             Global
           </SegmentedControlItem>
         </SegmentedControl>
-        {onAddFriend ? (
-          <Button
-            aria-label="Add friend"
-            onClick={onAddFriend}
-            size="icon"
-            title="Add friend"
-            type="button"
-            variant="primary"
-          >
-            <InviteIcon aria-hidden="true" />
-          </Button>
-        ) : null}
+        <div className="flex items-center gap-1.5">
+          {shareAction}
+          {onAddFriend ? (
+            <Button
+              aria-label="Add friend"
+              onClick={onAddFriend}
+              size="icon"
+              title="Add friend"
+              type="button"
+              variant="primary"
+            >
+              <InviteIcon aria-hidden="true" />
+            </Button>
+          ) : null}
+        </div>
       </div>
     </>
   );

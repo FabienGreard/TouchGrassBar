@@ -4,7 +4,7 @@ import type {
   UpdateState,
 } from "@touchgrass/contracts";
 import { PanelShell } from "@touchgrass/ui";
-import { useRef } from "react";
+import { useState } from "react";
 
 import { AddTokenmaxxerDialog } from "@/components/dialogs/add-tokenmaxxer-dialog";
 import type { AddTokenmaxxerFailure } from "@/components/dialogs/add-tokenmaxxer";
@@ -16,6 +16,7 @@ import {
 import { LoadingPanel } from "@/components/panel/loading-panel";
 import { PanelHeader, type PanelUpdateAction } from "@/components/panel/panel-header";
 import { ProviderCard, type PanelAccountActions } from "@/components/panel/provider-card";
+import type { ReadReceiptScore } from "./usage-receipt";
 import { UsageOverview } from "@/components/panel/usage-overview";
 import { defaultDoomerboardQuery, type DoomerboardQuery } from "@/native-state/doomerboard-query";
 
@@ -82,6 +83,7 @@ type PanelViewProps = {
   addTokenmaxxerSubmitting?: boolean | undefined;
   currentProfile?: CurrentProfile | null | undefined;
   doomerboardLoading?: boolean | undefined;
+  doomerboardScoreTime?: number | undefined;
   doomerboardRows?: readonly DoomerboardRow[] | undefined;
   doomerboardSelection?: DoomerboardQuery | undefined;
   error: boolean;
@@ -95,6 +97,7 @@ type PanelViewProps = {
   onRemoveFriend?: ((touchGrassId: string) => Promise<boolean>) | undefined;
   onSettings: () => void;
   onUpdate?: (() => void) | undefined;
+  readReceiptScore?: ReadReceiptScore | undefined;
   refreshing: boolean;
   state: SanitizedDesktopState | null;
   tokenmaxxerRows?: readonly DoomerboardRow[] | undefined;
@@ -109,6 +112,7 @@ function PanelView({
   addTokenmaxxerSubmitting = false,
   currentProfile,
   doomerboardLoading = false,
+  doomerboardScoreTime,
   doomerboardRows,
   doomerboardSelection = defaultDoomerboardQuery,
   error,
@@ -122,24 +126,21 @@ function PanelView({
   onRemoveFriend,
   onSettings,
   onUpdate = () => undefined,
+  readReceiptScore,
   refreshing,
   state,
   tokenmaxxerRows,
   updateActionPending = false,
   updateState = null,
 }: PanelViewProps) {
-  const panelContainerRef = useRef<HTMLElement>(null);
+  const [dialogContainer, setDialogContainer] = useState<HTMLDivElement | null>(null);
   const visibleProviders: ProviderPresentation[] = state?.providers ?? [];
   const updateAction = updateActionPresentation(updateState, updateActionPending);
 
   return (
-    <>
+    <div className="relative w-fit max-w-full">
       <div data-slot="panel-viewport">
-        <PanelShell
-          data-glass={nativeGlass ? "true" : "false"}
-          glass={nativeGlass}
-          ref={panelContainerRef}
-        >
+        <PanelShell data-glass={nativeGlass ? "true" : "false"} glass={nativeGlass}>
           <PanelHeader
             error={error}
             onAddTokenmaxxer={() => onAddTokenmaxxerOpenChange(true)}
@@ -178,7 +179,10 @@ function PanelView({
                 onRemoveFriend={onRemoveFriend}
                 onSelectionChange={onDoomerboardSelectionChange}
                 onSelectionIntent={onDoomerboardSelectionIntent}
+                portalContainer={dialogContainer}
                 providers={visibleProviders}
+                readReceiptScore={readReceiptScore}
+                scoreTime={doomerboardScoreTime}
                 rows={doomerboardRows}
                 selection={doomerboardSelection}
                 tokenmaxxerRows={tokenmaxxerRows}
@@ -187,6 +191,12 @@ function PanelView({
           )}
         </PanelShell>
       </div>
+      {/* Keep dialogs centered over the visible panel when the content scrolls. */}
+      <div
+        className="[container-type:size] absolute inset-0 z-50 overflow-hidden rounded-panel empty:hidden"
+        data-slot="panel-dialogs"
+        ref={setDialogContainer}
+      />
       <AddTokenmaxxerDialog
         failure={addTokenmaxxerFailure}
         key={addTokenmaxxerOpen ? "open" : "closed"}
@@ -194,10 +204,10 @@ function PanelView({
         onInputChange={onAddTokenmaxxerInputChange}
         onOpenChange={onAddTokenmaxxerOpenChange}
         open={addTokenmaxxerOpen}
-        portalContainer={panelContainerRef.current}
+        portalContainer={dialogContainer}
         submitting={addTokenmaxxerSubmitting}
       />
-    </>
+    </div>
   );
 }
 
