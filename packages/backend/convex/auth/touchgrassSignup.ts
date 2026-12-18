@@ -6,6 +6,7 @@ import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { internalMutation } from "../_generated/server";
 import { installationCredentialDigest, macPairingDigest } from "../model/profile";
+import type { ComputerPlatform } from "../model/values";
 import type { MacCredential } from "./trustedMacs";
 import { TOUCH_GRASS_ID_ALPHABET, validTouchGrassId } from "../model/touchGrassId";
 
@@ -53,6 +54,7 @@ export type TouchGrassPolicyPort = {
   claimLinkedMac: (args: {
     installationDigest: string;
     pairingDigest: string | null;
+    platform?: ComputerPlatform;
     touchGrassId: string;
   }) => Promise<{
     activeMacActivatedAt: number;
@@ -61,6 +63,7 @@ export type TouchGrassPolicyPort = {
     displayName: string;
     touchGrassId: string;
   } | null>;
+  recordPlatform: (args: MacCredential & { platform: ComputerPlatform }) => Promise<null>;
   authorizeMac: (
     args: MacCredential & { sessionId: string; authSubject: string },
   ) => Promise<boolean>;
@@ -70,7 +73,9 @@ export type TouchGrassPolicyPort = {
   macAccess: (args: MacCredential & { listAt: number | null }) => Promise<{
     authSubject: string;
     digest: string | null;
+    platform: ComputerPlatform | null;
     macs: {
+      platform: ComputerPlatform | null;
       generation: number;
       activatedAt: number;
       current: boolean;
@@ -413,6 +418,12 @@ async function failedCredentialKeys(
   return { ipKey, touchGrassIdKey };
 }
 
+// Older apps do not report a platform. Ignore a value that this server does not know.
+function reportedPlatform(body: unknown): ComputerPlatform | undefined {
+  const platform = boundedStringField(body, "platform", 16);
+  return platform === "macos" || platform === "linux" ? platform : undefined;
+}
+
 async function checkMac(policy: TouchGrassPolicyPort, secret: string, body: unknown, list = false) {
   const touchGrassId = boundedStringField(body, "touchGrassId", 9);
   const credential = boundedStringField(body, "installationCredential", 52);
@@ -432,7 +443,14 @@ async function checkMac(policy: TouchGrassPolicyPort, secret: string, body: unkn
   const access = proof
     ? await policy.macAccess({ ...proof, listAt: list ? Date.now() : null })
     : null;
-  if (proof && access) return { proof, access };
+  if (proof && access) {
+    const platform = reportedPlatform(body);
+    // The label is optional. A failed write must not block access.
+    if (platform && platform !== access.platform) {
+      await policy.recordPlatform({ ...proof, platform }).catch(() => null);
+    }
+    return { proof, access };
+  }
   const keys = await failedCredentialKeys(secret, ipAddress, touchGrassId, "renew:");
   const reservationId = await policy.reserveCredentialAttempt(keys).catch(() => null);
   if (!reservationId) rejectRateLimitedCredential();
@@ -488,11 +506,13 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
                 installationCredentialDigest: await installationCredentialDigest(credential),
               }
             : null;
+        const platform = reportedPlatform(ctx.body);
         const claim =
           proof && code
             ? await policy.claimLinkedMac({
                 installationDigest: proof.installationCredentialDigest,
                 pairingDigest: await macPairingDigest(code).catch(() => null),
+                ...(platform ? { platform } : {}),
                 touchGrassId: proof.touchGrassId,
               })
             : null;
@@ -587,6 +607,7 @@ export function touchGrassSignup(policy: TouchGrassPolicyPort): BetterAuthPlugin
               lastSyncedAt: mac.lastSyncedAt,
               incomplete: mac.incomplete,
               generation: mac.generation,
+              platform: mac.platform ?? "unknown",
               current: mac.current,
               hasCurrentKey: mac.current && hasCurrentKey,
             })),

@@ -6,6 +6,7 @@ import { diagnosticReportValidator } from "./model/diagnosticValues";
 import {
   apiEquivalentCostValidator as apiEquivalentCost,
   apiEquivalentCostValueValidator,
+  computerPlatformValidator as computerPlatform,
   correctionReasonValidator as correctionReason,
   coverageValidator as coverage,
   evidenceBasisValidator as evidenceBasis,
@@ -62,6 +63,7 @@ export default defineSchema({
     .index("by_last_synced_at", ["lastSyncedAt"]),
 
   devices: defineTable({
+    platform: v.optional(computerPlatform),
     linkedSessionId: v.optional(v.string()),
     linked: v.optional(v.boolean()),
     tokenmaxxerId: v.id("tokenmaxxers"),

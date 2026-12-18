@@ -140,7 +140,7 @@ A generated private credential that proves ownership of a Profile. Pairing leave
 _Avoid_: Private ID, password, recovery code
 
 **Active Mac**:
-A TouchGrassBar installation authorized to synchronize a Tokenmaxxer's usage. Several Macs can contribute to one Profile. The app calls these trusted installations **Connected Macs**. Each uses a separate installation credential in Keychain.
+A TouchGrassBar installation authorized to synchronize a Tokenmaxxer's usage. Several Macs can contribute to one Profile. The app calls these trusted installations **Connected computers**. An Active Mac can run macOS or Linux. Each uses a separate installation credential in Keychain.
 _Avoid_: Primary device, hardware fingerprint
 
 **Active Mac Generation**:

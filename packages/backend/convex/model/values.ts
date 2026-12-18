@@ -5,6 +5,7 @@ export const MAX_SAVED_TOKENMAXXERS = 100;
 export const providerValidator = v.union(v.literal("codex"), v.literal("claude"));
 export const scoreScopeValidator = v.union(providerValidator, v.literal("combined"));
 export const scoreWindowValidator = v.union(v.literal(1), v.literal(7), v.literal(30));
+export const computerPlatformValidator = v.union(v.literal("macos"), v.literal("linux"));
 export const coverageValidator = v.union(v.literal("complete"), v.literal("partial"));
 export const evidenceBasisValidator = v.union(
   v.literal("provider-reported"),
@@ -43,6 +44,7 @@ export const usageSnapshotValidator = v.object({
 });
 
 export type Provider = Infer<typeof providerValidator>;
+export type ComputerPlatform = Infer<typeof computerPlatformValidator>;
 export type ScoreScope = Infer<typeof scoreScopeValidator>;
 export type ScoreWindow = Infer<typeof scoreWindowValidator>;
 export type ApiEquivalentCost = Infer<typeof apiEquivalentCostValueValidator>;

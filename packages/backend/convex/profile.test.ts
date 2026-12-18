@@ -1379,6 +1379,32 @@ test("adding a Mac preserves the first session and its pending uploads", async (
   ]);
 });
 
+test("trusted computers report their operating system", async () => {
+  const t = recoveryBackend();
+  const first = await createRecoverableProfile(t);
+  const second = await pairMac(t, first, "B");
+  const owner = {
+    touchGrassId: second.touchGrassId,
+    installationCredential: INSTALLATION_CREDENTIAL,
+  };
+  const platforms = async (body: Record<string, unknown>) => {
+    const { macs } = await json(await profilePost(t, "mac/list", body));
+    return (macs as { platform: string }[]).map(({ platform }) => platform);
+  };
+  expect(await platforms(second)).toEqual(["unknown", "unknown"]);
+  expect((await profilePost(t, "mac/session", { ...second, platform: "linux" })).status).toBe(200);
+  expect(await platforms(owner)).toEqual(["unknown", "linux"]);
+  await platforms({ ...owner, platform: "macos" });
+  expect(await platforms(second)).toEqual(["macos", "linux"]);
+  // An unknown or missing value keeps the last known platform.
+  await platforms({ ...owner, platform: "my-computer-name" });
+  expect(await platforms(owner)).toEqual(["macos", "linux"]);
+  // A rejected credential cannot change a label.
+  const rejected = { ...owner, installationCredential: "Z".repeat(52), platform: "linux" };
+  expect((await profilePost(t, "mac/list", rejected)).status).toBe(401);
+  expect(await platforms(owner)).toEqual(["macos", "linux"]);
+});
+
 async function openMac(
   t: ReturnType<typeof testBackend>,
   mac: { touchGrassId: string; installationCredential: string },

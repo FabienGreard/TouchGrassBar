@@ -121,11 +121,11 @@ function RecoveryDialog({
       >
         <div className="relative px-8 text-center">
           <DialogTitle className="m-0 text-[14px] font-bold">
-            {pairing ? "Add this Mac" : "Recover your Profile"}
+            {pairing ? "Add this computer" : "Recover your Profile"}
           </DialogTitle>
           <DialogDescription className="mt-1 mb-0 text-[10px] leading-4 text-pearl-muted contrast-more:text-pearl-ink">
             {pairing
-              ? "Keep your other Macs connected to this Profile."
+              ? "Keep your other computers connected to this Profile."
               : reviewing
                 ? "Check what will change before you confirm."
                 : "If you forgot your TouchGrass ID, leave it blank."}
@@ -160,20 +160,20 @@ function RecoveryDialog({
             >
               {currentId && currentId !== normalizedId ? (
                 <p className="mt-0 mb-1 font-semibold">
-                  Save the key for {currentId} before you switch Profiles on this Mac.
+                  Save the key for {currentId} before you switch Profiles on this computer.
                 </p>
               ) : null}
               <p className="m-0">
-                All other Macs will sign out. They cannot send pending uploads. Usage can be partial
-                if some data never reached the server.
+                All other computers will sign out. They cannot send pending uploads. Usage can be
+                partial if some data never reached the server.
               </p>
               <p className="mt-1 mb-0">
                 You keep synced usage and My Tokenmaxxers. Connect Claude and Codex accounts on this
-                Mac.
+                computer.
               </p>
               <p className="mt-1 mb-0 font-semibold">
                 This replaces your key. Save the new Recovery Key from Settings → Profile on this
-                Mac.
+                computer.
               </p>
             </div>
           ) : (
@@ -208,8 +208,8 @@ function RecoveryDialog({
                   id={`${credentialInputId}-help`}
                 >
                   {pairing
-                    ? "On a trusted Mac, open Settings → Profile and select Add a Mac. The code works once and expires in five minutes."
-                    : "On a trusted Mac, open Settings → Profile to view or replace the key. Without a trusted Mac or the current key, you cannot recover this Profile."}
+                    ? "On a trusted computer, open Settings → Profile and select Add a computer. The code works once and expires in five minutes."
+                    : "On a trusted computer, open Settings → Profile to view or replace the key. Without a trusted computer or the current key, you cannot recover this Profile."}
                 </p>
               </div>
               <div>
@@ -266,8 +266,8 @@ function RecoveryDialog({
                   role={pairing ? "status" : "alert"}
                 >
                   {pairing
-                    ? "Could not add this Mac. Check the ID and code. Pairing codes expire after five minutes."
-                    : "Could not connect this Mac. Check the key and ID, then try again."}
+                    ? "Could not add this computer. Check the ID and code. Pairing codes expire after five minutes."
+                    : "Could not connect this computer. Check the key and ID, then try again."}
                 </p>
               ) : null}
             </>
@@ -300,7 +300,7 @@ function RecoveryDialog({
               {submitting
                 ? "Connecting…"
                 : pairing
-                  ? "Add this Mac"
+                  ? "Add this computer"
                   : reviewing
                     ? "Recover Profile"
                     : "Continue"}

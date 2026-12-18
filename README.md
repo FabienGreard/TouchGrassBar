@@ -50,11 +50,11 @@ Open the app from the application launcher. Then select **Open TouchGrassBar**
 in the tray menu. Nix updates the app, so the in-app updater is off. To start
 the app at login, add `touchgrassbar` to your desktop autostart settings.
 
-## Use the same Profile on your Macs
+## Use the same Profile on your computers
 
-Open **Settings → Profile** and save your TouchGrass ID and Recovery Key in a password manager. Select **Connected Macs → Add a Mac**. On the new Mac, select **I have a Profile** during setup. Enter your TouchGrass ID and the pairing code within five minutes. Your Macs can now send usage to the same Doomerboard score.
+Open **Settings → Profile** and save your TouchGrass ID and Recovery Key in a password manager. Select **Connected computers → Add a computer**. On the new computer, select **I have a Profile** during setup. Enter your TouchGrass ID and the pairing code within five minutes. Your computers can now send usage to the same Doomerboard score.
 
-To disconnect a lost Mac, open **Settings → Profile → Connected Macs** on a trusted Mac and select **Forget Mac**. Save the replacement Recovery Key after you forget a Mac. See [Profile and recovery](docs/product.md#profile-and-recovery) if you lose the key or replace all your Macs.
+To disconnect a lost computer, open **Settings → Profile → Connected computers** on a trusted computer and select **Forget computer**. Save the replacement Recovery Key after you forget a computer. See [Profile and recovery](docs/product.md#profile-and-recovery) if you lose the key or replace all your computers.
 
 ## Workspace
 

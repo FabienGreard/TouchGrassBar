@@ -295,7 +295,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
               </Button>
             ) : preview.settings.section === "profile" ? (
               <Button size="quiet" type="button" onClick={preview.openSecondMac}>
-                Open second Mac
+                Open second computer
               </Button>
             ) : null}
             <Button

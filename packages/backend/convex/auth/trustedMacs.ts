@@ -3,7 +3,7 @@ import { v } from "convex/values";
 import { components } from "../_generated/api";
 import { MAX_TRUSTED_MACS, recoveryBlocksSessions, trustedDevices } from "../model/profile";
 import { freezeTransferDayUsage } from "../model/sync";
-import { rankingDayAt } from "../model/values";
+import { computerPlatformValidator as computerPlatform, rankingDayAt } from "../model/values";
 import {
   internalMutation,
   internalQuery,
@@ -110,6 +110,20 @@ async function authenticateMac(ctx: QueryCtx | MutationCtx, args: MacCredential)
   return { profile, devices, current, attempt };
 }
 
+// Record the operating system that a trusted computer reports, so Settings can
+// tell computers apart without a computer name.
+export const recordPlatform = internalMutation({
+  args: { ...credentialFields, platform: computerPlatform },
+  returns: v.null(),
+  handler: async (ctx, { platform, ...credential }) => {
+    const access = await authenticateMac(ctx, credential);
+    if (access && access.current.platform !== platform) {
+      await ctx.db.patch(access.current._id, { platform });
+    }
+    return null;
+  },
+});
+
 export const macAccess = internalQuery({
   args: { ...credentialFields, listAt: v.union(v.number(), v.null()) },
   returns: v.union(
@@ -117,8 +131,10 @@ export const macAccess = internalQuery({
     v.object({
       authSubject: v.string(),
       digest: v.union(v.null(), v.string()),
+      platform: v.union(computerPlatform, v.null()),
       macs: v.array(
         v.object({
+          platform: v.union(computerPlatform, v.null()),
           generation: v.number(),
           activatedAt: v.number(),
           current: v.boolean(),
@@ -136,7 +152,7 @@ export const macAccess = internalQuery({
     const macs =
       now !== null
         ? await Promise.all(
-            devices.map(async ({ createdAt, _id, linked, generation }) => {
+            devices.map(async ({ createdAt, _id, linked, generation, platform }) => {
               const [settings, upload] = await Promise.all([
                 ctx.db
                   .query("deviceProviderSettings")
@@ -175,6 +191,7 @@ export const macAccess = internalQuery({
                 activatedAt: createdAt,
                 current: _id === current._id,
                 generation,
+                platform: platform ?? null,
                 incomplete:
                   (linked === true && !settings) ||
                   reports.some(
@@ -189,7 +206,12 @@ export const macAccess = internalQuery({
           )
         : [];
     const key = now !== null ? await savedKey(ctx, profile.authSubject) : null;
-    return { authSubject: profile.authSubject, digest: key?.digest ?? null, macs };
+    return {
+      authSubject: profile.authSubject,
+      digest: key?.digest ?? null,
+      platform: current.platform ?? null,
+      macs,
+    };
   },
 });
 
@@ -264,6 +286,7 @@ export const replaceKey = internalMutation({
 export const claimLinkedMac = internalMutation({
   args: {
     installationDigest: v.string(),
+    platform: v.optional(computerPlatform),
     pairingDigest: v.union(v.string(), v.null()),
     touchGrassId: v.string(),
   },
@@ -324,6 +347,7 @@ export const claimLinkedMac = internalMutation({
       installationCredentialDigest: args.installationDigest,
       lastSeenAt: now,
       linked: true,
+      ...(args.platform === undefined ? {} : { platform: args.platform }),
       tokenmaxxerId: profile._id,
       usageBackfillCompletedAt: null,
     });

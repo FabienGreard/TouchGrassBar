@@ -50,8 +50,21 @@ selects its password.
 - Links open with `xdg-open`. Copy uses `wl-copy` or `xclip`.
 - Failure Reports stay on macOS. The report has no platform field yet.
 
-The product copy still says Mac. A Linux computer shows as a Connected Mac.
-A later change can rename the copy without a change to the wire names.
+## Tell computers apart
+
+The app says **computer** where it said Mac. Settings lists **Connected
+computers** with the operating system and the generation number, for example
+**Mac 1** and **Linux 2**. The wire names, the command names and the term Active
+Mac do not change.
+
+Each app sends its operating system, `macos` or `linux`, with its pairing,
+session and list requests. Convex keeps the last value on the device record. This
+extends [ADR 0022](0022-share-usage-across-macs.md). The server still gets no
+computer name, system version or hardware identifier. Only the trusted computers
+of the Profile can read the value.
+
+Older apps and servers do not supply the value. The list then shows
+**Computer 1**. A computer always knows its own operating system.
 
 ## Consequences
 

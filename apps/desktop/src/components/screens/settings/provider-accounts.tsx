@@ -176,7 +176,7 @@ function AccountList({ accountAdapter = providerAccounts, displayName, provider 
         return;
       }
       if (action === "connect" && account.connected)
-        setNotice("Disconnected. Your sign-in and recorded usage stay on this Mac.");
+        setNotice("Disconnected. Your sign-in and recorded usage stay on this computer.");
       return refresh();
     },
   });

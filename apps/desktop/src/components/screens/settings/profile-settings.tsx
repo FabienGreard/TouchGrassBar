@@ -101,8 +101,8 @@ function ProfileSettings({
         <div className="grid gap-3 rounded-[12px] border border-sheet-row-border bg-sheet-row px-4 py-3.5">
           {outdated ? (
             <p className="m-0 text-[12px] leading-[18px]" role="note">
-              The key on this Mac is missing or out of date. Get the current key from another
-              trusted Mac or select Replace key.
+              The key on this computer is missing or out of date. Get the current key from another
+              trusted computer or select Replace key.
             </p>
           ) : profile === null || profile.recoveryKeySuffix === null ? (
             <div data-profile-recovery-key-state="unavailable">
@@ -110,16 +110,16 @@ function ProfileSettings({
               <small className="mt-0.5 block text-[12px] leading-[18px] text-sheet-muted">
                 {profile === null
                   ? "Available when this Profile is ready."
-                  : "Keychain status is not available."}
+                  : "Secure storage is not available."}
               </small>
             </div>
           ) : (
             <div>
               <strong className="block text-[13px] font-semibold">Recovery Key</strong>
               <small className="mt-0.5 block text-[12px] leading-[18px] text-sheet-muted">
-                Stored in this Mac’s Keychain.
+                Stored in the secure storage of this computer.
                 {profile.access && !profile.access.macs
-                  ? " The key may have changed on another Mac."
+                  ? " The key may have changed on another computer."
                   : ""}
               </small>
               {recoveryKeyVisible ? (

@@ -154,7 +154,7 @@ test("cancelling native sign-in closes only that request and a retry can report 
     requestId: (setup as { requestId: string }).requestId,
   });
   await start();
-  await screen.findByText("Install Codex on this Mac, then try again.");
+  await screen.findByText("Install Codex on this computer, then try again.");
   expect(screen.queryByText("Work")).toBeNull();
 });
 

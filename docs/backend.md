@@ -203,6 +203,7 @@ Rate limits and query caps live in one typed policy table whose boundary tests a
 - Synchronization accepts at most 62 snapshots per request. Its token bucket has capacity 180 and refills 60 snapshots per minute, keyed by Tokenmaxxer, Active Mac generation, and installation.
 - Each installation proves its own access before the server applies the limit for failed Mac requests. A forgotten Mac cannot block session renewal on a connected Mac.
 - Failed generated-credential or recovery attempts are limited to five per 15 minutes independently by IP and TouchGrass ID, with non-enumerating responses.
+- Each installation can report its operating system as `macos` or `linux`. Settings uses it to tell computers apart. The server ignores other values and stores no computer name.
 - A Profile can connect or recover a Mac three times per hour. The server checks at most 64 connected Macs when it revokes all sessions in a transaction.
 
 An automated hostile-input suite rejects oversized payloads, invalid or future Ranking Days, unsafe numbers, unauthorized decreases, malformed installation credentials, and any raw identifier or path. Rejection never partially writes or reveals whether a Tokenmaxxer exists.

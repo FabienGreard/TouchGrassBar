@@ -598,10 +598,39 @@ enum KeyReplacement {
     },
 }
 
+/// The operating system of a connected computer. The server stores no computer
+/// name. Older apps and servers do not report a platform.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, serde::Serialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum ComputerPlatform {
+    Macos,
+    Linux,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl ComputerPlatform {
+    const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Macos
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TrustedMac {
     generation: u64,
+    #[serde(default)]
+    #[schemars(required)]
+    platform: ComputerPlatform,
     activated_at: u64,
     current: bool,
     has_current_key: bool,
@@ -614,6 +643,7 @@ impl MacCredential {
         serde_json::json!({
             "touchGrassId": self.touch_grass_id,
             "installationCredential": self.installation_credential.expose(),
+            "platform": ComputerPlatform::current(),
         })
     }
 }
@@ -1836,6 +1866,7 @@ impl ProfileTransport for HttpProfileTransport {
                 "touchGrassId": touch_grass_id,
                 "installationCredential": installation_credential.expose(),
                 "pairingCode": pairing_code.expose(),
+                "platform": ComputerPlatform::current(),
             }),
         )?;
         if result.touch_grass_id != touch_grass_id
@@ -1958,7 +1989,7 @@ impl ProfileTransport for HttpProfileTransport {
 
         let mut payload = mac.payload();
         payload["recoveryKey"] = recovery_key.map_or("", Secret::expose).into();
-        let MacList { macs } = self.mac_request(MAC_LIST_PATH, payload)?;
+        let MacList { mut macs } = self.mac_request(MAC_LIST_PATH, payload)?;
         if macs.iter().filter(|mac| mac.current).count() != 1
             || macs.iter().any(|mac| {
                 mac.generation == 0
@@ -1971,6 +2002,10 @@ impl ProfileTransport for HttpProfileTransport {
             })
         {
             return Err(ProfileError::message("Mac list unavailable"));
+        }
+        // An older server does not return the platform. This computer knows its own.
+        if let Some(mac) = macs.iter_mut().find(|mac| mac.current) {
+            mac.platform = ComputerPlatform::current();
         }
         Ok(macs)
     }
@@ -2432,6 +2467,7 @@ mod tests {
             let mut macs = vec![
                 TrustedMac {
                     generation: 1,
+                    platform: ComputerPlatform::Macos,
                     activated_at: ACTIVE_MAC_ACTIVATED_AT,
                     current: !paired,
                     last_synced_at: Some(ACTIVE_MAC_ACTIVATED_AT),
@@ -2440,6 +2476,7 @@ mod tests {
                 },
                 TrustedMac {
                     generation: 2,
+                    platform: ComputerPlatform::Linux,
                     activated_at: ACTIVE_MAC_ACTIVATED_AT + 1000,
                     current: paired,
                     has_current_key: paired && has_key,
@@ -2981,6 +3018,62 @@ mod tests {
         assert_eq!(pair().unwrap().active_mac_generation, 3);
         assert_eq!(transport.mac_session(&mac).unwrap().expose(), "renewed");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn the_computer_list_accepts_missing_and_new_platforms() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            let length = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..length]);
+            assert!(request.contains(&format!(r#""platform":"{}""#, std::env::consts::OS)));
+            let mac = |generation: u64, current: bool, platform: &str| {
+                format!(
+                    r#"{{"generation":{generation},"activatedAt":10,"current":{current},"hasCurrentKey":false,"lastSyncedAt":null,"incomplete":false{platform}}}"#
+                )
+            };
+            let body = format!(
+                r#"{{"macs":[{},{},{},{}]}}"#,
+                mac(1, false, ""),
+                mac(2, true, ""),
+                mac(3, false, r#","platform":"linux""#),
+                mac(4, false, r#","platform":"new-system""#),
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let transport = HttpProfileTransport {
+            auth_site_url: Some(Box::leak(format!("http://{address}").into_boxed_str())),
+            convex_url: None,
+            client: crate::native_https_client(),
+        };
+        let mac = MacCredential {
+            touch_grass_id: "TG-234567".to_owned(),
+            installation_credential: Secret::new("A".repeat(52)),
+        };
+        let platforms = transport
+            .trusted_macs(&mac, None)
+            .unwrap()
+            .iter()
+            .map(|mac| mac.platform)
+            .collect::<Vec<_>>();
+        server.join().unwrap();
+        assert_eq!(
+            platforms,
+            [
+                ComputerPlatform::Unknown,
+                ComputerPlatform::current(),
+                ComputerPlatform::Linux,
+                ComputerPlatform::Unknown,
+            ]
+        );
     }
 
     #[test]

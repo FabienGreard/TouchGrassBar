@@ -120,29 +120,29 @@ Public-by-design applies only to the Tokenmaxxer Profile and Daily Usage Aggrega
 
 TouchGrassBar creates a Profile without asking for an email address, social login, or user-selected password. The Tokenmaxxer receives a permanent public TouchGrass ID and a generated private Recovery Key. They may choose and later edit a non-unique public Display Name.
 
-Install TouchGrassBar on each supported Mac. Use the same Profile to build up your Doomerboard score across your Macs. Provider credentials, Quota, settings and local charts stay on each Mac.
+Install TouchGrassBar on each supported computer. Use the same Profile to build up your Doomerboard score across your computers. Provider credentials, Quota, settings and local charts stay on each computer.
 
-Open **Settings → Profile**. Save your TouchGrass ID and Recovery Key in a password manager you can open on another Mac.
+Open **Settings → Profile**. Save your TouchGrass ID and Recovery Key in a password manager you can open on another computer.
 
-### Add a Mac
+### Add a computer
 
-1. On a connected Mac, open **Settings → Profile → Connected Macs**. Select **Add a Mac**.
-2. On the new Mac, select **I have a Profile** during setup. Enter your TouchGrass ID and the pairing code within five minutes. Select **Add this Mac**. The code works once.
-3. Connect Claude and Codex accounts on the new Mac. Pairing keeps the other sessions and their pending uploads. Your Recovery Key stays on the Mac that holds it.
+1. On a connected computer, open **Settings → Profile → Connected computers**. Select **Add a computer**.
+2. On the new computer, select **I have a Profile** during setup. Enter your TouchGrass ID and the pairing code within five minutes. Select **Add this computer**. The code works once.
+3. Connect Claude and Codex accounts on the new computer. Pairing keeps the other sessions and their pending uploads. Your Recovery Key stays on the computer that holds it.
 
-### Forget a Mac
+### Forget a computer
 
-To disconnect one Mac, open **Settings → Profile → Connected Macs** on another trusted Mac. Check the Mac number, connection time and last upload. Select **Forget Mac** and confirm. Save the replacement key. Other trusted Macs can continue to sync.
+To disconnect one computer, open **Settings → Profile → Connected computers** on another trusted computer. Check the operating system, number, connection time and last upload. Select **Forget computer** and confirm. Save the replacement key. Other trusted computers can continue to sync.
 
 ### Recover a Profile
 
-On the new Mac, select **I have a Profile → Use a Recovery Key** during setup or **Enter Recovery Key** in Profile Settings. Enter the current key. If you forgot the ID, leave it blank. An older key can require the ID until you open Profile Settings online on a trusted Mac. You can also ask someone who added you to My Tokenmaxxers for your public ID.
+On the new computer, select **I have a Profile → Use a Recovery Key** during setup or **Enter Recovery Key** in Profile Settings. Enter the current key. If you forgot the ID, leave it blank. An older key can require the ID until you open Profile Settings online on a trusted computer. You can also ask someone who added you to My Tokenmaxxers for your public ID.
 
-Select **Recover Profile** to end all previous sessions. Check the effect on pending uploads before you confirm. Save the new Recovery Key from Profile Settings on this Mac. The previous key no longer works.
+Select **Recover Profile** to end all previous sessions. Check the effect on pending uploads before you confirm. Save the new Recovery Key from Profile Settings on this computer. The previous key no longer works.
 
-If you lose the key, select **Replace key** on a trusted Mac. If you lose all trusted Macs and the current key, you cannot recover the Profile. A public TouchGrass ID or Display Name cannot prove ownership.
+If you lose the key, select **Replace key** on a trusted computer. If you lose all trusted computers and the current key, you cannot recover the Profile. A public TouchGrass ID or Display Name cannot prove ownership.
 
-Recovery keeps your TouchGrass ID, Display Name, My Tokenmaxxers, Doomerboard identity and synchronized daily usage. A forgotten Mac or a Mac signed out by recovery cannot send pending uploads. Usage can be partial if the server never received those uploads.
+Recovery keeps your TouchGrass ID, Display Name, My Tokenmaxxers, Doomerboard identity and synchronized daily usage. A forgotten computer or a computer signed out by recovery cannot send pending uploads. Usage can be partial if the server never received those uploads.
 
 ## Explicit non-goals
 

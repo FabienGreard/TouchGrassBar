@@ -50,10 +50,10 @@ function CodingProviderAccessCard({
   if (enabled === false) {
     copy = `${label} shows as unavailable in the panel. Its quota and usage are excluded from totals.`;
   } else if (state === "unavailable") {
-    copy = `TouchGrassBar could not check ${label} on this Mac. It will try again.`;
+    copy = `TouchGrassBar could not check ${label} on this computer. It will try again.`;
   } else if (state === "detected") {
     if (!settings)
-      copy = `${label} was detected on this Mac. No credentials or private provider data were read.`;
+      copy = `${label} was detected on this computer. No credentials or private provider data were read.`;
   } else if (state === "needs-access") {
     copy = `${label} is installed, but TouchGrassBar cannot read its local state yet.`;
   } else {
