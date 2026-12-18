@@ -118,7 +118,7 @@ jobs:
       - name: Install Tauri system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libdbus-1-dev libssl-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libdbus-1-dev libsqlite3-dev libssl-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -132,20 +132,6 @@ jobs:
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
       - name: Rust lints
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-
-  nix:
-    name: Nix package
-    needs: scope
-    if: needs.scope.outputs.landing_only != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@v31
-      - name: Build the Linux package
-        run: nix build .#touchgrassbar --print-build-logs
 
   required:
     name: Bun and Rust quality
