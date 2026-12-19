@@ -88,6 +88,23 @@ describe("Tauri Doomerboard adapter", () => {
     });
   });
 
+  test("reads usage by computer for the current Profile and contains transport errors", async () => {
+    const view = { contractVersion: 1, status: "unavailable" } as const;
+    const invoke = vi.fn(async (): Promise<unknown> => view);
+    const adapter = createTauriDoomerboardAdapter({
+      invoke,
+      listen: vi.fn(async () => vi.fn()),
+      onFocusChanged: vi.fn(async () => vi.fn()),
+    });
+    await expect(adapter.readComputers("TG-7K4P9D")).resolves.toEqual({ ok: true, value: view });
+    expect(invoke).toHaveBeenCalledWith("get_computer_usage", { profileKey: "TG-7K4P9D" });
+    invoke.mockRejectedValueOnce(new Error("private transport detail"));
+    await expect(adapter.readComputers("TG-7K4P9D")).resolves.toEqual({
+      ok: false,
+      fault: { code: "doomerboard-unavailable" },
+    });
+  });
+
   test("uses only the narrow read command and revision event for data changes", async () => {
     const stopRevision = vi.fn();
     let revision!: () => void;

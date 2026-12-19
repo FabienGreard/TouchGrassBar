@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import type {
+  ComputerUsageView,
   ProviderPresentation,
   TopModelUsage,
   UsageHistory,
@@ -7,6 +8,7 @@ import type {
   UsagePeriods,
   UsageTotal,
 } from "@touchgrass/contracts";
+import { ComputerBreakdown, selectComputerUsage } from "./computer-usage";
 import { PanelQuerySelector } from "./panel-query-selector";
 
 type ChartPoint = UsageHistoryDay & { hour?: number };
@@ -24,10 +26,10 @@ const dollars = new Intl.NumberFormat("en", { style: "currency", currency: "USD"
 const unavailable: UsageTotal = { availability: "unavailable" };
 const tokens = (total: UsageTotal) =>
   total.availability === "unavailable" ? null : total.observedTokens;
+const costLabel = (usd: number | null | undefined) =>
+  usd == null ? "—" : `≈ ${dollars.format(usd)}`;
 const cost = (total: UsageTotal) =>
-  total.availability === "unavailable" || total.apiEquivalentCostUsd == null
-    ? "—"
-    : `≈ ${dollars.format(total.apiEquivalentCostUsd)}`;
+  costLabel(total.availability === "unavailable" ? null : total.apiEquivalentCostUsd);
 const modelName = (model: TopModelUsage | null | undefined) =>
   model ? (model.model ?? "Unknown model") : "—";
 const dayFormatter = new Intl.DateTimeFormat("en", {
@@ -48,11 +50,13 @@ const pointLabel = (point: ChartPoint) =>
     : `${dayLabel(point.day)} · ${String(point.hour).padStart(2, "0")}:00–${String(point.hour + 1).padStart(2, "0")}:00 UTC`;
 
 function UsageOverview({
+  computerUsage,
   usage,
   providers = [],
   history,
   topModelUsage,
 }: {
+  computerUsage?: ComputerUsageView | null | undefined;
   usage: UsagePeriods;
   providers?: readonly ProviderPresentation[] | undefined;
   history?: UsageHistory | null | undefined;
@@ -74,6 +78,14 @@ function UsageOverview({
       ? (provider?.topModelUsage ?? (scope === "all" ? topModelUsage : null))
       : null);
   const knownTokens = tokens(total);
+  const computers = selectComputerUsage(
+    computerUsage,
+    scope === "all" ? "combined" : scope,
+    count,
+    total,
+  );
+  const shownTokens = computers ? computers.observedTokens : knownTokens;
+  const shownCost = computers ? costLabel(computers.costUsd) : cost(total);
   const scanStatus =
     selectedUsage[
       period === "today"
@@ -93,16 +105,17 @@ function UsageOverview({
         <div className="usage-total">
           <strong
             aria-label={
-              knownTokens === null
+              shownTokens === null
                 ? "Usage unavailable"
-                : `${knownTokens.toLocaleString("en")} tokens`
+                : `${shownTokens.toLocaleString("en")} tokens`
             }
           >
-            {knownTokens === null ? "—" : tokenFormatter.format(knownTokens)} <small>tokens</small>
+            {shownTokens === null ? "—" : tokenFormatter.format(shownTokens)} <small>tokens</small>
           </strong>
           <span>
-            {cost(total) === "—" && scanStatus === "indexing" ? "Indexing…" : cost(total)} API
+            {shownCost === "—" && scanStatus === "indexing" ? "Indexing…" : shownCost} API
             equivalent
+            {computers ? ` · ${computers.computers} computers` : null}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-0.5 text-pearl-muted">
@@ -126,6 +139,18 @@ function UsageOverview({
           />
         </div>
       </div>
+      {computers && (
+        <>
+          <ComputerBreakdown
+            formatTokens={(value) => tokenFormatter.format(value)}
+            usage={computers}
+          />
+          <div className="usage-local">
+            <strong>This computer by {period === "today" ? "hour" : "day"}</strong>
+            <span>{knownTokens === null ? "—" : tokenFormatter.format(knownTokens)}</span>
+          </div>
+        </>
+      )}
       <UsageChart
         key={`${scope}-${period}`}
         points={points}

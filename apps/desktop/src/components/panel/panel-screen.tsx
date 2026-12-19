@@ -16,6 +16,7 @@ import {
   addTokenmaxxer,
   cancelDoomerboardAudience,
   cancelDoomerboardRankingDay,
+  createComputerUsageQueryOptions,
   createDoomerboardQueryOptions,
   currentRankingDay,
   defaultDoomerboardQuery,
@@ -40,6 +41,7 @@ type PanelPresentation = Partial<
   Pick<
     PanelViewProps,
     | "accountActions"
+    | "computerUsage"
     | "onSettings"
     | "loadingProviderEnabled"
     | "nativeGlass"
@@ -426,6 +428,14 @@ function PanelScreen({
     ...boardOptions,
     enabled: hasNativeRuntime && profileKey !== null,
   });
+  const computerUsageView = useQuery({
+    ...createComputerUsageQueryOptions({
+      native: doomerboard,
+      profileKey: profileKey ?? "profile-unavailable",
+      rankingDay,
+    }),
+    enabled: hasNativeRuntime && profileKey !== null,
+  });
   useDoomerboardCache({
     activeSelection: doomerboardSelection,
     client: queryClient,
@@ -526,6 +536,7 @@ function PanelScreen({
       addTokenmaxxerFailure={addTokenmaxxerFailure}
       addTokenmaxxerOpen={addTokenmaxxerOpen}
       addTokenmaxxerSubmitting={addTokenmaxxerInFlight}
+      computerUsage={hasNativeRuntime ? computerUsageView.data : presentation.computerUsage}
       currentProfile={currentProfile}
       doomerboardLoading={
         presentation.doomerboardLoading ?? (doomerboardView.isLoading && !doomerboardView.isFetched)

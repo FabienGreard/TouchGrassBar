@@ -26,6 +26,8 @@ type NativeContractExport = {
   approvedPricingBasesByProvider: Record<"claude" | "codex", string[]>;
   bootstrapContractVersion: number;
   bootstrapStateSchema: JsonSchema;
+  computerUsageContractVersion: number;
+  computerUsageViewSchema: JsonSchema;
   contractVersion: number;
   doomerboardContractVersion: number;
   doomerboardViewSchema: JsonSchema;
@@ -67,6 +69,7 @@ if ((await process.exited) !== 0) throw new Error("native contract export failed
 const schema = contract.stateSchema;
 const addTokenmaxxerOutcomeSchema = contract.addTokenmaxxerOutcomeSchema;
 const bootstrapStateSchema = contract.bootstrapStateSchema;
+const computerUsageViewSchema = contract.computerUsageViewSchema;
 const doomerboardViewSchema = contract.doomerboardViewSchema;
 const refreshReceiptSchema = contract.refreshReceiptSchema;
 const revisionNoticeSchema = contract.revisionNoticeSchema;
@@ -76,6 +79,7 @@ const updateStateSchema = contract.updateStateSchema;
 const definitions = {
   ...(addTokenmaxxerOutcomeSchema.$defs ?? {}),
   ...(bootstrapStateSchema.$defs ?? {}),
+  ...(computerUsageViewSchema.$defs ?? {}),
   ...(doomerboardViewSchema.$defs ?? {}),
   ...(contract.macResultSchema.$defs ?? {}),
   ...(contract.providerAccountsSchema.$defs ?? {}),
@@ -254,6 +258,7 @@ export const UPDATE_STATE_CHANGED_EVENT = ${JSON.stringify(contract.updateStateC
 ${ordered.map((name) => `export const ${schemaName(name)} = ${renderDefinition(name, definitions[name]!)};`).join("\n")}
 export const addTokenmaxxerOutcomeSchema = ${render(pinContractVersion(addTokenmaxxerOutcomeSchema, contract.addTokenmaxxerContractVersion))};
 export const bootstrapStateSchema = ${render({ ...bootstrapStateSchema, properties: { ...bootstrapStateSchema.properties, contractVersion: { const: contract.bootstrapContractVersion } } })};
+export const computerUsageViewSchema = ${render(pinContractVersion(computerUsageViewSchema, contract.computerUsageContractVersion))};
 export const doomerboardViewSchema = ${render(pinContractVersion(doomerboardViewSchema, contract.doomerboardContractVersion))};
 export const sanitizedDesktopStateSchema = ${render({ ...schema, properties: { ...schema.properties, contractVersion: { const: contract.contractVersion } } })};
 export const macResultSchema = ${render(contract.macResultSchema)};
@@ -269,6 +274,7 @@ export const updateStateSchema = ${render({ ...updateStateSchema, properties: { 
 ${ordered.map((name) => `export type ${name} = z.infer<typeof ${schemaName(name)}>;`).join("\n")}
 export type AddTokenmaxxerOutcome = z.infer<typeof addTokenmaxxerOutcomeSchema>;
 export type BootstrapState = z.infer<typeof bootstrapStateSchema>;
+export type ComputerUsageView = z.infer<typeof computerUsageViewSchema>;
 export type DoomerboardView = z.infer<typeof doomerboardViewSchema>;
 export type SanitizedDesktopState = z.infer<typeof sanitizedDesktopStateSchema>;
 export type MacResult = z.infer<typeof macResultSchema>;

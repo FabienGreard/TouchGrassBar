@@ -1,0 +1,46 @@
+import type { ComputerUsageView } from "@touchgrass/contracts";
+
+import type { DoomerboardRow } from "@/components/panel/doomerboard";
+import { previewDoomerboardRows, previewMillions } from "@/dev/panel-fixtures";
+import type { DoomerboardQuery } from "@/native-state/doomerboard-query";
+
+const usage = (share: number) =>
+  (["codex", "claude", "combined"] as const).flatMap((scope) =>
+    ([1, 7, 30] as const).map((windowDays) => ({
+      observedTokens: Math.round(previewMillions[scope][windowDays] * share * 1_000_000),
+      scope,
+      windowDays,
+    })),
+  );
+const total = usage(1.2).map((row) => ({
+  ...row,
+  apiEquivalentCostUsd: (row.observedTokens / 1_000_000) * 3,
+}));
+
+// The first computer has the local preview records. The second adds a fifth of them.
+export const previewComputerUsage: ComputerUsageView = {
+  computers: [
+    { current: true, generation: 1, platform: "macos", usage: usage(1) },
+    { current: false, generation: 2, platform: "linux", usage: usage(0.2) },
+  ],
+  contractVersion: 1,
+  status: "ready",
+  total,
+};
+
+// Show the Profile total on the leaderboard too.
+export function previewComputerRows(query: DoomerboardQuery): readonly DoomerboardRow[] {
+  const score = total.find(
+    (row) => row.scope === query.scope && row.windowDays === query.windowDays,
+  );
+  return previewDoomerboardRows(query).map((row) =>
+    row.note === "YOU" && score
+      ? {
+          ...row,
+          apiEquivalentCost: `≈ $${score.apiEquivalentCostUsd.toFixed(2)}`,
+          observedTokens: score.observedTokens,
+          tokenScore: `${Number((score.observedTokens / 1_000_000).toFixed(1))}M`,
+        }
+      : row,
+  );
+}

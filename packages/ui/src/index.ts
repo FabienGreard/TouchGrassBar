@@ -3,6 +3,7 @@ export { Button } from "./components/button";
 export { CodingProviderAccessCard } from "./components/coding-provider-access-card";
 export { CircularProgressIcon } from "./components/circular-progress-icon";
 export type { CircularProgressIconProps } from "./components/circular-progress-icon";
+export { computerName } from "./lib/computer-name";
 export {
   codingProviderAccessStates,
   providerAccessPresentations,

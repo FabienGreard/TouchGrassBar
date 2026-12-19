@@ -22,6 +22,13 @@ Older rows can omit the sums until the first contribution arrives.
 `doomerboard` wraps `@convex-dev/aggregate` only for ordered
 pagination. It does not calculate daily usage or rolling scores.
 
+`computerUsage.current` reads `usageBuckets` for each connected computer and
+the `publicUsages` rows of the same Profile. It writes nothing and needs the
+session of a connected computer. It returns null for a Profile with one
+computer, or when the scores are not from the requested Ranking Day. It returns
+no device ID, revision or contribution key. Rows include only the providers that
+contribute to the public scores.
+
 `packages/contracts` contains the generated sanitized Rust-to-React Tauri IPC
 contract and the separate Failure Report validator. It is not the usage sync
 contract. Convex generates its own TypeScript API and data-model types in

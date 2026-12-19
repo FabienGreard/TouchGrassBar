@@ -1,5 +1,6 @@
 import {
   Button,
+  computerName,
   Dialog,
   DialogClose,
   DialogContent,
@@ -21,12 +22,6 @@ type ProfileAccess = {
   refreshMacs: () => void;
   replaceRecoveryKey: () => Promise<boolean>;
 };
-
-const PLATFORM_NAMES = { macos: "Mac", linux: "Linux", unknown: "Computer" } as const;
-
-function computerName({ generation, platform }: TrustedMac) {
-  return `${PLATFORM_NAMES[platform]} ${generation}`;
-}
 
 function formatMacTime(value: number) {
   return new Date(value).toLocaleString(undefined, {
