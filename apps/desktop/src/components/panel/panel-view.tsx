@@ -1,5 +1,6 @@
 import type {
   CodingProvider,
+  ComputerUsageView,
   ProviderPresentation,
   SanitizedDesktopState,
   UpdateState,
@@ -82,6 +83,7 @@ type PanelViewProps = {
   addTokenmaxxerFailure?: AddTokenmaxxerFailure | null | undefined;
   addTokenmaxxerOpen?: boolean | undefined;
   addTokenmaxxerSubmitting?: boolean | undefined;
+  computerUsage?: ComputerUsageView | null | undefined;
   currentProfile?: CurrentProfile | null | undefined;
   doomerboardLoading?: boolean | undefined;
   doomerboardScoreTime?: number | undefined;
@@ -112,6 +114,7 @@ function PanelView({
   addTokenmaxxerFailure = null,
   addTokenmaxxerOpen = false,
   addTokenmaxxerSubmitting = false,
+  computerUsage,
   currentProfile,
   doomerboardLoading = false,
   doomerboardScoreTime,
@@ -170,6 +173,7 @@ function PanelView({
                 ))}
               </div>
               <UsageOverview
+                computerUsage={computerUsage}
                 history={state.usageHistory}
                 providers={visibleProviders}
                 topModelUsage={state.topModelUsage}

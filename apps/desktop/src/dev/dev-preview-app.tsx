@@ -13,6 +13,7 @@ import { applyDevInstanceDocument } from "@/dev/dev-instance-document";
 import { currentDevInstance } from "@/dev/dev-instance";
 import { RecoveryDialog } from "@/components/dialogs/recovery-dialog";
 import { currentProfile, previewDoomerboardRows, myTokenmaxxerRows } from "@/dev/panel-fixtures";
+import { previewComputerRows, previewComputerUsage } from "@/dev/preview-computers";
 import { resolveDevPreviewScenario, type UpdatePreviewStatus } from "@/dev/preview-scenario";
 import { setQuotaDisplay, useQuotaDisplay } from "@/native-state/quota-display";
 import { createSanitizedDesktopStateDelivery } from "@/native-state/sanitized-desktop-state-delivery";
@@ -172,7 +173,9 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
     ...(hasCurrentPanelPresentation
       ? {
           currentProfile,
-          doomerboardRows: previewDoomerboardRows,
+          ...(scenario.connectedComputers === 2
+            ? { computerUsage: previewComputerUsage, doomerboardRows: previewComputerRows }
+            : { doomerboardRows: previewDoomerboardRows }),
           onRemoveFriend: async (touchGrassId: string) => {
             setFriendRows((rows) => {
               const remaining = rows.filter(

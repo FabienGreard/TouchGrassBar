@@ -9,6 +9,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import * as receipt from "./usage-receipt";
 import { PanelScreen } from "@/components/panel/panel-screen";
 import { createBrowserSanitizedDesktopStateAdapter } from "@/dev/browser-sanitized-desktop-state-adapter";
+import { previewComputerUsage } from "@/dev/preview-computers";
 import type { DoomerboardPort, DoomerboardPortOutcome } from "@/native-state/doomerboard-query";
 import {
   createSanitizedDesktopStateDelivery,
@@ -51,6 +52,10 @@ function doomerboardPort(): TestDoomerboardPort {
         ],
         status: "ready",
       },
+    })),
+    readComputers: vi.fn(async () => ({
+      ok: true as const,
+      value: { contractVersion: 1, status: "unavailable" },
     })),
     changed: () => receiveChange?.(),
     setScoreVersion: (version) => {
@@ -1530,5 +1535,52 @@ test("receipt periods use the matching global scores without changing the board"
     );
   } finally {
     draw.mockRestore();
+  }
+});
+
+test("the panel refreshes usage by computer and returns to local records when it fails", async () => {
+  const now = "2026-08-31T10:00:00.000Z";
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(now));
+  const native = doomerboardPort();
+  let total = previewComputerUsage;
+  native.readComputers = vi.fn(async () => ({ ok: true as const, value: total }));
+  const stateDelivery = createSanitizedDesktopStateDelivery(
+    createBrowserSanitizedDesktopStateAdapter("current", () => new Date(now), undefined, "synced"),
+  );
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <PanelScreen doomerboardPort={native} hasNativeRuntime stateDelivery={stateDelivery} />
+    </QueryClientProvider>,
+  );
+  const notify = () =>
+    act(async () => {
+      native.changed();
+      await vi.advanceTimersByTimeAsync(1);
+    });
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(screen.getByLabelText("17,760,000 tokens")).toBeTruthy();
+  expect(screen.getByRole("list", { name: "Usage by computer" })).toBeTruthy();
+
+  if (total.status !== "ready") throw new Error("Missing preview usage");
+  total = {
+    ...total,
+    total: total.total.map((row) => ({ ...row, observedTokens: row.observedTokens + 1_000_000 })),
+  };
+  await notify();
+  expect(native.readComputers).toHaveBeenCalledTimes(2);
+  expect(native.readComputers).toHaveBeenLastCalledWith("TG-7K4P9D");
+  expect(screen.getByLabelText("18,760,000 tokens")).toBeTruthy();
+
+  for (const outcome of [
+    { ok: false as const, fault: { code: "doomerboard-unavailable" as const } },
+    { ok: true as const, value: { ...total, deviceId: "unexpected" } },
+  ]) {
+    vi.mocked(native.readComputers).mockResolvedValueOnce(outcome);
+    await notify();
+    expect(screen.getByLabelText("14,800,000 tokens")).toBeTruthy();
+    expect(screen.queryByRole("list", { name: "Usage by computer" })).toBeNull();
+    await notify();
+    expect(screen.getByRole("list", { name: "Usage by computer" })).toBeTruthy();
   }
 });
