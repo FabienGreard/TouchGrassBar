@@ -764,6 +764,12 @@ fn show_panel(
         }
         PanelPlacement::MenuBarCorner => {
             let monitor = panel.current_monitor()?.or(panel.primary_monitor()?);
+            // Wayland has no primary monitor, and a hidden window has no current
+            // monitor. Use any monitor so that the panel can open.
+            let monitor = match monitor {
+                Some(monitor) => Some(monitor),
+                None => panel.available_monitors()?.into_iter().next(),
+            };
             let Some(monitor) = monitor else {
                 return Ok(false);
             };
