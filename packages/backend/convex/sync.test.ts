@@ -3631,7 +3631,12 @@ test.each(["claude", "codex"] as const)(
     await send([{ ...first, tokens: 50 }, second]);
     expect(await score()).toMatchObject([{ tokenScore: 140 }]);
     await send([{ ...local, tokens: 150 }]);
-    expect(await score()).toMatchObject([{ tokenScore: 150, apiEquivalentCost: null }]);
+    expect(await score()).toMatchObject([
+      {
+        tokenScore: 150,
+        apiEquivalentCost: { micros: 1_000, quality: "modeled", coveragePercent: 10_000 / 150 },
+      },
+    ]);
     await expect(send([{ ...local, key: "private-message-id" }])).rejects.toThrow();
     await expect(send([{ ...local, tokens: -1 }])).rejects.toThrow();
     await expect(
@@ -4090,9 +4095,17 @@ test("Codex retires a duplicated legacy count and restores the price of the matc
   const snapshots = [usageSnapshot(), usageSnapshot({ provider: "claude", observedTokens: 20 })];
   await send([legacy], snapshots);
   await send(responses);
-  expect(await read("codex")).toMatchObject([{ tokenScore: 200, apiEquivalentCost: null }]);
+  expect(await read("codex")).toMatchObject([
+    {
+      tokenScore: 200,
+      apiEquivalentCost: { micros: 1_000, quality: "modeled", coveragePercent: 50 },
+    },
+  ]);
   expect(await read("combined")).toMatchObject([
-    { tokenScore: 220, apiEquivalentCost: { micros: 1_000, quality: "modeled" } },
+    {
+      tokenScore: 220,
+      apiEquivalentCost: { micros: 2_000, quality: "modeled", coveragePercent: 12_000 / 220 },
+    },
   ]);
 
   const retired = { ...legacy, tokens: 0, superseded: true as const };
@@ -4169,7 +4182,12 @@ test("Codex retirement cannot reduce an account total or an accepted snapshot", 
   }
   await expect(upload([retired, retired])).rejects.toThrow();
   await expect(upload([retired], 100)).rejects.toThrow();
-  expect(await read()).toMatchObject([{ tokenScore: 120, apiEquivalentCost: null }]);
+  expect(await read()).toMatchObject([
+    {
+      tokenScore: 120,
+      apiEquivalentCost: { micros: 1_000, quality: "modeled", coveragePercent: 10_000 / 120 },
+    },
+  ]);
 });
 
 test.each(["claude", "codex"] as const)(
@@ -4326,7 +4344,10 @@ test.each(["claude", "codex"] as const)(
     await contribute("codex", [localWork("a", 80), localWork("b", 50), localWork("c", 30)]);
     await contribute("claude", [localWork("d", 20), localWork("e", 20)]);
     await send([{ ...codex, revision: 2, apiEquivalentCost: null }]);
-    expect(await read()).toMatchObject({ tokenScore: 200, apiEquivalentCost: null });
+    expect(await read()).toMatchObject({
+      tokenScore: 200,
+      apiEquivalentCost: { micros: 300, quality: "modeled", coveragePercent: 10 },
+    });
 
     const current = pricedUsage("claude", 40, 700, 2);
     const finish = {
@@ -4339,8 +4360,8 @@ test.each(["claude", "codex"] as const)(
       tokenScore: first === "codex" ? 120 : 200,
       apiEquivalentCost: {
         quality: "modeled",
-        micros: first === "codex" ? 1_300 : 700,
-        coveragePercent: first === "codex" ? 8_000 / 120 : 20,
+        micros: first === "codex" ? 1_600 : 700,
+        coveragePercent: first === "codex" ? 10_000 / 120 : 20,
       },
     });
 
@@ -4422,7 +4443,12 @@ test.each(["one Mac", "paired Macs"] as const)(
       );
       await upload(true, [...accountA, ...accountB]);
       await upload(false, accountB);
-      expect(await read()).toMatchObject([{ tokenScore: 140, apiEquivalentCost: null }]);
+      expect(await read()).toMatchObject([
+        {
+          tokenScore: 140,
+          apiEquivalentCost: { micros: 1_000, quality: "modeled", coveragePercent: 10_000 / 140 },
+        },
+      ]);
 
       const full = pricedUsage(provider, 140, 1_400, 2);
       await upload(false, [...accountA, ...accountB], [full]);
@@ -4444,7 +4470,12 @@ test.each(["one Mac", "paired Macs"] as const)(
         }),
       ]);
       await upload(true, accountB);
-      expect(await read()).toMatchObject([{ tokenScore: 170, apiEquivalentCost: null }]);
+      expect(await read()).toMatchObject([
+        {
+          tokenScore: 170,
+          apiEquivalentCost: { micros: 1_000, quality: "modeled", coveragePercent: 13_000 / 170 },
+        },
+      ]);
 
       const current = pricedUsage(provider, 170, 1_700, 4);
       await upload(false, increasedA, [current]);
@@ -4462,3 +4493,144 @@ test.each(["one Mac", "paired Macs"] as const)(
     ).toMatchObject([{ tokenScore: 340, apiEquivalentCost: { micros: 3_400 } }]);
   },
 );
+
+test.each(["claude", "codex"] as const)(
+  "%s uses a paired price for identical work even if the original Mac has no price",
+  async (provider) => {
+    const t = testBackend();
+    const first = { activeMacGeneration: 1, installationCredential: installationCredential("A") };
+    const { authenticated, touchGrassId } = await createProfile(
+      t,
+      first.installationCredential,
+      "River",
+    );
+    const { connect, session, second, pairingCode } = macPairing(t, touchGrassId);
+    await authenticated.mutation(api.tokenmaxxers.createMacPairing, { ...first, pairingCode });
+    const paired = await session(
+      (await json(await connect(second.installationCredential, pairingCode))).token,
+    );
+    const contributions = {
+      provider,
+      rankingDay: TODAY,
+      entries: [localWork("a", 100)],
+      ...(provider === "claude" ? { completedTotal: 100 } : {}),
+    };
+    await paired.mutation(api.sync.dailyUsage, {
+      ...second,
+      profileBackfillAnchor: null,
+      contributions,
+      snapshots: [pricedUsage(provider, 100, 750)],
+    });
+    await authenticated.mutation(api.sync.dailyUsage, {
+      ...first,
+      profileBackfillAnchor: null,
+      contributions,
+      snapshots: [usageSnapshot({ provider, apiEquivalentCost: null })],
+    });
+    await expect(
+      authenticated.query(api.doomerboards.currentGlobal, { rankingDay: TODAY, scope: provider }),
+    ).resolves.toMatchObject([{ tokenScore: 100, apiEquivalentCost: { micros: 750 } }]);
+  },
+);
+
+test("completed Claude snapshots price distinct work and fall back when totals overlap", async () => {
+  const t = testBackend();
+  const first = { activeMacGeneration: 1, installationCredential: installationCredential("A") };
+  const { authenticated, touchGrassId } = await createProfile(
+    t,
+    first.installationCredential,
+    "River",
+  );
+  const { connect, session, second, pairingCode } = macPairing(t, touchGrassId);
+  await authenticated.mutation(api.tokenmaxxers.createMacPairing, { ...first, pairingCode });
+  const paired = await session(
+    (await json(await connect(second.installationCredential, pairingCode))).token,
+  );
+  const provider = "claude" as const;
+  const read = (windowDays: 1 | 7 | 30 = 1) =>
+    authenticated.query(api.doomerboards.currentGlobal, {
+      rankingDay: TODAY,
+      scope: "combined",
+      windowDays,
+    });
+  await authenticated.mutation(api.sync.dailyUsage, {
+    ...first,
+    profileBackfillAnchor: null,
+    snapshots: [pricedUsage(provider, 30, 400)],
+    contributions: {
+      provider,
+      rankingDay: TODAY,
+      entries: [localWork("a", 30)],
+      completedTotal: 30,
+    },
+  });
+  const upload = (entries: ReturnType<typeof localWork>[], total: number, revision: number) =>
+    paired.mutation(api.sync.dailyUsage, {
+      ...second,
+      profileBackfillAnchor: null,
+      snapshots: [pricedUsage(provider, total, 900, revision)],
+      contributions: { provider, rankingDay: TODAY, entries, completedTotal: total },
+    });
+  await upload([localWork("b", 70)], 70, 1);
+  await upload([localWork("b", 70)], 70, 1);
+  await t.mutation(internal.internal.recompute.scheduleAll, {});
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  for (const days of [1, 7, 30] as const) {
+    expect(await read(days)).toMatchObject([
+      {
+        rank: 1,
+        tokenScore: 100,
+        apiEquivalentCost: { micros: 1_300, quality: "modeled", coveragePercent: 100 },
+      },
+    ]);
+  }
+  // Another contribution arrives before its price. Do not extrapolate its cost.
+  await paired.mutation(api.sync.dailyUsage, {
+    ...second,
+    profileBackfillAnchor: null,
+    snapshots: [],
+    contributions: { provider, rankingDay: TODAY, entries: [localWork("c", 40)] },
+  });
+  expect(await read()).toMatchObject([
+    {
+      tokenScore: 140,
+      apiEquivalentCost: { micros: 900, quality: "modeled", coveragePercent: 50 },
+    },
+  ]);
+  await upload([localWork("a", 30), localWork("b", 70)], 100, 2);
+  expect(await read()).toMatchObject([
+    { tokenScore: 140, apiEquivalentCost: { micros: 900, quality: "modeled" } },
+  ]);
+  await upload([localWork("a", 30), localWork("b", 70), localWork("c", 40)], 140, 3);
+  expect(await read()).toMatchObject([
+    { tokenScore: 140, apiEquivalentCost: { micros: 900, quality: "local-only" } },
+  ]);
+});
+
+test("a merged day preserves modeled coverage and leaves unpriced usage blank", async () => {
+  const t = testBackend();
+  const credential = installationCredential("A");
+  const { authenticated } = await createProfile(t, credential, "River");
+  const send = (snapshot: UsageSnapshot) =>
+    authenticated.mutation(api.sync.dailyUsage, {
+      activeMacGeneration: 1,
+      installationCredential: credential,
+      profileBackfillAnchor: null,
+      snapshots: [snapshot],
+      contributions: { provider: "codex", rankingDay: TODAY, entries: [localWork("a", 200)] },
+    });
+  const read = () => authenticated.query(api.doomerboards.currentGlobal, { rankingDay: TODAY });
+  await send(usageSnapshot({ apiEquivalentCost: null }));
+  expect(await read()).toMatchObject([{ tokenScore: 200, apiEquivalentCost: null }]);
+  const priced = pricedUsage("codex", 100, 800, 2);
+  await send({
+    ...priced,
+    apiEquivalentCost: { ...priced.apiEquivalentCost, quality: "modeled", coveragePercent: 40 },
+  });
+  expect(await read()).toMatchObject([
+    {
+      tokenScore: 200,
+      apiEquivalentCost: { micros: 800, quality: "modeled", coveragePercent: 20 },
+    },
+  ]);
+});
