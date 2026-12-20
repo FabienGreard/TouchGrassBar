@@ -670,7 +670,7 @@ pub enum ComputerPlatform {
 }
 
 impl ComputerPlatform {
-    const fn current() -> Self {
+    pub(crate) const fn current() -> Self {
         if cfg!(target_os = "macos") {
             Self::Macos
         } else if cfg!(target_os = "linux") {

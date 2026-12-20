@@ -40,6 +40,7 @@ const updatePreviewStatuses = [
 ] as const satisfies readonly { key: UpdatePreviewStatus; label: string }[];
 
 type DevPreviewScenario = {
+  connectedComputers: 1 | 2;
   doomerboardStatus: DoomerboardPreviewStatus;
   fixture: BrowserFixtureName;
   onboarding: {
@@ -136,6 +137,7 @@ function resolveDevPreviewScenario(search: string): DevPreviewScenario {
   const settingsProviderExcluded = params.get("providerState") === "excluded";
 
   return {
+    connectedComputers: params.get("computers") === "2" ? 2 : 1,
     doomerboardStatus: resolveDoomerboardStatus(params),
     fixture,
     onboarding: {

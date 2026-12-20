@@ -1002,6 +1002,19 @@ async fn get_doomerboard(
 }
 
 #[tauri::command]
+async fn get_computer_usage(
+    window: WebviewWindow,
+    runtime: State<'_, doomerboard::DoomerboardRuntime>,
+    profile_key: String,
+) -> Result<doomerboard::ComputerUsageViewV1, String> {
+    require_panel(&window)?;
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || runtime.computer_usage(&profile_key))
+        .await
+        .map_err(|_| "Usage by computer unavailable".to_owned())
+}
+
+#[tauri::command]
 fn cancel_doomerboard_read(
     window: WebviewWindow,
     runtime: State<'_, doomerboard::DoomerboardRuntime>,
@@ -1756,6 +1769,7 @@ pub fn run() {
             check_for_updates,
             complete_bootstrap,
             get_bootstrap_state,
+            get_computer_usage,
             get_doomerboard,
             get_sanitized_state,
             get_settings_state,

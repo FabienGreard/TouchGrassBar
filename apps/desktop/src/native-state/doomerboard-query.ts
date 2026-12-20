@@ -1,8 +1,10 @@
 import {
   ADD_TOKENMAXXER_CONTRACT_VERSION,
   addTokenmaxxerOutcomeSchema,
+  computerUsageViewSchema,
   doomerboardViewSchema,
   type AddTokenmaxxerOutcome,
+  type ComputerUsageView,
   type DoomerboardView,
   type DoomerboardRowV1,
 } from "@touchgrass/contracts";
@@ -62,6 +64,7 @@ type DoomerboardPort = {
     query: DoomerboardQuery,
     signal?: AbortSignal | undefined,
   ) => Promise<DoomerboardPortOutcome<unknown>>;
+  readComputers: (profileKey: string) => Promise<DoomerboardPortOutcome<unknown>>;
   subscribe: (receive: () => void) => Promise<DoomerboardPortOutcome<() => void>>;
   subscribeFocus: (
     receive: (focused: boolean) => void,
@@ -202,6 +205,10 @@ function doomerboardQueryKey(profileKey: string, rankingDay: string, selection: 
 
 function doomerboardRankingDayKey(profileKey: string, rankingDay: string) {
   return ["doomerboard", profileKey, rankingDay] as const;
+}
+
+function computerUsageQueryKey(profileKey: string, rankingDay: string) {
+  return [...doomerboardRankingDayKey(profileKey, rankingDay), "computers"] as const;
 }
 
 function cancelDoomerboardRankingDay(
@@ -364,6 +371,33 @@ function createDoomerboardQueryOptions({
   });
 }
 
+// The key starts with the ranking day key, so a score notice also refreshes the
+// usage of each computer. Without a valid answer, the panel shows local records.
+function createComputerUsageQueryOptions({
+  native,
+  profileKey,
+  rankingDay,
+}: {
+  native: Pick<DoomerboardPort, "readComputers">;
+  profileKey: string;
+  rankingDay: string;
+}) {
+  return queryOptions({
+    gcTime: doomerboardRankingDayCacheTimeMs,
+    queryFn: async (): Promise<ComputerUsageView | null> => {
+      const outcome = await native.readComputers(profileKey).catch(() => null);
+      if (!outcome?.ok) return null;
+      const parsed = computerUsageViewSchema.safeParse(outcome.value);
+      return parsed.success ? parsed.data : null;
+    },
+    queryKey: computerUsageQueryKey(profileKey, rankingDay),
+    refetchInterval: doomerboardStaleTimeMs,
+    refetchIntervalInBackground: false,
+    retry: false,
+    staleTime: doomerboardStaleTimeMs,
+  });
+}
+
 async function addTokenmaxxer(
   native: DoomerboardMutationPort,
   profileKey: string,
@@ -439,6 +473,8 @@ export {
   allDoomerboardSelections,
   cancelDoomerboardAudience,
   cancelDoomerboardRankingDay,
+  computerUsageQueryKey,
+  createComputerUsageQueryOptions,
   createDoomerboardQueryOptions,
   currentRankingDay,
   defaultDoomerboardQuery,

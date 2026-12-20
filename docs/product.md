@@ -77,6 +77,8 @@ If a provider has more than one connected account, the menu bar panel shows dots
 
 The leaderboard includes recorded work from all accounts and Macs on your Profile. It counts shared work once. A disconnect keeps work that the Profile already recorded. This can make the leaderboard total higher than the chart total.
 
+If your Profile has two or more connected computers, the usage section shows the same total as the leaderboard for the selected provider and period. Each row shows the tokens that one computer uploaded. A dash means that the computer has no upload for the selected provider and period. An upload can report zero. The names match **Settings → Profile → Connected computers**. Only your connected computers can read these rows. The chart below them shows only this computer. The total counts shared work once. If the rows add up to more than the total, the panel explains this and hides the shares. Otherwise, the bar and percentages show each share of a positive Profile total. **Other usage** is usage from a forgotten computer, or usage that the server cannot assign to one computer. With one computer, or when the server is unavailable, the section shows only the records on this computer.
+
 During sync, the leaderboard keeps the previous price until a new estimate is available. For your row, it can use an estimate from this Mac when the UTC day, provider selection, period and token count match.
 
 Settings shows the available limits for each account. If Claude Code reports only one limit, Settings identifies the other limit as unavailable. A missing limit does not indicate a failed sign-in. A quota reset leaves recorded usage unchanged.

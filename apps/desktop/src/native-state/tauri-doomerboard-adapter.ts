@@ -94,6 +94,13 @@ function createTauriDoomerboardAdapter(
         signal?.removeEventListener("abort", cancelRead);
       }
     },
+    readComputers: async (profileKey) => {
+      try {
+        return { ok: true, value: await bindings.invoke("get_computer_usage", { profileKey }) };
+      } catch {
+        return unavailable();
+      }
+    },
     subscribeFocus: async (receive) => {
       try {
         const stop = await bindings.onFocusChanged(({ payload: focused }) => receive(focused));

@@ -3,6 +3,8 @@
     allow(dead_code)
 )]
 
+mod computer_usage;
+
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
@@ -28,6 +30,8 @@ use crate::profile::{
     ProfileCoordinator, Secret, is_exact_authority_rejection, valid_touch_grass_id,
 };
 use crate::updater::OnlineFeatureGate;
+
+pub(crate) use computer_usage::{COMPUTER_USAGE_CONTRACT_VERSION, ComputerUsageViewV1};
 
 pub const DOOMERBOARD_CONTRACT_VERSION: u8 = 1;
 pub const ADD_TOKENMAXXER_CONTRACT_VERSION: u8 = 1;
@@ -55,9 +59,11 @@ pub(crate) enum DoomerboardAudienceV1 {
     Mine,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum DoomerboardScopeV1 {
+pub enum DoomerboardScopeV1 {
     Claude,
     Codex,
     Combined,
@@ -338,6 +344,8 @@ enum ConvexCall {
 }
 
 trait DoomerboardTransport: Send + Sync {
+    fn computer_usage(&self, session: &Secret) -> Result<ComputerUsageViewV1, TransportError>;
+
     fn remove(&self, session: &Secret, touch_grass_id: &str) -> Result<(), TransportError>;
 
     fn add(
@@ -885,6 +893,10 @@ fn parse_function_result<T>(
 }
 
 impl DoomerboardTransport for HttpDoomerboardTransport {
+    fn computer_usage(&self, session: &Secret) -> Result<ComputerUsageViewV1, TransportError> {
+        computer_usage::read(self, session, OffsetDateTime::now_utc())
+    }
+
     fn remove(&self, session: &Secret, touch_grass_id: &str) -> Result<(), TransportError> {
         let result = self.authenticated_call(
             session,
@@ -1252,6 +1264,18 @@ impl DoomerboardRuntime {
         }
     }
 
+    /// Reads the usage of each computer on the Profile. The panel shows the
+    /// local records if this is unavailable, for example with an older server.
+    pub(crate) fn computer_usage(&self, expected_touch_grass_id: &str) -> ComputerUsageViewV1 {
+        if self.online_gate.is_paused() {
+            return ComputerUsageViewV1::unavailable();
+        }
+        self.with_active_session_for(expected_touch_grass_id, None, |session| {
+            self.transport.computer_usage(session)
+        })
+        .unwrap_or_else(|_| ComputerUsageViewV1::unavailable())
+    }
+
     pub(crate) fn remove(&self, expected_touch_grass_id: &str, touch_grass_id: &str) -> bool {
         if !valid_touch_grass_id(touch_grass_id)
             || touch_grass_id == expected_touch_grass_id
@@ -1519,6 +1543,11 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     impl DoomerboardTransport for CountingTransport {
+        fn computer_usage(&self, _session: &Secret) -> Result<ComputerUsageViewV1, TransportError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(ComputerUsageViewV1::unavailable())
+        }
+
         fn remove(&self, _session: &Secret, _touch_grass_id: &str) -> Result<(), TransportError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
@@ -2609,6 +2638,10 @@ mod tests {
                 transport.clone(),
                 OnlineFeatureGate::paused(),
             );
+            assert_eq!(
+                paused.computer_usage(&profile_key),
+                ComputerUsageViewV1::unavailable()
+            );
             paused.begin_read("paused-read").unwrap();
             assert_eq!(
                 paused.read("paused-read", &profile_key, selected),
@@ -2627,6 +2660,17 @@ mod tests {
             recover: bool,
         }
         impl DoomerboardTransport for RejectingTransport {
+            fn computer_usage(&self, _: &Secret) -> Result<ComputerUsageViewV1, TransportError> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) > 0 && self.recover {
+                    Ok(ComputerUsageViewV1::Ready {
+                        contract_version: COMPUTER_USAGE_CONTRACT_VERSION,
+                        computers: Vec::new(),
+                        total: Vec::new(),
+                    })
+                } else {
+                    Err(TransportError::AuthorityRejected(DoomerboardStage::Request))
+                }
+            }
             fn remove(&self, _: &Secret, _: &str) -> Result<(), TransportError> {
                 unreachable!()
             }
@@ -2673,6 +2717,15 @@ mod tests {
                     }
                 );
             });
+            assert_eq!(transport.calls.load(Ordering::Relaxed), 2);
+            // Usage by computer renews the session in the same way. The panel
+            // falls back to local records, so a failure sends no report.
+            transport.calls.store(0, Ordering::Relaxed);
+            let usage_failures = diagnostics::collect_failures_for_test(|| {
+                let usage = runtime.computer_usage(&profile_key);
+                assert_eq!(usage != ComputerUsageViewV1::unavailable(), recover);
+            });
+            assert!(usage_failures.is_empty());
             assert_eq!(transport.calls.load(Ordering::Relaxed), 2);
             if recover {
                 assert!(failures.is_empty());

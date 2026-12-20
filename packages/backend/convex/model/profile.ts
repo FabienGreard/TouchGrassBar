@@ -31,6 +31,18 @@ function deviceSession(profile: Doc<"tokenmaxxers">, device: Doc<"devices">) {
   return device.generation === profile.authSessionGeneration ? profile.activeAuthSessionId : null;
 }
 
+export async function trustedDeviceForSession(
+  ctx: QueryCtx | MutationCtx,
+  profile: Doc<"tokenmaxxers">,
+  sessionId: string,
+) {
+  const devices = await trustedDevices(ctx, profile);
+  return {
+    current: devices.find((device) => deviceSession(profile, device) === sessionId),
+    devices,
+  };
+}
+
 export function recoveryBlocksSessions(attempt: Doc<"profileRecoveryAttempts"> | null) {
   return attempt?.status === "committed" && attempt.authFinalizedAt === undefined;
 }

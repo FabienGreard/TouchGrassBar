@@ -1,7 +1,17 @@
 import { usePanelWindowSize } from "@/components/panel/use-panel-window-size";
 import { invoke } from "@tauri-apps/api/core";
-import type { SanitizedDesktopState } from "@touchgrass/contracts";
-import { focusManager, type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+import type {
+  ComputerUsageView,
+  ProfileUsageTotalV1,
+  SanitizedDesktopState,
+} from "@touchgrass/contracts";
+import {
+  focusManager,
+  onlineManager,
+  type QueryClient,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import {
@@ -16,6 +26,8 @@ import {
   addTokenmaxxer,
   cancelDoomerboardAudience,
   cancelDoomerboardRankingDay,
+  computerUsageQueryKey,
+  createComputerUsageQueryOptions,
   createDoomerboardQueryOptions,
   currentRankingDay,
   defaultDoomerboardQuery,
@@ -40,6 +52,7 @@ type PanelPresentation = Partial<
   Pick<
     PanelViewProps,
     | "accountActions"
+    | "computerUsage"
     | "onSettings"
     | "loadingProviderEnabled"
     | "nativeGlass"
@@ -47,7 +60,6 @@ type PanelPresentation = Partial<
     | "doomerboardLoading"
     | "onUpdate"
     | "onRemoveFriend"
-    | "tokenmaxxerRows"
     | "updateState"
   >
 > & {
@@ -92,7 +104,7 @@ const apiEquivalentCost = new Intl.NumberFormat("en-US", {
 
 function matchingLocalPrice(
   snapshot: SanitizedDesktopState,
-  selection: DoomerboardQuery,
+  selection: Pick<ProfileUsageTotalV1, "scope" | "windowDays">,
   rankingDay: string,
   tokenScore: number,
 ) {
@@ -165,8 +177,8 @@ function useDoomerboardRows({
   ) {
     setLastLocal({ key: priceKey, price: remember });
   }
-  if (board?.status !== "ready") return undefined;
-  return board.rows.map((row) => {
+  if (board?.status !== "ready") return {};
+  const rows = board.rows.map((row) => {
     const presentedRow: NonNullable<PanelViewProps["doomerboardRows"]>[number] = {
       displayName: row.displayName,
       rank: row.rank,
@@ -182,6 +194,76 @@ function useDoomerboardRows({
     if (price) presentedRow.apiEquivalentCost = `≈ ${apiEquivalentCost.format(price.usd)}`;
     return presentedRow;
   });
+  return { rows, ownPrice, ownScore: ownRow?.tokenScore };
+}
+
+// Usage and the leaderboard have independent selectors. Only share the
+// displayed price when both selectors and the Profile token count agree.
+function withProfilePrices(
+  view: ComputerUsageView | null | undefined,
+  snapshot: SanitizedDesktopState | null,
+  rankingDay: string,
+  selection: DoomerboardQuery,
+  board: ReturnType<typeof useDoomerboardRows>,
+) {
+  if (view?.status !== "ready") return view;
+  const total = view.total.map((row) => {
+    const remote = doomerboardPrice(row);
+    if (remote?.coverage === 100) return row;
+    const matchesBoard =
+      row.scope === selection.scope &&
+      row.windowDays === selection.windowDays &&
+      row.observedTokens === board.ownScore;
+    const local = snapshot && matchingLocalPrice(snapshot, row, rankingDay, row.observedTokens);
+    const price =
+      matchesBoard && board.ownPrice
+        ? board.ownPrice
+        : leaderboardPrice(remote, local ?? undefined);
+    if (!price || price === remote) return row;
+    return {
+      ...row,
+      apiEquivalentCostUsd: price.usd,
+      apiEquivalentCostCoveragePercent: price.coverage,
+    };
+  });
+  return { ...view, total };
+}
+
+function usePanelScores({
+  native,
+  hasNativeRuntime,
+  profileKey,
+  rankingDay,
+  selection,
+  snapshot,
+}: {
+  native: DoomerboardPort;
+  hasNativeRuntime: boolean;
+  profileKey: string | null;
+  rankingDay: string;
+  selection: DoomerboardQuery;
+  snapshot: SanitizedDesktopState | null;
+}) {
+  const enabled = hasNativeRuntime && profileKey !== null;
+  const source = { native, profileKey: profileKey ?? "profile-unavailable", rankingDay };
+  const boardOptions = createDoomerboardQueryOptions({ ...source, selection });
+  const doomerboardView = useQuery({ ...boardOptions, enabled });
+  const computers = useQuery({ ...createComputerUsageQueryOptions(source), enabled });
+  const board = useDoomerboardRows({
+    board: doomerboardView.data,
+    priceKey: JSON.stringify(boardOptions.queryKey),
+    profileKey,
+    rankingDay,
+    selection,
+    snapshot,
+  });
+  return {
+    doomerboardView,
+    nativeDoomerboardRows: board.rows,
+    computerUsage: enabled
+      ? withProfilePrices(computers.data, snapshot, rankingDay, selection, board)
+      : null,
+  };
 }
 
 function retainAsyncSubscription(start: () => Promise<DoomerboardPortOutcome<() => void>>) {
@@ -216,6 +298,18 @@ function useDoomerboardCache({
   setRankingDay,
 }: UseDoomerboardCacheInput) {
   const cacheState = useRef<DoomerboardCacheState | null>(null);
+
+  useEffect(() => {
+    if (!hasNativeRuntime || profileKey === null) return;
+    const queryKey = computerUsageQueryKey(profileKey, rankingDay);
+    // A paused query keeps its last result. Clear only the private breakdown
+    // so the panel shows local records until a new read succeeds.
+    const resetIfOffline = (online: boolean) => {
+      if (!online) void client.resetQueries({ queryKey, exact: true });
+    };
+    resetIfOffline(onlineManager.isOnline());
+    return onlineManager.subscribe(resetIfOffline);
+  }, [client, hasNativeRuntime, profileKey, rankingDay]);
 
   useEffect(() => {
     if (!hasNativeRuntime) return undefined;
@@ -416,15 +510,13 @@ function PanelScreen({
       setAddTokenmaxxerOpen(false);
     });
   }, [addTokenmaxxerRequests, stateDelivery]);
-  const boardOptions = createDoomerboardQueryOptions({
+  const { doomerboardView, nativeDoomerboardRows, computerUsage } = usePanelScores({
     native: doomerboard,
-    profileKey: profileKey ?? "profile-unavailable",
+    hasNativeRuntime,
+    profileKey,
     rankingDay,
     selection: doomerboardSelection,
-  });
-  const doomerboardView = useQuery({
-    ...boardOptions,
-    enabled: hasNativeRuntime && profileKey !== null,
+    snapshot: deliveryView.snapshot,
   });
   useDoomerboardCache({
     activeSelection: doomerboardSelection,
@@ -506,14 +598,7 @@ function PanelScreen({
       : null;
   const currentProfile =
     presentation.currentProfile === undefined ? nativeProfile : presentation.currentProfile;
-  const nativeDoomerboardRows = useDoomerboardRows({
-    board: doomerboardView.data,
-    priceKey: JSON.stringify(boardOptions.queryKey),
-    profileKey,
-    rankingDay,
-    selection: doomerboardSelection,
-    snapshot: deliveryView.snapshot,
-  });
+  const rows = presentation.doomerboardRows?.(doomerboardSelection) ?? nativeDoomerboardRows;
   const updateActionsAvailable = hasNativeRuntime || presentation.updateState !== undefined;
   const updateState = presentation.updateState ?? updateView.state;
   const runUpdateAction = (action: () => Promise<boolean>) => {
@@ -526,15 +611,13 @@ function PanelScreen({
       addTokenmaxxerFailure={addTokenmaxxerFailure}
       addTokenmaxxerOpen={addTokenmaxxerOpen}
       addTokenmaxxerSubmitting={addTokenmaxxerInFlight}
+      computerUsage={hasNativeRuntime ? computerUsage : presentation.computerUsage}
       currentProfile={currentProfile}
       doomerboardLoading={
         presentation.doomerboardLoading ?? (doomerboardView.isLoading && !doomerboardView.isFetched)
       }
       doomerboardScoreTime={doomerboardView.dataUpdatedAt || undefined}
-      doomerboardRows={
-        presentation.doomerboardRows?.(doomerboardSelection) ??
-        (doomerboardSelection.audience === "global" ? nativeDoomerboardRows : undefined)
-      }
+      doomerboardRows={doomerboardSelection.audience === "global" ? rows : undefined}
       doomerboardSelection={doomerboardSelection}
       loadingProviderEnabled={presentation.loadingProviderEnabled}
       error={deliveryView.phase === "degraded"}
@@ -649,10 +732,7 @@ function PanelScreen({
       }
       refreshing={deliveryView.refreshing}
       state={deliveryView.snapshot}
-      tokenmaxxerRows={
-        presentation.tokenmaxxerRows ??
-        (doomerboardSelection.audience === "mine" ? nativeDoomerboardRows : undefined)
-      }
+      tokenmaxxerRows={doomerboardSelection.audience === "mine" ? rows : undefined}
       updateActionPending={updateView.pendingAction !== null}
       updateState={updateState}
     />

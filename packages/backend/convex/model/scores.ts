@@ -1,7 +1,7 @@
 import type { GenericId } from "convex/values";
 
 import type { Doc } from "../_generated/dataModel";
-import type { MutationCtx } from "../_generated/server";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { MAX_TRUSTED_MACS, trustedDevices } from "./profile";
 import { doomerboard, doomerboardKey } from "./doomerboard";
 import {
@@ -11,11 +11,12 @@ import {
   rankingDayAt,
   subtractRankingDays,
   type ApiEquivalentCost,
+  type Provider,
   type ScoreScope,
   type ScoreWindow,
 } from "./values";
 
-const MAX_DAYS_PER_PROVIDER = 30;
+export const MAX_DAYS_PER_PROVIDER = 30;
 
 type CalculatedScore = {
   apiEquivalentCost: ApiEquivalentCost | null;
@@ -52,8 +53,23 @@ export function calculateScore(
   windowDays: ScoreWindow,
   asOfDay: string,
 ): CalculatedScore {
+  return (
+    calculateObservedScore(rows, scope, windowDays, asOfDay) ?? {
+      apiEquivalentCost: null,
+      tokenScore: 0,
+    }
+  );
+}
+
+// A computer with no upload for this selection has no measured token count.
+export function calculateObservedScore(
+  rows: DailyUsageRow[],
+  scope: ScoreScope,
+  windowDays: ScoreWindow,
+  asOfDay: string,
+): CalculatedScore | null {
   const fromDay = subtractRankingDays(asOfDay, windowDays - 1);
-  let tokenScore = 0;
+  let tokenScore: number | null = null;
   let costMicros = 0;
   let coveredTokenPercent = 0;
   let quality: ApiEquivalentCost["quality"] = "reconciled";
@@ -68,7 +84,7 @@ export function calculateScore(
     if (scope !== "combined" && row.provider !== scope) {
       continue;
     }
-    tokenScore = checkedAdd(tokenScore, row.observedTokens, "Token Score");
+    tokenScore = checkedAdd(tokenScore ?? 0, row.observedTokens, "Token Score");
     const cost = row.apiEquivalentCost;
     if (!cost) {
       hasUnpricedTokens ||= row.observedTokens > 0;
@@ -88,6 +104,7 @@ export function calculateScore(
     coveredTokenPercent += coveragePercent * row.observedTokens;
   }
 
+  if (tokenScore === null) return null;
   if (!hasPricedEvidence) {
     return {
       apiEquivalentCost: null,
@@ -259,16 +276,12 @@ async function upsertPublicUsage(
   });
 }
 
-export async function recomputeScores(
-  ctx: MutationCtx,
+// A provider contributes to the public scores while any trusted computer enables it.
+export async function publicProviders(
+  ctx: MutationCtx | QueryCtx,
   tokenmaxxerId: GenericId<"tokenmaxxers">,
-  asOfDay: string,
-) {
-  const tokenmaxxer = await ctx.db.get(tokenmaxxerId);
-  if (!tokenmaxxer) {
-    throw new Error("Tokenmaxxer no longer exists");
-  }
-  const devices = await trustedDevices(ctx, tokenmaxxer);
+  devices: Doc<"devices">[],
+): Promise<Provider[]> {
   const settings = await Promise.all(
     devices.map(async (device) => ({
       linked: device.linked,
@@ -278,7 +291,7 @@ export async function recomputeScores(
         .unique(),
     })),
   );
-  const enabledProviders = new Set<string>();
+  const enabledProviders = new Set<Provider>();
   for (const { linked, setting } of settings) {
     // Only the original Mac can use the default settings from older versions.
     if (linked && !setting) continue;
@@ -292,23 +305,35 @@ export async function recomputeScores(
     enabledProviders.add("codex");
     enabledProviders.add("claude");
   }
+  return [...enabledProviders];
+}
+
+export async function recomputeScores(
+  ctx: MutationCtx,
+  tokenmaxxerId: GenericId<"tokenmaxxers">,
+  asOfDay: string,
+) {
+  const tokenmaxxer = await ctx.db.get(tokenmaxxerId);
+  if (!tokenmaxxer) {
+    throw new Error("Tokenmaxxer no longer exists");
+  }
+  const devices = await trustedDevices(ctx, tokenmaxxer);
+  const enabledProviders = await publicProviders(ctx, tokenmaxxerId, devices);
   const fromDay = subtractRankingDays(asOfDay, MAX_DAYS_PER_PROVIDER - 1);
   const dailyRows = (
     await Promise.all(
-      (["codex", "claude"] as const)
-        .filter((provider) => enabledProviders.has(provider))
-        .map((provider) =>
-          ctx.db
-            .query("userDailyUsage")
-            .withIndex("by_tokenmaxxer_id_and_provider_and_ranking_day", (q) =>
-              q
-                .eq("tokenmaxxerId", tokenmaxxerId)
-                .eq("provider", provider)
-                .gte("rankingDay", fromDay)
-                .lte("rankingDay", asOfDay),
-            )
-            .take(MAX_DAYS_PER_PROVIDER),
-        ),
+      enabledProviders.map((provider) =>
+        ctx.db
+          .query("userDailyUsage")
+          .withIndex("by_tokenmaxxer_id_and_provider_and_ranking_day", (q) =>
+            q
+              .eq("tokenmaxxerId", tokenmaxxerId)
+              .eq("provider", provider)
+              .gte("rankingDay", fromDay)
+              .lte("rankingDay", asOfDay),
+          )
+          .take(MAX_DAYS_PER_PROVIDER),
+      ),
     )
   ).flat();
   await Promise.all(

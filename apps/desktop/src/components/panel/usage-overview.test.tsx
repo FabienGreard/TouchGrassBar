@@ -2,7 +2,7 @@ import { sanitizedDesktopStateSchema } from "@touchgrass/contracts";
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, test } from "vitest";
-import type { UsagePeriods } from "@touchgrass/contracts";
+import type { ComputerUsageView, UsagePeriods } from "@touchgrass/contracts";
 import { UsageOverview } from "./usage-overview";
 import { createBrowserSanitizedDesktopStateAdapter } from "@/dev/browser-sanitized-desktop-state-adapter";
 
@@ -119,3 +119,158 @@ test("refresh keeps focused detail and day rollover removes the old detail", asy
   expect(screen.queryByRole("tooltip")).toBeNull();
   expect(view.container.querySelectorAll(".usage-column")).toHaveLength(1);
 });
+
+type Breakdown = Extract<ComputerUsageView, { status: "ready" }>;
+
+const usageRows = (observedTokens: number) =>
+  (["codex", "claude", "combined"] as const).flatMap((scope) =>
+    ([1, 7, 30] as const).map((windowDays) => ({
+      observedTokens: observedTokens * windowDays,
+      scope,
+      windowDays,
+    })),
+  );
+
+// The local records in the preview have 14.8M tokens for today.
+function computerUsage(total: number, computers: readonly [current: number, other: number]) {
+  const view: Breakdown = {
+    computers: [
+      { current: true, generation: 1, platform: "macos", usage: usageRows(computers[0]) },
+      { current: false, generation: 2, platform: "linux", usage: usageRows(computers[1]) },
+    ],
+    contractVersion: 1,
+    status: "ready",
+    total: usageRows(total).map(({ scope, windowDays, observedTokens }) => ({
+      scope,
+      windowDays,
+      observedTokens,
+      apiEquivalentCostUsd: windowDays * 10,
+    })),
+  };
+  return view;
+}
+const computerRows = () =>
+  within(screen.getByRole("list", { name: "Usage by computer" }))
+    .getAllByRole("listitem")
+    .map((row) =>
+      Array.from(row.children, (field) => field.textContent)
+        .filter(Boolean)
+        .join(" "),
+    );
+
+test("shows the Profile total, each computer, and a chart that stays local", async () => {
+  const view = render(
+    <UsageOverview
+      {...await usageProps()}
+      computerUsage={computerUsage(59_200_000, [14_800_000, 44_400_000])}
+    />,
+  );
+  expect(screen.getByLabelText("59,200,000 tokens")).toBeTruthy();
+  expect(screen.getByText("≈ $10.00 API equivalent · 2 computers")).toBeTruthy();
+  expect(computerRows()).toEqual(["Linux 2 44.4M 75%", "Mac 1 (This computer) 14.8M 25%"]);
+  expect(view.container.querySelector(".usage-local")?.textContent).toBe(
+    "This computer by hour14.8M",
+  );
+  expect(view.container.querySelectorAll(".usage-column")).toHaveLength(17);
+  expect(screen.queryByText("The total counts shared work once.")).toBeNull();
+  await select("period", "30 days");
+  expect(screen.getByLabelText("1,776,000,000 tokens")).toBeTruthy();
+  expect(view.container.querySelector(".usage-local")?.textContent).toContain(
+    "This computer by day",
+  );
+});
+
+test("explains shared work and usage without a connected computer", async () => {
+  const props = await usageProps();
+  const view = render(
+    <UsageOverview
+      {...props}
+      computerUsage={computerUsage(20_000_000, [14_800_000, 14_800_000])}
+    />,
+  );
+  expect(screen.getByLabelText("20,000,000 tokens")).toBeTruthy();
+  expect(screen.getByText("The total counts shared work once.")).toBeTruthy();
+  expect(computerRows()).toEqual(["Mac 1 (This computer) 14.8M", "Linux 2 14.8M"]);
+  expect(view.container.querySelector(".usage-share")).toBeNull();
+  view.rerender(
+    <UsageOverview {...props} computerUsage={computerUsage(29_600_000, [14_800_000, 7_400_000])} />,
+  );
+  expect(computerRows()).toEqual([
+    "Mac 1 (This computer) 14.8M 50%",
+    "Linux 2 7.4M 25%",
+    "Other usage 7.4M 25%",
+  ]);
+  expect(screen.queryByText("The total counts shared work once.")).toBeNull();
+});
+
+test("keeps the leaderboard total and uploaded rows when local records are ahead", async () => {
+  const view = render(
+    <UsageOverview
+      {...await usageProps()}
+      computerUsage={computerUsage(12_000_000, [9_000_000, 3_000_000])}
+    />,
+  );
+  expect(screen.getByLabelText("12,000,000 tokens")).toBeTruthy();
+  expect(screen.getByText("≈ $10.00 API equivalent · 2 computers")).toBeTruthy();
+  expect(computerRows()).toEqual(["Mac 1 (This computer) 9M 75%", "Linux 2 3M 25%"]);
+  expect(
+    screen.getByText("The rows show synced usage. The chart uses local records."),
+  ).toBeTruthy();
+  expect(view.container.querySelector(".usage-local")?.textContent).toBe(
+    "This computer by hour14.8M",
+  );
+});
+
+test("distinguishes a missing upload from a confirmed zero", () => {
+  const data = computerUsage(200, [200, 0]);
+  const missing = data.computers.map((computer) => ({
+    ...computer,
+    usage: computer.usage.map((row) => ({ ...row, observedTokens: null })),
+  }));
+  const view = render(
+    <UsageOverview
+      usage={unavailable}
+      computerUsage={{ ...data, computers: [data.computers[0]!, missing[1]!] }}
+    />,
+  );
+  expect(computerRows()).toEqual(["Mac 1 (This computer) 200 100%", "Linux 2 —"]);
+  view.rerender(<UsageOverview usage={unavailable} computerUsage={data} />);
+  expect(computerRows()).toEqual(["Mac 1 (This computer) 200 100%", "Linux 2 0 0%"]);
+
+  const zero = computerUsage(0, [0, 0]);
+  view.rerender(
+    <UsageOverview usage={unavailable} computerUsage={{ ...zero, computers: missing }} />,
+  );
+  expect(screen.getByLabelText("Usage unavailable")).toBeTruthy();
+  expect(computerRows()).toEqual(["Mac 1 (This computer) —", "Linux 2 —"]);
+  view.rerender(<UsageOverview usage={unavailable} computerUsage={zero} />);
+  expect(screen.getByLabelText("0 tokens")).toBeTruthy();
+  expect(computerRows()).toEqual(["Mac 1 (This computer) 0", "Linux 2 0"]);
+  expect(view.container.querySelector(".usage-share")).toBeNull();
+});
+
+test("keeps small contributions and flags even a small overlap", () => {
+  const view = render(
+    <UsageOverview usage={unavailable} computerUsage={computerUsage(10_000, [9_979, 20])} />,
+  );
+  expect(computerRows()).toEqual([
+    "Mac 1 (This computer) 10K 99.8%",
+    "Linux 2 20 0.2%",
+    "Other usage 1 <0.1%",
+  ]);
+  view.rerender(
+    <UsageOverview usage={unavailable} computerUsage={computerUsage(10_000, [9_981, 20])} />,
+  );
+  expect(screen.getByText("The total counts shared work once.")).toBeTruthy();
+  expect(view.container.querySelector(".usage-share")).toBeNull();
+});
+
+test.each([null, { contractVersion: 1, status: "unavailable" } as const])(
+  "keeps the local section without a breakdown (%s)",
+  async (view) => {
+    const rendered = render(<UsageOverview {...await usageProps()} computerUsage={view} />);
+    expect(screen.getByLabelText("14,800,000 tokens")).toBeTruthy();
+    expect(screen.queryByRole("list", { name: "Usage by computer" })).toBeNull();
+    expect(rendered.container.querySelector(".usage-local")).toBeNull();
+  },
+);
