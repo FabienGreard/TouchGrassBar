@@ -92,6 +92,20 @@ function persistProviderEnablement(providerEnablement: ProviderEnablement) {
   }
 }
 
+function usePreviewFriends() {
+  const [friendRows, setFriendRows] = useState<readonly DoomerboardRow[]>(myTokenmaxxerRows);
+  async function onRemoveFriend(touchGrassId: string) {
+    setFriendRows((rows) => {
+      const remaining = rows.filter((row) => row.touchGrassId.replace(/^#/, "") !== touchGrassId);
+      return remaining.every((row) => row.touchGrassId === currentProfile.touchGrassId)
+        ? []
+        : remaining.map((row, index) => Object.assign({}, row, { rank: index + 1 }));
+    });
+    return true;
+  }
+  return { friendRows, onRemoveFriend };
+}
+
 function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {}) {
   usePanelWindowSize(nativeSurface === "panel");
   const surfaceContainerRef = useRef<HTMLDivElement>(null);
@@ -121,7 +135,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
     ...(scenario.surface === "settings" ? { claude: scenario.settingsProviderEnabled } : {}),
   }));
   const [recoveryOpen, setRecoveryOpen] = useState(false);
-  const [friendRows, setFriendRows] = useState<readonly DoomerboardRow[]>(myTokenmaxxerRows);
+  const { friendRows, onRemoveFriend } = usePreviewFriends();
   const [displayName, setDisplayName] = useState("Fabien");
   // Account names and selections can change while the panel is closed.
   const panelAccounts = preview.surface === "panel" ? accountAdapter : undefined;
@@ -180,17 +194,7 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
               return previewComputerRows(selection, friendRows);
             return selection.audience === "mine" ? friendRows : previewDoomerboardRows(selection);
           },
-          onRemoveFriend: async (touchGrassId: string) => {
-            setFriendRows((rows) => {
-              const remaining = rows.filter(
-                (row) => row.touchGrassId.replace(/^#/, "") !== touchGrassId,
-              );
-              return remaining.every((row) => row.touchGrassId === currentProfile.touchGrassId)
-                ? []
-                : remaining.map((row, index) => Object.assign({}, row, { rank: index + 1 }));
-            });
-            return true;
-          },
+          onRemoveFriend,
         }
       : {}),
   };

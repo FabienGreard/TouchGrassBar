@@ -51,7 +51,9 @@ export function previewComputerRows(
   }
   if (query.audience === "global") return rows;
   const ids = new Set(friends.map((row) => row.touchGrassId));
-  return rows
-    .filter((row) => ids.has(row.touchGrassId))
-    .map((row, i) => Object.assign({}, row, { rank: i + 1 }));
+  const ranked: DoomerboardRow[] = [];
+  for (const row of rows) {
+    if (ids.has(row.touchGrassId)) ranked.push({ ...row, rank: ranked.length + 1 });
+  }
+  return ranked;
 }
