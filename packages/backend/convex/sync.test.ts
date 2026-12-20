@@ -4635,6 +4635,14 @@ test("a merged day preserves modeled coverage and leaves unpriced usage blank", 
   ]);
 });
 
+function tokensForSelection(
+  usage: { observedTokens: number | null; scope: string; windowDays: number }[],
+  scope: string,
+  windowDays: number,
+) {
+  return usage.find((row) => row.scope === scope && row.windowDays === windowDays)?.observedTokens;
+}
+
 test("usage by computer explains the Profile total and stays private to its computers", async () => {
   const t = testBackend();
   const first = { activeMacGeneration: 1, installationCredential: installationCredential("A") };
@@ -4644,13 +4652,8 @@ test("usage by computer explains the Profile total and stays private to its comp
     "Fabien",
   );
   const stranger = await createProfile(t, installationCredential("Z"), "Max");
-  const read = (client: typeof authenticated, rankingDay = TODAY) =>
-    client.query(api.computerUsage.current, { rankingDay });
-  const tokens = (
-    usage: { observedTokens: number; scope: string; windowDays: number }[],
-    scope: string,
-    windowDays: number,
-  ) => usage.find((row) => row.scope === scope && row.windowDays === windowDays)?.observedTokens;
+  const read = (client?: typeof authenticated, rankingDay = TODAY) =>
+    (client ?? authenticated).query(api.computerUsage.current, { rankingDay });
   await authenticated.mutation(api.sync.dailyUsage, {
     ...first,
     profileBackfillAnchor: TODAY,
@@ -4665,7 +4668,7 @@ test("usage by computer explains the Profile total and stays private to its comp
     ],
   });
   // One computer has nothing to break down.
-  expect(await read(authenticated)).toBeNull();
+  expect(await read()).toBeNull();
 
   const { connect, session, second, pairingCode } = macPairing(t, touchGrassId);
   await authenticated.mutation(api.tokenmaxxers.createMacPairing, { ...first, pairingCode });
@@ -4677,6 +4680,20 @@ test("usage by computer explains the Profile total and stays private to its comp
     enabledProviders: ["codex", "claude"],
     revision: 1,
   });
+  const beforeUpload = (await read(linked))!.computers[1]!.usage;
+  expect(beforeUpload).toHaveLength(9);
+  expect(beforeUpload.every((row) => row.observedTokens === null)).toBe(true);
+
+  await linked.mutation(api.sync.dailyUsage, {
+    ...second,
+    profileBackfillAnchor: null,
+    snapshots: [usageSnapshot({ provider: "claude", observedTokens: 0, apiEquivalentCost: null })],
+  });
+  const measuredZero = (await read(linked))!.computers[1]!.usage;
+  expect(tokensForSelection(measuredZero, "claude", 1)).toBe(0);
+  expect(tokensForSelection(measuredZero, "combined", 7)).toBe(0);
+  expect(tokensForSelection(measuredZero, "codex", 30)).toBeNull();
+
   // 100 tokens are shared with the first computer and 40 are new.
   await linked.mutation(api.sync.dailyUsage, {
     ...second,
@@ -4701,12 +4718,12 @@ test("usage by computer explains the Profile total and stays private to its comp
     { current: true, generation: 2, platform: null },
   ]);
   const [original, paired] = usage.computers;
-  expect(tokens(original!.usage, "codex", 1)).toBe(100);
-  expect(tokens(original!.usage, "combined", 1)).toBe(110);
-  expect(tokens(original!.usage, "combined", 7)).toBe(1_110);
-  expect(tokens(paired!.usage, "combined", 1)).toBe(140);
+  expect(tokensForSelection(original!.usage, "codex", 1)).toBe(100);
+  expect(tokensForSelection(original!.usage, "combined", 1)).toBe(110);
+  expect(tokensForSelection(original!.usage, "combined", 7)).toBe(1_110);
+  expect(tokensForSelection(paired!.usage, "combined", 1)).toBe(140);
   // The rows add up to 250. The total counts the shared work once.
-  expect(tokens(usage.total, "combined", 1)).toBe(150);
+  expect(tokensForSelection(usage.total, "combined", 1)).toBe(150);
   for (const scope of ["codex", "claude", "combined"] as const) {
     for (const windowDays of [1, 7, 30] as const) {
       const board = await linked.query(api.doomerboards.currentGlobal, {
@@ -4715,21 +4732,20 @@ test("usage by computer explains the Profile total and stays private to its comp
         windowDays,
       });
       const own = board.find((row) => row.touchGrassId === touchGrassId);
-      expect(tokens(usage.total, scope, windowDays)).toBe(own?.tokenScore);
+      expect(tokensForSelection(usage.total, scope, windowDays)).toBe(own?.tokenScore);
     }
   }
-  expect((await read(authenticated))?.computers.map((computer) => computer.current)).toEqual([
-    true,
-    false,
-  ]);
+  expect((await read())?.computers.map((computer) => computer.current)).toEqual([true, false]);
 
   // A hidden provider leaves the rows together with the public score.
   const codexSettings = { enabledProviders: ["codex" as const], revision: 2 };
   await authenticated.mutation(api.sync.providerSettings, { ...first, ...codexSettings });
   await linked.mutation(api.sync.providerSettings, { ...second, ...codexSettings });
   const codexOnly = await read(linked);
-  expect(tokens(codexOnly!.computers[0]!.usage, "combined", 1)).toBe(100);
-  expect(tokens(codexOnly!.total, "combined", 1)).toBe(140);
+  expect(tokensForSelection(codexOnly!.computers[0]!.usage, "combined", 1)).toBe(100);
+  expect(tokensForSelection(codexOnly!.computers[0]!.usage, "claude", 1)).toBeNull();
+  expect(tokensForSelection(codexOnly!.total, "claude", 1)).toBe(0);
+  expect(tokensForSelection(codexOnly!.total, "combined", 1)).toBe(140);
 
   // The scores of an earlier day do not describe the requested day.
   expect(await read(linked, "2026-08-09")).toBeNull();
@@ -4750,5 +4766,5 @@ test("usage by computer explains the Profile total and stays private to its comp
   });
   expect(forget.status).toBe(200);
   await expect(read(linked)).rejects.toThrow();
-  expect(await read(authenticated)).toBeNull();
+  expect(await read()).toBeNull();
 });

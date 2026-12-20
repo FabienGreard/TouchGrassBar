@@ -24,8 +24,9 @@ pub struct ComputerUsageTotalV1 {
     pub scope: DoomerboardScopeV1,
     #[schemars(range(min = 1, max = 30))]
     pub window_days: u8,
+    /// Null means no upload for this provider and period. An upload can report zero.
     #[schemars(range(min = 0, max = 9007199254740991_u64))]
-    pub observed_tokens: u64,
+    pub observed_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize)]
@@ -36,7 +37,11 @@ pub struct ProfileUsageTotalV1 {
     pub window_days: u8,
     #[schemars(range(min = 0, max = 9007199254740991_u64))]
     pub observed_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub api_equivalent_cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 100))]
+    pub api_equivalent_cost_coverage_percent: Option<f64>,
 }
 
 #[derive(Clone, Debug, JsonSchema, PartialEq, Serialize)]
@@ -145,11 +150,14 @@ fn parse_view(value: Value) -> Option<ComputerUsageViewV1> {
                 return None;
             }
             let usage = parse_usage(object)?;
+            let (api_equivalent_cost_usd, api_equivalent_cost_coverage_percent) =
+                parse_cost(object.get("apiEquivalentCost")?)?;
             Some(ProfileUsageTotalV1 {
                 scope: usage.scope,
                 window_days: usage.window_days,
-                observed_tokens: usage.observed_tokens,
-                api_equivalent_cost_usd: parse_cost(object.get("apiEquivalentCost")?)?.0,
+                observed_tokens: usage.observed_tokens?,
+                api_equivalent_cost_usd,
+                api_equivalent_cost_coverage_percent,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -225,9 +233,10 @@ fn parse_usage(object: &BTreeMap<String, Value>) -> Option<ComputerUsageTotalV1>
     Some(ComputerUsageTotalV1 {
         scope,
         window_days,
-        observed_tokens: object
-            .get("observedTokens")
-            .and_then(nonnegative_safe_integer)?,
+        observed_tokens: match object.get("observedTokens")? {
+            Value::Null => None,
+            value => Some(nonnegative_safe_integer(value)?),
+        },
     })
 }
 
@@ -294,6 +303,70 @@ mod tests {
         ])
     }
 
+    fn first_row<'a>(source: &'a mut Value, key: &str) -> &'a mut BTreeMap<String, Value> {
+        let Value::Object(object) = source else {
+            unreachable!()
+        };
+        let Some(Value::Array(rows)) = object.get_mut(key) else {
+            unreachable!()
+        };
+        let Value::Object(row) = &mut rows[0] else {
+            unreachable!()
+        };
+        row
+    }
+
+    #[test]
+    fn distinguishes_no_upload_from_a_reported_zero() {
+        let mut mac = computer(1.0, Value::Null, true);
+        for (tokens, expected) in [
+            (Value::Null, serde_json::Value::Null),
+            (Value::Int64(0), 0.into()),
+        ] {
+            first_row(&mut mac, "usage").insert("observedTokens".into(), tokens);
+            let parsed = parse_computer(&mac).expect("valid computer usage");
+            let serialized = serde_json::to_value(parsed).unwrap();
+            assert_eq!(
+                serialized["usage"][0].get("observedTokens"),
+                Some(&expected)
+            );
+        }
+        first_row(&mut mac, "usage").remove("observedTokens");
+        assert_eq!(parse_computer(&mac), None);
+        for invalid in [
+            Value::Int64(-1),
+            Value::Float64(0.5),
+            Value::Int64(9_007_199_254_740_992),
+        ] {
+            first_row(&mut mac, "usage").insert("observedTokens".into(), invalid);
+            assert_eq!(parse_computer(&mac), None);
+        }
+    }
+
+    #[test]
+    fn keeps_price_coverage_and_requires_a_numeric_profile_total() {
+        let mut response = view(vec![
+            computer(1.0, Value::Null, true),
+            computer(2.0, Value::Null, false),
+        ]);
+        let Some(Value::Object(cost)) =
+            first_row(&mut response, "total").get_mut("apiEquivalentCost")
+        else {
+            unreachable!()
+        };
+        cost.insert("coveragePercent".into(), Value::Float64(14.25));
+        cost.insert("quality".into(), Value::String("modeled".into()));
+        let parsed = parse_view(response.clone()).expect("valid partial price");
+        let serialized = serde_json::to_value(parsed).unwrap();
+        assert_eq!(serialized["total"][0]["apiEquivalentCostUsd"], 2.5);
+        assert_eq!(
+            serialized["total"][0]["apiEquivalentCostCoveragePercent"],
+            14.25
+        );
+        first_row(&mut response, "total").insert("observedTokens".into(), Value::Null);
+        assert_eq!(parse_view(response), None);
+    }
+
     #[test]
     fn parses_the_total_and_each_computer() {
         let parsed = parse_view(view(vec![
@@ -324,7 +397,7 @@ mod tests {
             computers
                 .iter()
                 .flat_map(|computer| &computer.usage)
-                .all(|usage| usage.observed_tokens == 60)
+                .all(|usage| usage.observed_tokens == Some(60))
         );
         assert!(total.iter().all(|usage| {
             usage.observed_tokens == 120 && usage.api_equivalent_cost_usd == Some(2.5)

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 
 import type { DoomerboardRowV1, SanitizedDesktopState } from "@touchgrass/contracts";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, expect, test, vi } from "vitest";
@@ -1353,6 +1353,26 @@ test("matching local and public daily prices replace a cached estimate even with
 test("a partial estimate keeps the same format and never borrows another person's price", async () => {
   const native = doomerboardPort();
   let price: number | null = 8.26;
+  let profileTokens = 14_800_000;
+  native.readComputers = vi.fn(async () => {
+    if (previewComputerUsage.status !== "ready") throw new Error("Missing preview usage");
+    return {
+      ok: true as const,
+      value: {
+        ...previewComputerUsage,
+        total: previewComputerUsage.total.map((row) =>
+          row.scope === "combined" && row.windowDays === 1
+            ? {
+                ...row,
+                observedTokens: profileTokens,
+                apiEquivalentCostUsd: price,
+                apiEquivalentCostCoveragePercent: price == null ? null : 14.25,
+              }
+            : row,
+        ),
+      },
+    };
+  });
   native.read = vi.fn(async () => ({
     ok: true as const,
     value: {
@@ -1378,12 +1398,21 @@ test("a partial estimate keeps the same format and never borrows another person'
   }));
   await renderSyncingPanel(native);
   expect(await screen.findByText("≈ $44.86")).toBeTruthy();
+  expect(await screen.findByText("≈ $44.86 API equivalent · 2 computers")).toBeTruthy();
   expect(screen.getByText("≈ $8.26")).toBeTruthy();
   await waitFor(() => expect(native.read).toHaveBeenCalledTimes(18));
   price = null;
   await act(async () => native.changed());
   await waitFor(() => expect(native.read).toHaveBeenCalledTimes(19));
   expect(screen.getByText("≈ $8.26")).toBeTruthy();
+  expect(screen.getByText("≈ $44.86 API equivalent · 2 computers")).toBeTruthy();
+
+  // A new Profile score must not borrow the old score's price.
+  profileTokens = 17_760_000;
+  price = 8.26;
+  await act(async () => native.changed());
+  expect(await screen.findByText("≈ $8.26 API equivalent · 2 computers")).toBeTruthy();
+  expect(screen.getByText("≈ $44.86")).toBeTruthy();
 });
 
 test("only the current profile can use an exact local price while sync is pending", async () => {
@@ -1538,13 +1567,21 @@ test("receipt periods use the matching global scores without changing the board"
   }
 });
 
-test("the panel refreshes usage by computer and returns to local records when it fails", async () => {
+function setOnline(online: boolean) {
+  return act(async () => {
+    onlineManager.setOnline(online);
+    await vi.advanceTimersByTimeAsync(1);
+  });
+}
+
+function breakdown() {
+  return screen.queryByRole("list", { name: "Usage by computer" });
+}
+
+async function renderComputerUsagePanel(native: DoomerboardPort) {
   const now = "2026-08-31T10:00:00.000Z";
   vi.useFakeTimers();
   vi.setSystemTime(new Date(now));
-  const native = doomerboardPort();
-  let total = previewComputerUsage;
-  native.readComputers = vi.fn(async () => ({ ok: true as const, value: total }));
   const stateDelivery = createSanitizedDesktopStateDelivery(
     createBrowserSanitizedDesktopStateAdapter("current", () => new Date(now), undefined, "synced"),
   );
@@ -1553,14 +1590,52 @@ test("the panel refreshes usage by computer and returns to local records when it
       <PanelScreen doomerboardPort={native} hasNativeRuntime stateDelivery={stateDelivery} />
     </QueryClientProvider>,
   );
+  await act(() => vi.advanceTimersByTimeAsync(1));
+}
+
+test("the panel shows local records offline until a new computer read completes", async () => {
+  const native = doomerboardPort();
+  native.readComputers = vi.fn(async () => ({ ok: true as const, value: previewComputerUsage }));
+  await renderComputerUsagePanel(native);
+  expect(breakdown()).toBeTruthy();
+
+  try {
+    await setOnline(false);
+    expect(breakdown()).toBeNull();
+    expect(screen.getByLabelText("14,800,000 tokens")).toBeTruthy();
+    await act(async () => {
+      native.changed();
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(native.readComputers).toHaveBeenCalledOnce();
+    expect(breakdown()).toBeNull();
+    vi.mocked(native.readComputers).mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return { ok: true, value: previewComputerUsage };
+    });
+    await setOnline(true);
+    expect(native.readComputers).toHaveBeenCalledTimes(2);
+    expect(breakdown()).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(breakdown()).toBeTruthy();
+    expect(screen.getByLabelText("17,760,000 tokens")).toBeTruthy();
+  } finally {
+    await setOnline(true);
+  }
+});
+
+test("the panel refreshes usage by computer and returns to local records when it fails", async () => {
+  const native = doomerboardPort();
+  let total = previewComputerUsage;
+  native.readComputers = vi.fn(async () => ({ ok: true as const, value: total }));
+  await renderComputerUsagePanel(native);
   const notify = () =>
     act(async () => {
       native.changed();
       await vi.advanceTimersByTimeAsync(1);
     });
-  await act(() => vi.advanceTimersByTimeAsync(1));
   expect(screen.getByLabelText("17,760,000 tokens")).toBeTruthy();
-  expect(screen.getByRole("list", { name: "Usage by computer" })).toBeTruthy();
+  expect(breakdown()).toBeTruthy();
 
   if (total.status !== "ready") throw new Error("Missing preview usage");
   total = {
@@ -1572,6 +1647,12 @@ test("the panel refreshes usage by computer and returns to local records when it
   expect(native.readComputers).toHaveBeenLastCalledWith("TG-7K4P9D");
   expect(screen.getByLabelText("18,760,000 tokens")).toBeTruthy();
 
+  vi.mocked(native.readComputers).mockRejectedValueOnce(new Error("Native read failed"));
+  await notify();
+  expect(breakdown()).toBeNull();
+  await notify();
+  expect(breakdown()).toBeTruthy();
+
   for (const outcome of [
     { ok: false as const, fault: { code: "doomerboard-unavailable" as const } },
     { ok: true as const, value: { ...total, deviceId: "unexpected" } },
@@ -1579,8 +1660,8 @@ test("the panel refreshes usage by computer and returns to local records when it
     vi.mocked(native.readComputers).mockResolvedValueOnce(outcome);
     await notify();
     expect(screen.getByLabelText("14,800,000 tokens")).toBeTruthy();
-    expect(screen.queryByRole("list", { name: "Usage by computer" })).toBeNull();
+    expect(breakdown()).toBeNull();
     await notify();
-    expect(screen.getByRole("list", { name: "Usage by computer" })).toBeTruthy();
+    expect(breakdown()).toBeTruthy();
   }
 });

@@ -119,6 +119,8 @@ counts shared work once, so the rows can add up to more than the total. They can
 add up to less when a computer is forgotten. They can also add up to less for
 the day when a computer was connected, because its snapshot starts at that time
 and its Usage Contributions cover the full day. The panel shows this difference
-as other usage. It does not change a row to make the sum match.
+as other usage. It does not change a row to make the sum match. If the rows
+exceed the Profile total, the panel shows the counts and a note about shared
+work. It omits the bar and percentages because the rows overlap.
 
 Hourly detail, model names and accounts stay on each computer.

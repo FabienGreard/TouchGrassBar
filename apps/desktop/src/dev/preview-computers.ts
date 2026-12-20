@@ -12,9 +12,11 @@ const usage = (share: number) =>
       windowDays,
     })),
   );
-const total = usage(1.2).map((row) => ({
-  ...row,
-  apiEquivalentCostUsd: (row.observedTokens / 1_000_000) * 3,
+const total = usage(1.2).map(({ scope, windowDays, observedTokens }) => ({
+  scope,
+  windowDays,
+  observedTokens,
+  apiEquivalentCostUsd: (observedTokens / 1_000_000) * 3,
 }));
 
 // The first computer has the local preview records. The second adds a fifth of them.
@@ -33,14 +35,16 @@ export function previewComputerRows(query: DoomerboardQuery): readonly Doomerboa
   const score = total.find(
     (row) => row.scope === query.scope && row.windowDays === query.windowDays,
   );
-  return previewDoomerboardRows(query).map((row) =>
-    row.note === "YOU" && score
-      ? {
-          ...row,
-          apiEquivalentCost: `≈ $${score.apiEquivalentCostUsd.toFixed(2)}`,
-          observedTokens: score.observedTokens,
-          tokenScore: `${Number((score.observedTokens / 1_000_000).toFixed(1))}M`,
-        }
-      : row,
-  );
+  const rows = [...previewDoomerboardRows(query)];
+  const index = rows.findIndex((row) => row.note === "YOU");
+  const own = rows[index];
+  if (score && own) {
+    rows[index] = {
+      ...own,
+      apiEquivalentCost: `≈ $${score.apiEquivalentCostUsd.toFixed(2)}`,
+      observedTokens: score.observedTokens,
+      tokenScore: `${Number((score.observedTokens / 1_000_000).toFixed(1))}M`,
+    };
+  }
+  return rows;
 }

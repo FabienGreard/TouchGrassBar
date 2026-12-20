@@ -5,7 +5,7 @@ import { query, type QueryCtx } from "./_generated/server";
 import { requireAuthUser } from "./auth";
 import { rejectAuthority } from "./model/authority";
 import { tokenmaxxerForAuthUser, trustedDeviceForSession } from "./model/profile";
-import { calculateScore, MAX_DAYS_PER_PROVIDER, publicProviders } from "./model/scores";
+import { calculateObservedScore, MAX_DAYS_PER_PROVIDER, publicProviders } from "./model/scores";
 import {
   apiEquivalentCostValidator,
   assertRankingDay,
@@ -19,8 +19,7 @@ import {
   type Provider,
 } from "./model/values";
 
-const usage = v.object({
-  observedTokens: v.number(),
+const selection = v.object({
   scope: scoreScopeValidator,
   windowDays: scoreWindowValidator,
 });
@@ -50,15 +49,16 @@ async function deviceUsage(
   )
     .flat()
     // Only tokens appear for each computer. The price belongs to the merged total.
-    .map(({ observedTokens, provider, rankingDay }) => ({
+    .map((bucket) => ({
       apiEquivalentCost: null,
-      observedTokens,
-      provider,
-      rankingDay,
+      observedTokens: bucket.observedTokens,
+      provider: bucket.provider,
+      rankingDay: bucket.rankingDay,
     }));
   return SCOPES.flatMap((scope) =>
     WINDOWS.map((windowDays) => ({
-      observedTokens: calculateScore(buckets, scope, windowDays, rankingDay).tokenScore,
+      observedTokens:
+        calculateObservedScore(buckets, scope, windowDays, rankingDay)?.tokenScore ?? null,
       scope,
       windowDays,
     })),
@@ -77,10 +77,15 @@ export const current = query({
           current: v.boolean(),
           generation: v.number(),
           platform: v.union(computerPlatformValidator, v.null()),
-          usage: v.array(usage),
+          usage: v.array(selection.extend({ observedTokens: v.union(v.number(), v.null()) })),
         }),
       ),
-      total: v.array(usage.extend({ apiEquivalentCost: apiEquivalentCostValidator })),
+      total: v.array(
+        selection.extend({
+          observedTokens: v.number(),
+          apiEquivalentCost: apiEquivalentCostValidator,
+        }),
+      ),
     }),
   ),
   handler: async (ctx, { rankingDay }) => {
@@ -88,8 +93,12 @@ export const current = query({
     const authUser = await requireAuthUser(ctx);
     const profile = await tokenmaxxerForAuthUser(ctx, authUser);
     if (!profile) return rejectAuthority();
-    const { current, devices } = await trustedDeviceForSession(ctx, profile, authUser.sessionId);
-    if (!current) return rejectAuthority();
+    const { current: caller, devices } = await trustedDeviceForSession(
+      ctx,
+      profile,
+      authUser.sessionId,
+    );
+    if (!caller) return rejectAuthority();
     if (devices.length < 2) return null;
 
     const scores = await ctx.db
@@ -109,7 +118,7 @@ export const current = query({
         [...devices]
           .sort((left, right) => left.generation - right.generation)
           .map(async (device) => ({
-            current: device._id === current._id,
+            current: device._id === caller._id,
             generation: device.generation,
             platform: device.platform ?? null,
             usage: await deviceUsage(ctx, device, providers, rankingDay),

@@ -53,8 +53,23 @@ export function calculateScore(
   windowDays: ScoreWindow,
   asOfDay: string,
 ): CalculatedScore {
+  return (
+    calculateObservedScore(rows, scope, windowDays, asOfDay) ?? {
+      apiEquivalentCost: null,
+      tokenScore: 0,
+    }
+  );
+}
+
+// A computer with no upload for this selection has no measured token count.
+export function calculateObservedScore(
+  rows: DailyUsageRow[],
+  scope: ScoreScope,
+  windowDays: ScoreWindow,
+  asOfDay: string,
+): CalculatedScore | null {
   const fromDay = subtractRankingDays(asOfDay, windowDays - 1);
-  let tokenScore = 0;
+  let tokenScore: number | null = null;
   let costMicros = 0;
   let coveredTokenPercent = 0;
   let quality: ApiEquivalentCost["quality"] = "reconciled";
@@ -69,7 +84,7 @@ export function calculateScore(
     if (scope !== "combined" && row.provider !== scope) {
       continue;
     }
-    tokenScore = checkedAdd(tokenScore, row.observedTokens, "Token Score");
+    tokenScore = checkedAdd(tokenScore ?? 0, row.observedTokens, "Token Score");
     const cost = row.apiEquivalentCost;
     if (!cost) {
       hasUnpricedTokens ||= row.observedTokens > 0;
@@ -89,6 +104,7 @@ export function calculateScore(
     coveredTokenPercent += coveragePercent * row.observedTokens;
   }
 
+  if (tokenScore === null) return null;
   if (!hasPricedEvidence) {
     return {
       apiEquivalentCost: null,

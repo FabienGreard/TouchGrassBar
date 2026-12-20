@@ -27,7 +27,9 @@ the `publicUsages` rows of the same Profile. It writes nothing and needs the
 session of a connected computer. It returns null for a Profile with one
 computer, or when the scores are not from the requested Ranking Day. It returns
 no device ID, revision or contribution key. Rows include only the providers that
-contribute to the public scores.
+contribute to the public scores. For each provider and period, a computer has
+`observedTokens: null` if it has no matching upload. A measured zero stays
+zero. Profile totals use the public score and its price coverage.
 
 `packages/contracts` contains the generated sanitized Rust-to-React Tauri IPC
 contract and the separate Failure Report validator. It is not the usage sync

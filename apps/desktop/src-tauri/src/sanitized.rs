@@ -4549,7 +4549,7 @@ pub fn native_contract_export() -> Value {
         "bootstrapContractVersion": LIFECYCLE_CONTRACT_VERSION,
         "bootstrapStateSchema": bootstrap_state_schema(),
         "computerUsageContractVersion": crate::doomerboard::COMPUTER_USAGE_CONTRACT_VERSION,
-        "computerUsageViewSchema": schema_for!(crate::doomerboard::ComputerUsageViewV1),
+        "computerUsageViewSchema": schemars::generate::SchemaSettings::default().for_serialize().into_generator().into_root_schema_for::<crate::doomerboard::ComputerUsageViewV1>(),
         "contractVersion": CONTRACT_VERSION,
         "doomerboardContractVersion": DOOMERBOARD_CONTRACT_VERSION,
         "doomerboardViewSchema": doomerboard_view_schema(),

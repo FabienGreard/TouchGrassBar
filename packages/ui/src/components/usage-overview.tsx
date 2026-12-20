@@ -78,12 +78,7 @@ function UsageOverview({
       ? (provider?.topModelUsage ?? (scope === "all" ? topModelUsage : null))
       : null);
   const knownTokens = tokens(total);
-  const computers = selectComputerUsage(
-    computerUsage,
-    scope === "all" ? "combined" : scope,
-    count,
-    total,
-  );
+  const computers = selectComputerUsage(computerUsage, scope === "all" ? "combined" : scope, count);
   const shownTokens = computers ? computers.observedTokens : knownTokens;
   const shownCost = computers ? costLabel(computers.costUsd) : cost(total);
   const scanStatus =
@@ -113,8 +108,8 @@ function UsageOverview({
             {shownTokens === null ? "—" : tokenFormatter.format(shownTokens)} <small>tokens</small>
           </strong>
           <span>
-            {shownCost === "—" && scanStatus === "indexing" ? "Indexing…" : shownCost} API
-            equivalent
+            {!computers && shownCost === "—" && scanStatus === "indexing" ? "Indexing…" : shownCost}{" "}
+            API equivalent
             {computers ? ` · ${computers.computers} computers` : null}
           </span>
         </div>
@@ -143,6 +138,7 @@ function UsageOverview({
         <>
           <ComputerBreakdown
             formatTokens={(value) => tokenFormatter.format(value)}
+            localTokens={knownTokens}
             usage={computers}
           />
           <div className="usage-local">

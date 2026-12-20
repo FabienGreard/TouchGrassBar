@@ -207,6 +207,10 @@ function doomerboardRankingDayKey(profileKey: string, rankingDay: string) {
   return ["doomerboard", profileKey, rankingDay] as const;
 }
 
+function computerUsageQueryKey(profileKey: string, rankingDay: string) {
+  return [...doomerboardRankingDayKey(profileKey, rankingDay), "computers"] as const;
+}
+
 function cancelDoomerboardRankingDay(
   client: QueryClient,
   native: DoomerboardQueryPort,
@@ -381,12 +385,12 @@ function createComputerUsageQueryOptions({
   return queryOptions({
     gcTime: doomerboardRankingDayCacheTimeMs,
     queryFn: async (): Promise<ComputerUsageView | null> => {
-      const outcome = await native.readComputers(profileKey);
-      if (!outcome.ok) return null;
+      const outcome = await native.readComputers(profileKey).catch(() => null);
+      if (!outcome?.ok) return null;
       const parsed = computerUsageViewSchema.safeParse(outcome.value);
       return parsed.success ? parsed.data : null;
     },
-    queryKey: [...doomerboardRankingDayKey(profileKey, rankingDay), "computers"] as const,
+    queryKey: computerUsageQueryKey(profileKey, rankingDay),
     refetchInterval: doomerboardStaleTimeMs,
     refetchIntervalInBackground: false,
     retry: false,
@@ -469,6 +473,7 @@ export {
   allDoomerboardSelections,
   cancelDoomerboardAudience,
   cancelDoomerboardRankingDay,
+  computerUsageQueryKey,
   createComputerUsageQueryOptions,
   createDoomerboardQueryOptions,
   currentRankingDay,
