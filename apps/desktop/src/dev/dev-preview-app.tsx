@@ -15,6 +15,7 @@ import { RecoveryDialog } from "@/components/dialogs/recovery-dialog";
 import { currentProfile, previewDoomerboardRows, myTokenmaxxerRows } from "@/dev/panel-fixtures";
 import { previewComputerRows, previewComputerUsage } from "@/dev/preview-computers";
 import { resolveDevPreviewScenario, type UpdatePreviewStatus } from "@/dev/preview-scenario";
+import type { DoomerboardQuery } from "@/native-state/doomerboard-query";
 import { setQuotaDisplay, useQuotaDisplay } from "@/native-state/quota-display";
 import { createSanitizedDesktopStateDelivery } from "@/native-state/sanitized-desktop-state-delivery";
 
@@ -173,9 +174,12 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
     ...(hasCurrentPanelPresentation
       ? {
           currentProfile,
-          ...(scenario.connectedComputers === 2
-            ? { computerUsage: previewComputerUsage, doomerboardRows: previewComputerRows }
-            : { doomerboardRows: previewDoomerboardRows }),
+          computerUsage: scenario.connectedComputers === 2 ? previewComputerUsage : undefined,
+          doomerboardRows: (selection: DoomerboardQuery) => {
+            if (scenario.connectedComputers === 2)
+              return previewComputerRows(selection, friendRows);
+            return selection.audience === "mine" ? friendRows : previewDoomerboardRows(selection);
+          },
           onRemoveFriend: async (touchGrassId: string) => {
             setFriendRows((rows) => {
               const remaining = rows.filter(
@@ -187,7 +191,6 @@ function DevPreviewApp({ nativeSurface }: { nativeSurface?: DesktopSurface } = {
             });
             return true;
           },
-          tokenmaxxerRows: friendRows,
         }
       : {}),
   };

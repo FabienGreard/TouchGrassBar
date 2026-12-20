@@ -210,7 +210,12 @@ fn parse_computer(value: &Value) -> Option<ComputerUsageV1> {
             .get("generation")
             .and_then(nonnegative_safe_integer)
             .filter(|generation| *generation > 0)?,
-        platform,
+        // Settings uses the local OS even if the server still has an older value.
+        platform: if *current {
+            ComputerPlatform::current()
+        } else {
+            platform
+        },
         current: *current,
         usage,
     })
@@ -368,12 +373,30 @@ mod tests {
     }
 
     #[test]
+    fn uses_the_local_platform_for_this_computer_like_settings() {
+        for platform in [
+            Value::Null,
+            Value::from("macos"),
+            Value::from("linux"),
+            Value::from("windows"),
+        ] {
+            let current = parse_computer(&computer(1.0, platform, true)).unwrap();
+            assert_eq!(current.platform, ComputerPlatform::current());
+        }
+        assert_eq!(
+            parse_computer(&computer(1.0, Value::Boolean(true), true)),
+            None
+        );
+    }
+
+    #[test]
     fn parses_the_total_and_each_computer() {
         let parsed = parse_view(view(vec![
-            computer(1.0, Value::String("macos".to_owned()), true),
+            computer(1.0, Value::Null, true),
             computer(2.0, Value::String("linux".to_owned()), false),
             computer(3.0, Value::Null, false),
             computer(4.0, Value::String("windows".to_owned()), false),
+            computer(5.0, Value::String("macos".to_owned()), false),
         ]));
         let Some(ComputerUsageViewV1::Ready {
             computers, total, ..
@@ -387,10 +410,11 @@ mod tests {
                 .map(|computer| (computer.generation, computer.platform, computer.current))
                 .collect::<Vec<_>>(),
             [
-                (1, ComputerPlatform::Macos, true),
+                (1, ComputerPlatform::current(), true),
                 (2, ComputerPlatform::Linux, false),
                 (3, ComputerPlatform::Unknown, false),
                 (4, ComputerPlatform::Unknown, false),
+                (5, ComputerPlatform::Macos, false),
             ]
         );
         assert!(

@@ -31,11 +31,14 @@ export const previewComputerUsage: ComputerUsageView = {
 };
 
 // Show the Profile total on the leaderboard too.
-export function previewComputerRows(query: DoomerboardQuery): readonly DoomerboardRow[] {
+export function previewComputerRows(
+  query: DoomerboardQuery,
+  friends: readonly DoomerboardRow[],
+): readonly DoomerboardRow[] {
   const score = total.find(
     (row) => row.scope === query.scope && row.windowDays === query.windowDays,
   );
-  const rows = [...previewDoomerboardRows(query)];
+  const rows = [...previewDoomerboardRows(query, score?.observedTokens)];
   const index = rows.findIndex((row) => row.note === "YOU");
   const own = rows[index];
   if (score && own) {
@@ -46,5 +49,9 @@ export function previewComputerRows(query: DoomerboardQuery): readonly Doomerboa
       tokenScore: `${Number((score.observedTokens / 1_000_000).toFixed(1))}M`,
     };
   }
-  return rows;
+  if (query.audience === "global") return rows;
+  const ids = new Set(friends.map((row) => row.touchGrassId));
+  return rows
+    .filter((row) => ids.has(row.touchGrassId))
+    .map((row, i) => Object.assign({}, row, { rank: i + 1 }));
 }

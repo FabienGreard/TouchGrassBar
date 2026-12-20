@@ -72,12 +72,13 @@ export const previewMillions = {
   claude: { 1: 2, 7: 8, 30: 20 },
 } as const;
 
-export function previewDoomerboardRows({
-  scope,
-  windowDays,
-}: DoomerboardQuery): readonly DoomerboardRow[] {
+export function previewDoomerboardRows(
+  { scope, windowDays }: DoomerboardQuery,
+  profileTokens?: number,
+): readonly DoomerboardRow[] {
   if (scope === "combined" && windowDays === 1) return currentDoomerboardRows;
-  const tokens = previewMillions[scope][windowDays];
+  const tokens =
+    profileTokens === undefined ? previewMillions[scope][windowDays] : profileTokens / 1_000_000;
   const selfRank = { 1: 2, 7: 1, 30: 3 }[windowDays];
   const rows = [...currentDoomerboardRows];
   rows.splice(1, 1);

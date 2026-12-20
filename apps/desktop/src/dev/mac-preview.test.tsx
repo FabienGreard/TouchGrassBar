@@ -19,6 +19,34 @@ function openPreview(url = "/?window=settings&fixture=current&syncStatus=synced#
   );
 }
 
+test("the two-computer preview keeps the Profile score on both leaderboards", async () => {
+  openPreview("/?fixture=current&syncStatus=synced&computers=2");
+  expect(await screen.findByLabelText("17,760,000 tokens")).toBeTruthy();
+  const global = within(screen.getByRole("region", { name: "Leaderboard rankings" }));
+  expect(global.getByText("17.8M")).toBeTruthy();
+  fireEvent.mouseDown(screen.getByRole("tab", { name: "Friends" }), { button: 0, ctrlKey: false });
+  const friends = within(await screen.findByRole("region", { name: "My friends rankings" }));
+  expect(friends.getByText("17.8M")).toBeTruthy();
+  expect(friends.getByText("≈ $53.28")).toBeTruthy();
+
+  for (const section of ["Usage", "Leaderboard"]) {
+    fireEvent.pointerDown(screen.getByRole("button", { name: `Select ${section} period` }), {
+      button: 0,
+      ctrlKey: false,
+      pointerType: "mouse",
+    });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "7 days" }));
+  }
+  expect(screen.getByLabelText("95,280,000 tokens")).toBeTruthy();
+  expect(friends.getByText("95.3M")).toBeTruthy();
+  fireEvent.keyDown(screen.getByRole("button", { name: "Friend actions for max" }), {
+    key: "Enter",
+  });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Remove friend" }));
+  await waitFor(() => expect(friends.queryByText("max")).toBeNull());
+  expect(friends.getByText("95.3M")).toBeTruthy();
+});
+
 function openAccounts() {
   fireEvent.click(screen.getByRole("button", { name: "Providers" }));
   fireEvent.click(screen.getByRole("button", { name: "Manage Codex accounts" }));

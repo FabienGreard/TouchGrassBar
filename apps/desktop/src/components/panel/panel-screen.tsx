@@ -60,7 +60,6 @@ type PanelPresentation = Partial<
     | "doomerboardLoading"
     | "onUpdate"
     | "onRemoveFriend"
-    | "tokenmaxxerRows"
     | "updateState"
   >
 > & {
@@ -599,6 +598,7 @@ function PanelScreen({
       : null;
   const currentProfile =
     presentation.currentProfile === undefined ? nativeProfile : presentation.currentProfile;
+  const rows = presentation.doomerboardRows?.(doomerboardSelection) ?? nativeDoomerboardRows;
   const updateActionsAvailable = hasNativeRuntime || presentation.updateState !== undefined;
   const updateState = presentation.updateState ?? updateView.state;
   const runUpdateAction = (action: () => Promise<boolean>) => {
@@ -617,10 +617,7 @@ function PanelScreen({
         presentation.doomerboardLoading ?? (doomerboardView.isLoading && !doomerboardView.isFetched)
       }
       doomerboardScoreTime={doomerboardView.dataUpdatedAt || undefined}
-      doomerboardRows={
-        presentation.doomerboardRows?.(doomerboardSelection) ??
-        (doomerboardSelection.audience === "global" ? nativeDoomerboardRows : undefined)
-      }
+      doomerboardRows={doomerboardSelection.audience === "global" ? rows : undefined}
       doomerboardSelection={doomerboardSelection}
       loadingProviderEnabled={presentation.loadingProviderEnabled}
       error={deliveryView.phase === "degraded"}
@@ -735,10 +732,7 @@ function PanelScreen({
       }
       refreshing={deliveryView.refreshing}
       state={deliveryView.snapshot}
-      tokenmaxxerRows={
-        presentation.tokenmaxxerRows ??
-        (doomerboardSelection.audience === "mine" ? nativeDoomerboardRows : undefined)
-      }
+      tokenmaxxerRows={doomerboardSelection.audience === "mine" ? rows : undefined}
       updateActionPending={updateView.pendingAction !== null}
       updateState={updateState}
     />
