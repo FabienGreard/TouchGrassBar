@@ -43,7 +43,7 @@ jobs:
   candidate:
     name: Build signed and notarized draft
     needs: validate
-    runs-on: tgb-release-mac
+    runs-on: macos-15
     timeout-minutes: 90
     environment:
       name: macos-release
