@@ -85,7 +85,23 @@ for the December catalog is pending.
 On 2026-12-22, 953 native library tests passed and one was ignored. The
 Claude 5.6 test recovered a cost of USD 0.90 for 220,000 saved tokens.
 The token total and file offset stayed the same. A second pass kept the
-same revision. All 80 sync tests passed. Production verification is pending.
+same revision. All 80 sync tests passed.
+
+The v0.5.2 candidate
+[`315bf088`](https://github.com/FabienGreard/TouchGrassBar/commit/315bf0882240f28d66e6f9c1fa1f73051c303c31)
+passed [main CI](https://github.com/FabienGreard/TouchGrassBar/actions/runs/51129265805).
+The dry deployment and production deployment to `next-pig-820` passed.
+The post-deployment check found one successful sync and four successful
+leaderboard reads. The production data had 54 positive scores, including
+49 with cost.
+
+The [release workflow](https://github.com/FabienGreard/TouchGrassBar/actions/runs/51136373457)
+verified 77 SQLite fixtures, signing, notarization, and the updater signature.
+GitHub had no macOS runner available, so CI and the signed build used a
+temporary runner on the owner's Mac.
+The [v0.5.2 release](https://github.com/FabienGreard/TouchGrassBar/releases/tag/v0.5.2)
+is public. The stable update feed names its signed Apple silicon archive.
+Record released-client recovery evidence in the owner issue.
 
 ## Recovery
 
