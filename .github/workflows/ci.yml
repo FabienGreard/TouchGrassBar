@@ -66,7 +66,7 @@ jobs:
     name: Native app
     needs: scope
     if: needs.scope.outputs.landing_only != 'true'
-    runs-on: macos-15
+    runs-on: ${{ github.event_name == 'push' && 'tgb-release-mac' || 'macos-15' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
