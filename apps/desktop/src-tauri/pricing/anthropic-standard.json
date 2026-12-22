@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "basis": "anthropic-standard-2026-11-13-v1",
+  "basis": "anthropic-standard-2026-12-22-v1",
   "batchFactor": 0.5,
   "usInferenceFactor": 1.1,
   "webSearchUsdPerThousand": 10.0,
@@ -129,6 +129,24 @@
           "cacheWrite1hUsdPerMillion": 20.0,
           "cacheReadUsdPerMillion": 1.0,
           "outputUsdPerMillion": 50.0
+        }
+      ],
+      "fastPeriods": []
+    },
+    {
+      "name": "claude-opus-5-6",
+      "aliases": [],
+      "supportsUsInference": true,
+      "standardPeriods": [
+        {
+          "effectiveFrom": "2026-12-21",
+          "effectiveUntil": null,
+          "inputUsdPerMillion": 4.0,
+          "cacheWrite5mUsdPerMillion": 5.0,
+          "cacheWrite1hUsdPerMillion": 8.0,
+          "cacheReadUsdPerMillion": 0.2,
+          "cacheReadMultiplier": 0.05,
+          "outputUsdPerMillion": 20.0
         }
       ],
       "fastPeriods": []
@@ -317,6 +335,24 @@
           "cacheWrite1hUsdPerMillion": 30.0,
           "cacheReadUsdPerMillion": 1.5,
           "outputUsdPerMillion": 75.0
+        }
+      ],
+      "fastPeriods": []
+    },
+    {
+      "name": "claude-sonnet-5-6",
+      "aliases": [],
+      "supportsUsInference": true,
+      "standardPeriods": [
+        {
+          "effectiveFrom": "2026-12-21",
+          "effectiveUntil": null,
+          "inputUsdPerMillion": 2.0,
+          "cacheWrite5mUsdPerMillion": 2.5,
+          "cacheWrite1hUsdPerMillion": 4.0,
+          "cacheReadUsdPerMillion": 0.1,
+          "cacheReadMultiplier": 0.05,
+          "outputUsdPerMillion": 10.0
         }
       ],
       "fastPeriods": []

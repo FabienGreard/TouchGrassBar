@@ -395,7 +395,7 @@
     ],
     "parserSourcePath": "apps/desktop/src-tauri/src/providers/claude/usage.rs",
     "pricingManifestPath": "apps/desktop/src-tauri/pricing/anthropic-standard.json",
-    "pricingManifestSemanticSha256": "b0329b629f17b42473602565d35fe5bbf207b9fa361d4fc93b10d9f8d447c7d8",
+    "pricingManifestSemanticSha256": "0e4ce966733b58f07e5b3d1f8b9781c95fcda9b20b3e49d0d5d05e6dff6d8350",
     "pricingRuleWindows": [
       {
         "id": "model-token-pricing",
@@ -426,6 +426,25 @@
           "url": "https://platform.claude.com/docs/en/release-notes/overview.md",
           "windowSemanticSha256": "cbb180b2e688bf492b5726dbd54d74dbedc82a3ce6bbd9c7e5d0b642de44a5a2",
           "sections": [
+            {
+              "id": "opus-sonnet-5-6-launch",
+              "heading": "### December 21, 2026",
+              "selector": "Claude Opus 5.6 (`claude-opus-5-6`)",
+              "date": "2026-12-21",
+              "semanticSha256": "2e3a6bc87027e7328065fbcfe22e99519d86d6fe4655ea3cd5713ba4720d7f4a",
+              "checkpoints": [
+                {
+                  "model": "claude-opus-5-6",
+                  "periodKind": "standard",
+                  "boundary": "start"
+                },
+                {
+                  "model": "claude-sonnet-5-6",
+                  "periodKind": "standard",
+                  "boundary": "start"
+                }
+              ]
+            },
             {
               "id": "fable-mythos-5-2-launch",
               "heading": "### November 9, 2026",

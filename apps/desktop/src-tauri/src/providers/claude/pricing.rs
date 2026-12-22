@@ -8,10 +8,8 @@ use time::{Date, Month};
 const ANTHROPIC_STANDARD_PRICING_JSON: &str =
     include_str!("../../../pricing/anthropic-standard.json");
 /// Anthropic documents a cache read at 0.1x the base input price, with
-/// published exceptions: 0.025x for Claude Fable 5.1 and Claude Mythos 5.1,
-/// and 0.05x for Claude Opus 5.5 and Claude Sonnet 5.5. A period declares its
-/// documented multiplier; any other value is rejected so an unreviewed cache rate
-/// cannot enter the catalog.
+/// two exceptions. Fable and Mythos 5.1 and 5.2 use 0.025x. Opus and Sonnet
+/// 5.5 and 5.6 use 0.05x. The parser rejects other multipliers.
 const STANDARD_CACHE_READ_MULTIPLIER: f64 = 0.1;
 const DOCUMENTED_CACHE_READ_MULTIPLIERS: [f64; 3] = [STANDARD_CACHE_READ_MULTIPLIER, 0.025, 0.05];
 
@@ -774,19 +772,19 @@ mod tests {
         let manifest = parse_pricing_manifest(ANTHROPIC_STANDARD_PRICING_JSON)
             .expect("valid bundled manifest");
         let changed_basis = parse_pricing_manifest(&ANTHROPIC_STANDARD_PRICING_JSON.replacen(
-            "anthropic-standard-2026-11-13-v1",
-            "anthropic-standard-2026-11-13-v2",
+            "anthropic-standard-2026-12-22-v1",
+            "anthropic-standard-2026-12-22-v2",
             1,
         ))
         .expect("valid changed basis");
 
-        assert_eq!(manifest.basis(), "anthropic-standard-2026-11-13-v1");
+        assert_eq!(manifest.basis(), "anthropic-standard-2026-12-22-v1");
         assert!(manifest.semantic_fingerprint().starts_with("fnv1a64:"));
         assert_ne!(
             manifest.semantic_fingerprint(),
             changed_basis.semantic_fingerprint()
         );
-        assert_eq!(manifest.models.len(), 22);
+        assert_eq!(manifest.models.len(), 24);
     }
 
     #[test]
@@ -875,6 +873,48 @@ mod tests {
                 original.semantic_fingerprint(),
                 changed.semantic_fingerprint()
             );
+        }
+    }
+
+    #[test]
+    fn opus_and_sonnet_5_6_use_claude_api_prices_from_launch() {
+        let catalog = catalog().unwrap();
+        let launch = date("2026-12-21");
+        let request = BillableUsage {
+            input_tokens: 200_000,
+            cache_creation_input_tokens: 300_000,
+            cache_creation_5m_input_tokens: Some(200_000),
+            cache_creation_1h_input_tokens: Some(100_000),
+            cache_read_input_tokens: 300_000,
+            output_tokens: 100_000,
+            ..usage()
+        };
+        for (model, cost) in [("claude-opus-5-6", 4.66), ("claude-sonnet-5-6", 2.33)] {
+            let price = |day, usage| catalog.price_message(model, day, usage);
+            assert!(price(date("2026-12-20"), request).cost_usd.is_none());
+            let standard = price(launch, request);
+            assert_eq!(standard.priced_tokens, 900_000);
+            assert_cost(standard, cost);
+            assert_cost(
+                price(
+                    launch,
+                    BillableUsage {
+                        service_tier: Some("batch"),
+                        inference_geo: Some("us"),
+                        ..request
+                    },
+                ),
+                cost * 0.5 * 1.1,
+            );
+            let fast = price(
+                launch,
+                BillableUsage {
+                    speed: Some("fast"),
+                    ..request
+                },
+            );
+            assert!(fast.cost_usd.is_none());
+            assert_eq!(fast.priced_tokens, 0);
         }
     }
 

@@ -1301,6 +1301,28 @@ The September price change will now occur.`,
     );
   });
 
+  test("excludes the Opus 5.6 Fast price only while it is specific to Google Cloud", async () => {
+    const scenario = createScenario();
+    const pricing = anthropicPricing.replace(
+      "| Claude Sonnet 5 | $10 / MTok | $50 / MTok |",
+      "$&\n| Claude Opus 5.6 | $8 USD / MTok | $40 USD / MTok |",
+    );
+    const restriction =
+      "For Claude Opus 5.6, these prices apply on Claude Models on Google Cloud (Anthropic managed).";
+    for (const restricted of [true, false]) {
+      scenario.remoteSources.set(
+        scenario.contract.claude.pricingSourceUrl,
+        restricted
+          ? pricing.replace("Batch receives", restriction + "\n\nBatch receives")
+          : pricing,
+      );
+      const report = await scenario.audit();
+      expect(
+        report.findings.some((entry) => entry.summary.includes("claude opus 5.6: official Fast")),
+      ).toBe(!restricted);
+    }
+  });
+
   test("accepts the current Claude pricing tables and a documented cache read multiplier", async () => {
     const scenario = createScenario();
     const manifest = clone(anthropicManifest);

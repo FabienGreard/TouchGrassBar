@@ -200,6 +200,21 @@ The `2026-08-26-v2` review used these dated first-party changes:
 
 ## Anthropic rules
 
+The `2026-12-22-v1` catalog adds `claude-opus-5-6` and `claude-sonnet-5-6`.
+Both price periods start on [December 21, 2026](https://platform.claude.com/docs/en/release-notes/overview#december-21-2026).
+The [Claude API price table](https://platform.claude.com/docs/en/about-claude/pricing)
+gives these rates in USD per million tokens.
+
+| Model      | Input | Five-minute cache write | One-hour cache write | Cache read | Output |
+| ---------- | ----: | ----------------------: | -------------------: | ---------: | -----: |
+| Opus 5.6   |  4.00 |                    5.00 |                 8.00 |       0.20 |  20.00 |
+| Sonnet 5.6 |  2.00 |                    2.50 |                 4.00 |       0.10 |  10.00 |
+
+Batch uses a factor of 0.5. US inference uses a factor of 1.1. Neither model
+has a Claude API Fast rate. Anthropic lists [Fast mode for Opus 5.6](https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability)
+only on Google Cloud. The audit excludes that price while the pricing page
+specifies this restriction.
+
 The `2026-11-13-v1` review adds `claude-fable-5-2` and `claude-mythos-5-2`
 from the [November 9 launch](https://www.anthropic.com/claude-fable-and-mythos-5-2).
 Both models use the same rates across the full context window. The
@@ -274,8 +289,8 @@ period is inside a standard price period.
 Cache writes are always 1.25 times base input for 5 minutes and 2 times base
 input for 1 hour. Anthropic prices a cache read at 0.1 times base input, with
 published exceptions of 0.025 for Fable and Mythos versions 5.1 and 5.2, and
-0.05 for Opus 5.5 and Sonnet 5.5. A period that uses an exception must declare
-`cacheReadMultiplier`. Omitting the field means the 0.1 times rule. The Rust
+0.05 for Opus and Sonnet versions 5.5 and 5.6. A period that uses an exception
+must declare `cacheReadMultiplier`. The default multiplier is 0.1. The Rust
 parser rejects any other multiplier and rejects a cache read rate that does not
 match the multiplier the period declares. The audit compares the declared set
 against the models the pricing page names in that exception. Do not add another

@@ -1407,6 +1407,16 @@ function anthropicFastRates(source: string): Map<string, { input: number; output
       rates.set(name, { input, output });
     }
   }
+  // The Fast table includes a Google Cloud price outside the Claude API catalog.
+  // If the platform restriction changes, require another review.
+  const fastSection = source.split("### Fast mode pricing")[1]?.split(/^##+ /mu)[0];
+  if (
+    fastSection?.includes(
+      "For Claude Opus 5.6, these prices apply on Claude Models on Google Cloud (Anthropic managed).",
+    )
+  ) {
+    rates.delete("claude opus 5.6");
+  }
   return rates;
 }
 

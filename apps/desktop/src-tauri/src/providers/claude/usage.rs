@@ -9929,7 +9929,7 @@ mod tests {
         assert_eq!(detail.api_equivalent_cost_usd, Some(18.0));
         assert_eq!(
             local.pricing_basis.as_deref(),
-            Some("anthropic-standard-2026-11-13-v1")
+            Some("anthropic-standard-2026-12-22-v1")
         );
 
         let UsageTotal::Current {
@@ -10253,15 +10253,45 @@ mod tests {
 
     #[test]
     fn fable_5_2_catalog_recovers_retained_cost_without_a_rescan() {
+        assert_catalog_recovery(
+            "2026-11-09T12:00:00Z",
+            "anthropic-standard-2026-10-09-v1",
+            [
+                ("claude-fable-5-2", "standard"),
+                ("claude-fable-5-2", "fast"),
+            ],
+            3.6,
+        );
+    }
+
+    #[test]
+    fn claude_5_6_catalog_recovers_retained_cost_without_a_rescan() {
+        assert_catalog_recovery(
+            "2026-12-21T12:00:00Z",
+            "anthropic-standard-2026-11-13-v1",
+            [
+                ("claude-opus-5-6", "standard"),
+                ("claude-sonnet-5-6", "standard"),
+            ],
+            0.9,
+        );
+    }
+
+    fn assert_catalog_recovery(
+        timestamp: &str,
+        old_basis: &str,
+        requests: [(&str, &str); 2],
+        expected_cost: f64,
+    ) {
         let fixture = FixtureRoot::new();
         let config = fixture.config();
-        let now = OffsetDateTime::parse("2026-11-09T12:00:00Z", &Rfc3339).unwrap();
+        let now = OffsetDateTime::parse(timestamp, &Rfc3339).unwrap();
         let transcript = config.join("projects/project-a/session.jsonl");
-        let messages = ["standard", "fast"].map(|speed| {
+        let messages = requests.map(|(model, speed)| {
             let mut message: serde_json::Value = serde_json::from_str(&transcript_line(
-                speed,
+                &format!("{model}-{speed}"),
                 now - Duration::minutes(5),
-                "claude-fable-5-2",
+                model,
                 usage(100_000, 0, 0, 10_000),
             ))
             .unwrap();
@@ -10292,10 +10322,11 @@ mod tests {
         let cutoff = now.date() - Duration::days(TOKEN_HISTORY_RETENTION_DAYS - 1);
         let mut old: serde_json::Value =
             serde_json::from_str(super::super::pricing::bundled_manifest_for_test()).unwrap();
-        old["basis"] = serde_json::json!("anthropic-standard-2026-10-09-v1");
-        old["models"].as_array_mut().unwrap().retain(|model| {
-            model["name"] != "claude-fable-5-2" && model["name"] != "claude-mythos-5-2"
-        });
+        old["basis"] = serde_json::json!(old_basis);
+        old["models"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|model| !requests.iter().any(|(name, _)| model["name"] == *name));
         let old = super::super::pricing::catalog_from_manifest_for_test(&old.to_string()).unwrap();
         refresh_daily_aggregates_with_catalog(&connection, cutoff, now.date(), true, Some(&old))
             .unwrap();
@@ -10319,7 +10350,7 @@ mod tests {
         let recovered = read();
         assert_eq!(recovered.0, unpriced.0, "token totals must not change");
         assert_eq!(recovered.1, recovered.0);
-        assert!((recovered.2.unwrap() - 3.6).abs() < 1e-12);
+        assert!((recovered.2.unwrap() - expected_cost).abs() < 1e-12);
         assert_eq!(recovered.3, unpriced.3 + 1);
         assert_eq!(recovered.4.as_deref(), Some(current.basis()));
         assert_eq!(read_checkpoint(), checkpoint);
@@ -10493,7 +10524,7 @@ mod tests {
 
     #[test]
     fn mixed_retained_price_books_keep_bounded_provenance_during_incomplete_scan() {
-        const NEW_BASIS: &str = "anthropic-standard-2026-11-13-v2";
+        const NEW_BASIS: &str = "anthropic-standard-2026-12-22-v2";
 
         let fixture = FixtureRoot::new();
         let config = fixture.config();

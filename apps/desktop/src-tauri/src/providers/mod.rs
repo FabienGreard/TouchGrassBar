@@ -60,6 +60,7 @@ const RETAINED_CLAUDE_PRICING_BASES: &[&str] = &[
     "anthropic-standard-2026-09-23-v2",
     "anthropic-standard-2026-09-30-v1",
     "anthropic-standard-2026-10-09-v1",
+    "anthropic-standard-2026-11-13-v1",
 ];
 
 pub(crate) fn current_pricing_basis(provider: CodingProvider) -> Option<&'static str> {
