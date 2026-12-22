@@ -1,10 +1,11 @@
 # November and December model catalog rollout
 
 - **Status:** running
-- **Owner issue:** [#99](https://github.com/FabienGreard/TouchGrassBar/issues/99)
+- **Owner issue:** [#142](https://github.com/FabienGreard/TouchGrassBar/issues/142)
 - **Implementation:** [November pricing catalogs](https://github.com/FabienGreard/TouchGrassBar/commit/dd456226ed42e79cb5bbf7ab481c7effe491232c),
   [GPT-6.2 pricing](https://github.com/FabienGreard/TouchGrassBar/commit/0fa120456a1f360fea47c956a7828a015e60627d),
-  and [GPT-6.3 pricing](https://github.com/FabienGreard/TouchGrassBar/commit/7505aa2b23667ee222688886253667688000852e).
+  [GPT-6.3 pricing](https://github.com/FabienGreard/TouchGrassBar/commit/7505aa2b23667ee222688886253667688000852e),
+  and [Claude 5.6 pricing](https://github.com/FabienGreard/TouchGrassBar/commit/b7703dfc2b687e3fd80f8424e489cb355e54a7aa).
 
 ## Scope
 
@@ -23,12 +24,18 @@ adds GPT-6.3 Astra. Keep `openai-standard-2026-11-18-v1` approved for older
 clients and retained rows. Deploy support for `openai-standard-2026-12-15-v1`
 before the desktop release. Use the same execution plan for this update.
 
+The [Claude catalog](../../apps/desktop/src-tauri/pricing/anthropic-standard.json)
+adds Opus 5.6 and Sonnet 5.6 from 2026-12-21. Keep
+`anthropic-standard-2026-11-13-v1` for older clients and retained rows.
+Deploy support for `anthropic-standard-2026-12-22-v1` before the desktop
+release.
+
 ## Execution plan
 
 1. Run the native price and recovery tests and the Usage Snapshot sync suite.
 2. Deploy the additive pricing bases and verify production sync and reads.
 3. Publish the desktop release and verify the stable update feed.
-4. In issue #99, record aggregate evidence from an updated client that
+4. In issue #142, record aggregate evidence from an updated client that
    synchronized recovered pricing. Include priced token coverage and confirm
    that observed token totals stay the same.
 5. Remove the prior bases after supported clients and retained 60-day history
@@ -75,6 +82,11 @@ observed hours. The token total stayed the same. All 55 sync tests passed,
 including the test for each approved pricing basis. Production verification
 for the December catalog is pending.
 
+On 2026-12-22, 953 native library tests passed and one was ignored. The
+Claude 5.6 test recovered a cost of USD 0.90 for 220,000 saved tokens.
+The token total and file offset stayed the same. A second pass kept the
+same revision. All 80 sync tests passed. Production verification is pending.
+
 ## Recovery
 
 Keep retained detail, the local index, and the approved prior bases. An
@@ -83,12 +95,13 @@ rejects a new basis, verify the backend deployment before retrying.
 
 ## Cleanup targets
 
-Remove `openai-standard-2026-09-30-v1`, `openai-standard-2026-11-18-v1`, and
-`anthropic-standard-2026-10-09-v1` from the retained basis lists in
+Remove `openai-standard-2026-09-30-v1`, `openai-standard-2026-11-18-v1`,
+`anthropic-standard-2026-10-09-v1`, and `anthropic-standard-2026-11-13-v1`
+from the retained basis lists in
 `apps/desktop/src-tauri/src/providers/mod.rs`. Regenerate
 `packages/contracts/src/native.generated.ts` and remove this entry.
 
 ## Exit condition
 
-Both updates are public, issue #99 contains client recovery evidence for
+All updates are public, issue #142 contains client recovery evidence for
 each update, and no supported client or retained row needs a prior basis.
