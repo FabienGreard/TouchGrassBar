@@ -54,7 +54,7 @@
     "storybook:build": "bun run --cwd packages/ui build-storybook"
   },
   "devDependencies": {
-    "convex": "1.43.0",
+    "convex": "1.52.0",
     "entities": "7.0.1",
     "oxfmt": "0.64.0",
     "oxlint": "1.76.0",

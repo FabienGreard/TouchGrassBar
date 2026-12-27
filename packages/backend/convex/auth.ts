@@ -15,10 +15,6 @@ import { profileSessionIsAuthorized } from "./model/profile";
 import { rateLimiter } from "./model/rateLimits";
 import { validTouchGrassId } from "./model/touchGrassId";
 
-declare const process: {
-  env: { readonly CONVEX_SITE_URL?: string };
-};
-
 export const authComponent = createClient<DataModel>(components.betterAuth);
 
 function actionContext(ctx: GenericCtx<DataModel>): ActionCtx {
@@ -88,7 +84,7 @@ export const createAuthWithRequestIp = (
   ctx: GenericCtx<DataModel>,
   requestIpAddress: () => Promise<string | null>,
 ) => {
-  const convexSiteUrl = process.env.CONVEX_SITE_URL;
+  const convexSiteUrl = env.CONVEX_SITE_URL;
   if (!convexSiteUrl) throw new Error("CONVEX_SITE_URL is unavailable");
   return betterAuth({
     baseURL: convexSiteUrl,

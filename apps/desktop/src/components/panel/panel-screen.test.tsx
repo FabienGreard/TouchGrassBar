@@ -1593,6 +1593,144 @@ async function renderComputerUsagePanel(native: DoomerboardPort) {
   await act(() => vi.advanceTimersByTimeAsync(1));
 }
 
+function panelFocus(native: DoomerboardPort) {
+  let focus!: (focused: boolean) => void;
+  native.subscribeFocus = async (receive) => {
+    focus = receive;
+    return { ok: true, value: () => undefined };
+  };
+  return (focused: boolean) => act(() => focus(focused));
+}
+
+test("hidden revisions refresh scores and computer usage once when the panel reopens", async () => {
+  const native = doomerboardPort();
+  const focus = panelFocus(native);
+  await renderComputerUsagePanel(native);
+  expect(screen.getByText("global-combined-1-v1")).toBeTruthy();
+  vi.mocked(native.read).mockClear();
+  vi.mocked(native.readComputers).mockClear();
+
+  focus(false);
+  native.setScoreVersion(2);
+  for (let notice = 0; notice < 12; notice += 1) {
+    await act(async () => {
+      native.changed();
+      await vi.advanceTimersByTimeAsync(10);
+    });
+  }
+  expect(native.read).not.toHaveBeenCalled();
+  expect(native.readComputers).not.toHaveBeenCalled();
+
+  focus(true);
+  expect(screen.getByText("global-combined-1-v1")).toBeTruthy();
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(screen.getByText("global-combined-1-v2")).toBeTruthy();
+  expect(native.read).toHaveBeenCalledOnce();
+  expect(native.readComputers).toHaveBeenCalledOnce();
+});
+
+test.each(["received", "suspended"])(
+  "a hidden UTC rollover with the timer %s reads only the new Ranking Day on focus",
+  async (timer) => {
+    const native = doomerboardPort();
+    const focus = panelFocus(native);
+    await renderComputerUsagePanel(native);
+    vi.mocked(native.read).mockClear();
+    vi.mocked(native.readComputers).mockClear();
+    focus(false);
+    native.setScoreVersion(2);
+    vi.setSystemTime(new Date("2026-09-01T00:00:00.000Z"));
+    if (timer === "received") {
+      await act(async () => {
+        native.changed();
+        await vi.advanceTimersByTimeAsync(10);
+      });
+    }
+    expect(native.read).not.toHaveBeenCalled();
+    expect(native.readComputers).not.toHaveBeenCalled();
+    focus(true);
+    expect(screen.queryByText("global-combined-1-v1")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    expect(screen.getByText("global-combined-1-v2")).toBeTruthy();
+    expect(native.readComputers).toHaveBeenCalledOnce();
+  },
+);
+
+function delayNextBoardRead(native: DoomerboardPort) {
+  const read = vi.mocked(native.read).getMockImplementation()!;
+  vi.mocked(native.read).mockImplementationOnce(async (profileKey, selection) => {
+    const outcome = await read(profileKey, selection);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+    return outcome;
+  });
+}
+
+test("the first score read can finish while hidden without starting other selections", async () => {
+  const native = doomerboardPort();
+  const focus = panelFocus(native);
+  delayNextBoardRead(native);
+  await renderComputerUsagePanel(native);
+  focus(false);
+  await act(() => vi.advanceTimersByTimeAsync(1_010));
+  expect(native.read).toHaveBeenCalledOnce();
+  focus(true);
+  expect(screen.getByText("global-combined-1-v1")).toBeTruthy();
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(native.read).toHaveBeenCalledTimes(18);
+});
+
+test("prefetch pauses between reads while hidden and reuses finished selections on focus", async () => {
+  const native = doomerboardPort();
+  const focus = panelFocus(native);
+  const read = native.read;
+  native.read = vi.fn(async (profileKey, selection) => {
+    if (selection.audience !== "global" || selection.windowDays !== 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    return read(profileKey, selection);
+  });
+  await renderComputerUsagePanel(native);
+  expect(native.read).toHaveBeenCalledTimes(4);
+  focus(false);
+  await act(() => vi.advanceTimersByTimeAsync(100));
+  expect(native.read).toHaveBeenCalledTimes(4);
+  focus(true);
+  await act(() => vi.advanceTimersByTimeAsync(100));
+  expect(native.read).toHaveBeenCalledTimes(18);
+});
+
+test("reopening during an older read still includes the hidden revision", async () => {
+  const native = doomerboardPort();
+  const focus = panelFocus(native);
+  delayNextBoardRead(native);
+  await renderComputerUsagePanel(native);
+  focus(false);
+  native.setScoreVersion(2);
+  native.changed();
+  focus(true);
+  await act(() => vi.advanceTimersByTimeAsync(1_010));
+  expect(screen.getByText("global-combined-1-v2")).toBeTruthy();
+});
+
+test("the five-minute refresh resumes after a score read finishes while hidden", async () => {
+  const native = doomerboardPort();
+  const focus = panelFocus(native);
+  await renderComputerUsagePanel(native);
+  delayNextBoardRead(native);
+  native.setScoreVersion(2);
+  await act(async () => {
+    native.changed();
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  focus(false);
+  await act(() => vi.advanceTimersByTimeAsync(1_000));
+  focus(true);
+  expect(screen.getByText("global-combined-1-v2")).toBeTruthy();
+  native.setScoreVersion(3);
+  await act(() => vi.advanceTimersByTimeAsync(5 * 60_000 + 10));
+  expect(screen.getByText("global-combined-1-v3")).toBeTruthy();
+});
+
 test("the panel shows local records offline until a new computer read completes", async () => {
   const native = doomerboardPort();
   native.readComputers = vi.fn(async () => ({ ok: true as const, value: previewComputerUsage }));

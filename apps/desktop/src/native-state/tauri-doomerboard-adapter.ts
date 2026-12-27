@@ -8,12 +8,14 @@ import type { DoomerboardPort, DoomerboardPortOutcome } from "@/native-state/doo
 type StopListening = () => void | Promise<void>;
 type TauriDoomerboardBindings = {
   invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+  isFocused?: () => boolean;
   listen: (event: string, receive: (event: { payload: unknown }) => void) => Promise<StopListening>;
   onFocusChanged: (receive: (event: { payload: boolean }) => void) => Promise<StopListening>;
 };
 
 const defaultBindings: TauriDoomerboardBindings = {
   invoke: (command, args) => invoke<unknown>(command, args),
+  isFocused: () => document.hasFocus(),
   listen: (event, receive) => listen<unknown>(event, receive),
   onFocusChanged: (receive) => getCurrentWindow().onFocusChanged(receive),
 };
@@ -103,7 +105,13 @@ function createTauriDoomerboardAdapter(
     },
     subscribeFocus: async (receive) => {
       try {
-        const stop = await bindings.onFocusChanged(({ payload: focused }) => receive(focused));
+        let reported = false;
+        const stop = await bindings.onFocusChanged(({ payload: focused }) => {
+          reported = true;
+          receive(focused);
+        });
+        // A panel started at login can stay hidden without a blur event.
+        if (!reported && bindings.isFocused) receive(bindings.isFocused());
         return {
           ok: true,
           value: () => stopSafely(stop),

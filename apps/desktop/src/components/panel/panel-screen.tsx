@@ -244,7 +244,10 @@ function usePanelScores({
   selection: DoomerboardQuery;
   snapshot: SanitizedDesktopState | null;
 }) {
-  const enabled = hasNativeRuntime && profileKey !== null;
+  const hasProfile = hasNativeRuntime && profileKey !== null;
+  // Query keys can change at UTC midnight even while the panel is hidden.
+  const focused = useSyncExternalStore(focusManager.subscribe, () => focusManager.isFocused());
+  const enabled = hasProfile && focused;
   const source = { native, profileKey: profileKey ?? "profile-unavailable", rankingDay };
   const boardOptions = createDoomerboardQueryOptions({ ...source, selection });
   const doomerboardView = useQuery({ ...boardOptions, enabled });
@@ -260,7 +263,7 @@ function usePanelScores({
   return {
     doomerboardView,
     nativeDoomerboardRows: board.rows,
-    computerUsage: enabled
+    computerUsage: hasProfile
       ? withProfilePrices(computers.data, snapshot, rankingDay, selection, board)
       : null,
   };
@@ -316,14 +319,22 @@ function useDoomerboardCache({
     let disposed = false;
     let refreshRequested = false;
     let refreshing = false;
-    const queryKey = profileKey === null ? null : doomerboardRankingDayKey(profileKey, rankingDay);
     const refreshScores = async () => {
-      if (refreshing || queryKey === null) return;
+      if (refreshing || profileKey === null) return;
+      const queryKey = doomerboardRankingDayKey(profileKey, rankingDay);
       refreshing = true;
       try {
         while (refreshRequested) {
           if (disposed) return;
           refreshRequested = false;
+          if (!focusManager.isFocused()) {
+            // An older result could clear the invalidation before the panel opens.
+            if (client.isFetching({ queryKey }) > 0) {
+              void cancelDoomerboardRankingDay(client, native, profileKey, rankingDay);
+            }
+            await client.invalidateQueries({ queryKey, refetchType: "none" });
+            continue;
+          }
           const readWasPending = client.isFetching({ queryKey, type: "active" }) > 0;
           await client.invalidateQueries(
             { queryKey, refetchType: "active" },
@@ -521,7 +532,7 @@ function PanelScreen({
   useDoomerboardCache({
     activeSelection: doomerboardSelection,
     client: queryClient,
-    dataReady: doomerboardView.data !== undefined,
+    dataReady: doomerboardView.isEnabled && doomerboardView.data !== undefined,
     hasNativeRuntime,
     native: doomerboard,
     profileKey,
@@ -545,10 +556,17 @@ function PanelScreen({
 
   useEffect(() => {
     if (!hasNativeRuntime) return undefined;
+    let disposed = false;
     const stop = retainAsyncSubscription(() =>
-      doomerboard.subscribeFocus((focused) => focusManager.setFocused(focused)),
+      doomerboard.subscribeFocus((focused) => {
+        if (disposed) return;
+        // The UTC rollover timer can pause while the computer sleeps.
+        if (focused) setRankingDay(currentRankingDay());
+        focusManager.setFocused(focused);
+      }),
     );
     return () => {
+      disposed = true;
       stop();
       focusManager.setFocused(undefined);
     };

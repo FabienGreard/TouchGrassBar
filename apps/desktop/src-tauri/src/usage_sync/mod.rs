@@ -502,6 +502,51 @@ impl TransferDayCarryoverKind {
 }
 
 impl PendingUsageBatch {
+    // Load these keys only for delivery. Keep historical retries and
+    // backfill completion independent of the current day's work.
+    pub(crate) fn attach_ready_contributions(
+        &mut self,
+        connection: &Connection,
+        now: OffsetDateTime,
+        scanning: impl FnOnce() -> bool,
+    ) -> Result<(), UsageSyncError> {
+        if self.profile_backfill_anchor.is_some()
+            || self.transfer_day_carryover.is_some()
+            || self.retained_history_anchor.is_some()
+        {
+            return Ok(());
+        }
+        let today = now.to_offset(UtcOffset::UTC).date().to_string();
+        let providers: BTreeSet<_> = self
+            .snapshots
+            .iter()
+            .filter(|snapshot| snapshot.ranking_day == today)
+            .map(|snapshot| snapshot.provider)
+            .collect();
+        if providers.is_empty() {
+            return Ok(());
+        }
+        let activation = usage_sync_activation_day(connection, self.active_mac_generation)?;
+        // A bad key must not block an independent snapshot. The normal
+        // contribution retry reports the read error and keeps the key.
+        if let Ok(Some(changes)) = PendingContributions::load(
+            connection,
+            &activation.to_string(),
+            self.active_mac_generation == 1,
+            &today,
+            &providers,
+            true,
+        ) && (!scanning()
+            || matches!(
+                changes.ahead_of_snapshot(connection, self.active_mac_generation, &today),
+                Ok(false)
+            ))
+        {
+            self.contributions = Some(changes);
+        }
+        Ok(())
+    }
+
     pub(crate) fn scope_to_profile(&mut self, profile: &str) {
         if let Some(contributions) = &mut self.contributions {
             contributions.profile = Some(profile.to_owned());
@@ -561,7 +606,9 @@ impl PendingUsageBatch {
         now: OffsetDateTime,
     ) -> bool {
         let ranking_day = now.to_offset(UtcOffset::UTC).date().to_string();
-        if let Some(contributions) = &self.contributions {
+        if self.snapshots.is_empty()
+            && let Some(contributions) = &self.contributions
+        {
             return contributions.ranking_day == ranking_day;
         }
         acknowledgements.iter().any(|acknowledgement| {
@@ -598,7 +645,7 @@ impl PendingUsageBatch {
                     validate_delayed_current_day_retry(snapshot)?;
                 }
             }
-        } else if self.contributions.is_none() {
+        } else if self.has_usage_snapshots() || self.contributions.is_none() {
             validate_current_day_batch(&self.snapshots, now)?;
         }
         Ok(UsageSyncMutationArgs {
@@ -2883,6 +2930,7 @@ pub(crate) fn load_next_pending_usage_batch(
         active_mac_generation == 1,
         &ranking_day,
         enabled_providers,
+        false,
     )?;
     Ok(pending.map(|contributions| PendingUsageBatch {
         contributions: Some(contributions),
@@ -3115,7 +3163,9 @@ pub(crate) fn apply_usage_acknowledgements(
     acknowledgements: &[UsageSyncAcknowledgement],
 ) -> Result<usize, UsageSyncError> {
     validate_generation(batch.active_mac_generation)?;
-    if let Some(contributions) = &batch.contributions {
+    if batch.snapshots.is_empty()
+        && let Some(contributions) = &batch.contributions
+    {
         if !acknowledgements.is_empty() {
             return Err(UsageSyncError::INVALID_RESPONSE);
         }
@@ -3274,6 +3324,11 @@ pub(crate) fn apply_usage_acknowledgements(
     }
     if batch.profile_backfill_anchor.is_some() {
         mark_profile_backfill_complete(transaction, batch)?;
+    }
+    // Convex merges the keys in the same mutation even if a snapshot
+    // revision is stale. Acknowledge only the counts in this request.
+    if let Some(contributions) = &batch.contributions {
+        applied += contributions.acknowledge(transaction)?;
     }
     Ok(applied)
 }
@@ -5420,6 +5475,114 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    fn queue_today_after_recovery(tx: &Transaction<'_>, provider: CodingProvider) {
+        crate::providers::contributions::install_schema(tx).unwrap();
+        activate_generation(tx, 2).unwrap();
+        let yesterday = now() - Duration::days(1);
+        capture_generation_baselines(
+            tx,
+            2,
+            &crate::sanitized::unavailable_state(1),
+            yesterday,
+            yesterday,
+        )
+        .unwrap();
+        queue_daily_aggregate(tx, 2, aggregate(provider, 100, 1000)).unwrap();
+    }
+
+    #[test]
+    fn a_ready_snapshot_does_not_wait_for_unreadable_or_newer_work() {
+        let mut db = connection();
+        let tx = db.transaction().unwrap();
+        queue_today_after_recovery(&tx, CodingProvider::Codex);
+        tx.execute(
+            "INSERT INTO usage_contributions (provider, day, key, tokens, account)
+             VALUES ('codex', '2026-08-08', ?1, 120, 0)",
+            ["x".repeat(64)],
+        )
+        .unwrap();
+        let mut batch = load_next_pending_usage_batch(&tx, 2, now(), &enabled_providers())
+            .unwrap()
+            .unwrap();
+        batch
+            .attach_ready_contributions(&tx, now(), || false)
+            .unwrap();
+        assert!(!batch.has_contributions());
+        tx.execute("UPDATE usage_contributions SET key=?1", ["b".repeat(64)])
+            .unwrap();
+        batch
+            .attach_ready_contributions(&tx, now(), || true)
+            .unwrap();
+        assert!(!batch.has_contributions());
+        assert_eq!(batch.snapshots()[0].observed_tokens, 100);
+        assert!(batch.mutation_args(INSTALLATION_CREDENTIAL, now()).is_ok());
+    }
+
+    #[test]
+    fn combined_upload_only_acknowledges_the_submitted_provider_day_and_counts() {
+        let mut db = connection();
+        let tx = db.transaction().unwrap();
+        queue_today_after_recovery(&tx, CodingProvider::Claude);
+        tx.execute(
+            "INSERT INTO usage_contributions (provider, day, key, tokens, account)
+             VALUES ('claude', '2026-08-08', ?1, 100, 0),
+                    ('codex', '2026-08-08', ?2, 20, 1),
+                    ('claude', '2026-08-09', ?3, 10, 0)",
+            params!["a".repeat(64), "b".repeat(64), "c".repeat(64)],
+        )
+        .unwrap();
+        let next = || {
+            load_next_pending_usage_batch(&tx, 2, now(), &enabled_providers())
+                .unwrap()
+                .unwrap()
+        };
+        let prepare = |at| {
+            let mut batch = next();
+            batch.attach_ready_contributions(&tx, at, || false).unwrap();
+            batch.scope_to_profile("TG-ABC234");
+            batch
+        };
+        let tomorrow = now() + Duration::days(1);
+        assert!(!prepare(tomorrow).has_contributions());
+        let sent = prepare(now());
+        assert!(
+            sent.mutation_args(INSTALLATION_CREDENTIAL, tomorrow)
+                .is_err()
+        );
+        let body =
+            serde_json::to_value(sent.mutation_args(INSTALLATION_CREDENTIAL, now()).unwrap())
+                .unwrap();
+        assert_eq!(body["contributions"]["provider"], "claude");
+        assert_eq!(body["contributions"]["completedTotal"], 100);
+        assert_eq!(
+            apply_usage_acknowledgements(&tx, &sent, &[]),
+            Err(UsageSyncError::INVALID_RESPONSE)
+        );
+        assert_eq!(prepare(now()), sent);
+
+        queue_daily_aggregate(&tx, 2, aggregate(CodingProvider::Claude, 130, 2000)).unwrap();
+        tx.execute(
+            "UPDATE usage_contributions SET tokens=130 WHERE key=?1",
+            ["a".repeat(64)],
+        )
+        .unwrap();
+        let late = acknowledgement(&sent.snapshots()[0], AcknowledgementOutcome::Committed, 1);
+        assert_eq!(
+            apply_usage_acknowledgements(&tx, &sent, &[late]).unwrap(),
+            0
+        );
+        let retry = prepare(now());
+        assert_eq!(retry.snapshots()[0].revision, 2);
+        let ack = acknowledgement(&retry.snapshots()[0], AcknowledgementOutcome::Idempotent, 2);
+        assert_eq!(
+            apply_usage_acknowledgements(&tx, &retry, &[ack]).unwrap(),
+            2
+        );
+        let remaining = next();
+        assert!(!remaining.has_usage_snapshots());
+        assert!(remaining.has_contributions());
     }
 
     #[test]

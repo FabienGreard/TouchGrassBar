@@ -3468,7 +3468,13 @@ impl NativeCore {
         if let Some(batch) = &mut pending
             && let SanitizedProfileOutcome::Ready { touch_grass_id, .. } =
                 self.inner.projection.snapshot()?.profile
+            && let ReadModelStore::Persistent(db) = &*store
         {
+            batch
+                .attach_ready_contributions(&db.connection, self.inner.clock.now(), || {
+                    in_flight.load(Ordering::Acquire)
+                })
+                .map_err(|_| "native state persistence unavailable")?;
             batch.scope_to_profile(&touch_grass_id);
         }
         Ok(pending)
@@ -7249,7 +7255,7 @@ mod tests {
     }
 
     #[test]
-    fn new_work_waits_for_the_priced_snapshot_while_the_scan_is_running() {
+    fn new_work_waits_for_the_priced_snapshot_and_uploads_with_it() {
         let database = TestDatabase::new();
         let now = test_time();
         let gate = Arc::new(RefreshGate::new());
@@ -7260,6 +7266,11 @@ mod tests {
             Arc::new(FixtureClock::new(now)),
             Arc::new(source),
         )
+        .unwrap();
+        core.set_profile_outcome(SanitizedProfileOutcome::Ready {
+            display_name: "Test".to_owned(),
+            touch_grass_id: "TG-ABC234".to_owned(),
+        })
         .unwrap();
         core.activate_usage_sync_generation(1).unwrap();
         if let Some(activation) = core.pending_usage_sync_batch(1).unwrap() {
@@ -7285,6 +7296,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(priced.snapshots()[0].observed_tokens, 42);
+        let payload =
+            serde_json::to_value(priced.mutation_args(&"A".repeat(52), now).unwrap()).unwrap();
+        assert_eq!(payload["contributions"]["entries"][0]["tokens"], 42);
+        assert_ne!(
+            payload["contributions"]["entries"][0]["key"],
+            "b".repeat(64)
+        );
         core.acknowledge_usage_sync(
             &priced,
             &[crate::usage_sync::UsageSyncAcknowledgement {
@@ -7298,8 +7316,7 @@ mod tests {
         assert!(
             core.prepare_usage_sync_attempt(1, activated_at)
                 .unwrap()
-                .unwrap()
-                .has_contributions()
+                .is_none()
         );
     }
 

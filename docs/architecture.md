@@ -150,6 +150,8 @@ The usage chart defaults to Combined and Today. Today uses recorded hourly bucke
 
 If a Profile has two or more connected computers, the panel also reads `computerUsage:current` through a typed native command. The answer has the Profile totals and the uploaded totals of each computer for each provider scope and period. React validates it, then keeps it in the same UTC-day cache as the leaderboard, so a score notice refreshes both. The panel takes the Profile total and all computer rows from the same server response. Local records can include work that has not synced or work from before pairing. Only the chart uses the local count. The panel uses the leaderboard price for the same Profile, UTC day, provider, period and token count. If the network is offline or the read fails, the panel shows only local records until a new read succeeds. The read failure sends no Failure Report.
 
+When the panel is hidden, score notices mark the cached results as stale. They do not start new reads. The panel also pauses the remaining prefetch requests. When the panel opens, it checks the UTC day and the Profile before it uses cached results. It refreshes the active leaderboard and computer totals once for all pending notices. The five-minute refresh interval for the open panel stays the same.
+
 The chart includes only accounts connected on this Mac. The selected quota account does not limit the chart. SQLite format 11 associates Codex account reports with local slots and Claude frames with hashes of their source folders. Claude index version 9 replays available files once to establish those links. If any account is disconnected, Rust filters the inputs before it resolves copies and computes prices, model counts and trends. It omits unverified sources from that view. It applies the result to the panel copy only. Sync still uses the full retained evidence.
 
 Codex reads plain `.jsonl` files and closed `.jsonl.zst` files from the same session folders. The scanner reads the decoded size from a single Zstandard frame. It streams the records through the same parser. A checkpoint uses decoded bytes. The file identity check samples stored bytes. To resume, the scanner decodes up to the checkpoint in memory. An invalid archive makes the scan incomplete. The [local usage audit](usage-audit.md) compares a fresh index and a replay.
@@ -209,6 +211,14 @@ These events can request synchronization:
 The Module does not use every Sanitized Desktop State Revision Notice as a
 wake source. It does not use a generic event bus. Work is single-flight.
 Requests during an attempt produce one rerun.
+
+When a snapshot and up to 256 contribution keys are ready for the same Coding
+Provider and the current UTC day, the Mac sends them in one request. It does
+not wait for either part. Convex writes the daily total once and updates the
+scores in the same transaction. The Mac checks the full response before it
+clears the acknowledged revision and counts. New work stays in the queue.
+If the server rejects the combined request, the next attempt in the same
+generation sends the snapshot separately.
 
 Each Coding Provider can request delivery as soon as its own commit completes.
 It does not wait for another provider. Outbox changes, safe synchronization

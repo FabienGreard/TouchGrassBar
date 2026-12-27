@@ -52,6 +52,7 @@ impl PendingContributions {
         first_generation: bool,
         today: &str,
         enabled: &std::collections::BTreeSet<CodingProvider>,
+        only_today: bool,
     ) -> Result<Option<Self>, UsageSyncError> {
         // The read model also opens on its own during database preparation.
         if !connection.query_row(
@@ -62,7 +63,7 @@ impl PendingContributions {
         }
         let mut query = connection.prepare_cached(
             "SELECT provider, day, key, tokens, account FROM usage_contributions
-             WHERE pending=1 AND day BETWEEN date(?1, ?2) AND ?3
+             WHERE pending=1 AND day BETWEEN max(date(?1, ?2), ?6) AND ?3
                AND ((provider='codex' AND ?4) OR (provider='claude' AND ?5))
              ORDER BY day DESC, provider DESC, key DESC LIMIT 257",
         )?;
@@ -75,7 +76,8 @@ impl PendingContributions {
             },
             today,
             enabled.contains(&CodingProvider::Codex),
-            enabled.contains(&CodingProvider::Claude)
+            enabled.contains(&CodingProvider::Claude),
+            if only_today { today } else { "" }
         ])?;
         let mut result = None;
         let mut more_for_day = false;
@@ -268,6 +270,7 @@ mod tests {
                 true,
                 "2026-08-08",
                 &[CodingProvider::Codex].into(),
+                false,
             )
             .unwrap()
         };

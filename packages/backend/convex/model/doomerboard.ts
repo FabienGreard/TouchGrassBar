@@ -9,7 +9,10 @@ export const doomerboard = new DirectAggregate<{
   Id: GenericId<"publicUsages">;
   Key: DoomerboardKey;
   Namespace: string;
-}>(components.doomerboard);
+}>(components.doomerboard, {
+  // Keep the existing unnamed trees. The Board Key selects the namespace.
+  name: undefined,
+});
 
 export function doomerboardKey(tokenScore: number, touchGrassId: string): DoomerboardKey {
   return [-tokenScore, touchGrassId];

@@ -632,7 +632,7 @@ async function planSnapshots(
   return plans;
 }
 
-async function commitSnapshot(
+async function writeUsageBucket(
   ctx: MutationCtx,
   tokenmaxxerId: GenericId<"tokenmaxxers">,
   device: Doc<"devices">,
@@ -700,7 +700,6 @@ async function commitSnapshot(
       tokenmaxxerId,
     });
   }
-  await upsertDailyUsage(ctx, tokenmaxxerId, snapshot, costUnavailable);
 }
 
 export async function applyUsageSnapshots(
@@ -736,20 +735,29 @@ export async function applyUsageSnapshots(
   const plans = await planSnapshots(ctx, device._id, acceptedSnapshots);
   assertHistoricalAdmission(plans, device, today, profileBackfillAnchor);
   const committed = plans.filter(({ acknowledgement }) => acknowledgement.outcome === "committed");
+  let deferredDailyTotal = false;
   for (const plan of committed) {
-    await commitSnapshot(
-      ctx,
-      tokenmaxxer._id,
-      device,
-      plan,
+    const { snapshot } = plan;
+    const costUnavailable =
       device.generation > 1 &&
-        plan.snapshot.rankingDay === rankingDayAt(device.createdAt) &&
-        plan.snapshot.rankingDay !== today,
-    );
+      snapshot.rankingDay === rankingDayAt(device.createdAt) &&
+      snapshot.rankingDay !== today;
+    await writeUsageBucket(ctx, tokenmaxxer._id, device, plan, costUnavailable);
+    // Merge the keys against the new bucket before writing today's total once.
+    // Keep historical transfer prices on their existing path.
+    if (
+      snapshot.rankingDay === today &&
+      contributions?.rankingDay === today &&
+      contributions.provider === snapshot.provider
+    ) {
+      deferredDailyTotal = true;
+    } else {
+      await upsertDailyUsage(ctx, tokenmaxxer._id, snapshot, costUnavailable);
+    }
   }
   const changes = contributions && (await mergeContributions(ctx, device, contributions, today));
-  if (contributions && changes) {
-    await upsertDailyUsage(ctx, tokenmaxxer._id, contributions, false, changes);
+  if (contributions && (changes || deferredDailyTotal)) {
+    await upsertDailyUsage(ctx, tokenmaxxer._id, contributions, false, changes ?? undefined);
   }
   if (committed.length > 0 || changes) {
     const syncedAt = Date.now();

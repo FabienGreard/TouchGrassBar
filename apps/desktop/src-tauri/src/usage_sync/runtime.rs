@@ -312,7 +312,7 @@ impl RuntimeInner {
         let _ = self.wake.try_send(());
     }
 
-    fn run_attempt(self: &Arc<Self>) {
+    fn run_attempt(self: &Arc<Self>, split_generation: &mut Option<u64>) {
         let _failures = crate::providers::failure_capture::ScanFailures::begin();
         if self.environment.online_gate.is_paused() {
             return;
@@ -339,7 +339,7 @@ impl RuntimeInner {
             }
             ActiveMacAuthorityOutcome::Unavailable => return,
         };
-        let batch = match self.environment.state.prepare(
+        let mut batch = match self.environment.state.prepare(
             authority.active_mac_generation,
             authority.active_mac_activated_at,
         ) {
@@ -350,6 +350,13 @@ impl RuntimeInner {
             Ok(authority) => authority,
             Err(_) => return,
         };
+        // A rejected key must not keep a valid snapshot in the queue.
+        // Split only the next normal attempt. Keep the keys in SQLite.
+        if split_generation.take() == Some(batch.active_mac_generation())
+            && batch.has_usage_snapshots()
+        {
+            batch.contributions = None;
+        }
         let mut outcome =
             self.environment
                 .delivery
@@ -385,6 +392,12 @@ impl RuntimeInner {
                 }
             }
         }
+        if matches!(outcome, PendingUsageSnapshotDeliveryOutcome::UsageRejected)
+            && batch.has_usage_snapshots()
+            && batch.has_contributions()
+        {
+            *split_generation = Some(batch.active_mac_generation());
+        }
         match outcome {
             PendingUsageSnapshotDeliveryOutcome::Committed(acknowledgements) => {
                 let _ = self
@@ -405,7 +418,8 @@ impl RuntimeInner {
                     .state
                     .finish(&batch, UsageSyncAttemptResult::Deferred);
             }
-            PendingUsageSnapshotDeliveryOutcome::Deferred => {
+            PendingUsageSnapshotDeliveryOutcome::UsageRejected
+            | PendingUsageSnapshotDeliveryOutcome::Deferred => {
                 let _ = self
                     .environment
                     .state
@@ -484,6 +498,7 @@ impl Drop for AttemptGuard {
 }
 
 fn run_worker(runtime: Weak<RuntimeInner>, requests: Receiver<()>, retry_interval: Duration) {
+    let mut split_generation = None;
     while let Ok(()) | Err(RecvTimeoutError::Timeout) = requests.recv_timeout(retry_interval) {
         let Some(runtime) = runtime.upgrade() else {
             break;
@@ -491,7 +506,7 @@ fn run_worker(runtime: Weak<RuntimeInner>, requests: Receiver<()>, retry_interva
         if runtime.admission.is_stopped() {
             break;
         }
-        runtime.run_attempt();
+        runtime.run_attempt(&mut split_generation);
     }
 }
 
@@ -726,6 +741,7 @@ enum PendingUsageSnapshotDeliveryOutcome {
     Offline,
     SessionRejected,
     AuthorityRejected,
+    UsageRejected,
     Deferred,
 }
 
@@ -750,6 +766,9 @@ impl PendingUsageSnapshotDelivery for HttpPendingUsageSnapshotDelivery {
                 PendingUsageSnapshotDeliveryOutcome::Committed(acknowledgements)
             }
             UsageSyncTransportOutcome::Offline => PendingUsageSnapshotDeliveryOutcome::Offline,
+            UsageSyncTransportOutcome::UsageRejected => {
+                PendingUsageSnapshotDeliveryOutcome::UsageRejected
+            }
             UsageSyncTransportOutcome::SessionRejected => {
                 PendingUsageSnapshotDeliveryOutcome::SessionRejected
             }
@@ -1614,6 +1633,79 @@ mod tests {
     }
 
     #[test]
+    fn rejected_combined_upload_retries_snapshot_alone_on_the_next_request() {
+        struct RejectKeys(SyncSender<(bool, bool)>);
+        impl PendingUsageSnapshotDelivery for RejectKeys {
+            fn deliver(
+                &self,
+                authority: &ActiveMacAuthority,
+                batch: &PendingUsageBatch,
+                now: OffsetDateTime,
+            ) -> PendingUsageSnapshotDeliveryOutcome {
+                self.0
+                    .send((batch.has_usage_snapshots(), batch.has_contributions()))
+                    .unwrap();
+                if batch.has_contributions() {
+                    return PendingUsageSnapshotDeliveryOutcome::UsageRejected;
+                }
+                CommittingDelivery(mpsc::sync_channel(2).0).deliver(authority, batch, now)
+            }
+        }
+
+        let now = OffsetDateTime::from_unix_timestamp(1_775_908_800).unwrap();
+        let database = TestDatabase::new();
+        let clock = Arc::new(FixedSynchronizationClock(now));
+        let observations = Arc::new(OneObservation(Mutex::new(None)));
+        let core = NativeCore::open_with(&database.0, clock.clone(), observations.clone()).unwrap();
+        core.wait_for_refresh_completion().unwrap();
+        core.set_profile_outcome(SanitizedProfileOutcome::Ready {
+            display_name: "Test".to_owned(),
+            touch_grass_id: "TG-ABC234".to_owned(),
+        })
+        .unwrap();
+        core.install_usage_sync_authority(1, 0).unwrap();
+        let activation = core.pending_usage_sync_batch(1).unwrap().unwrap();
+        core.acknowledge_usage_sync(&activation, &[]).unwrap();
+        let db = rusqlite::Connection::open(&database.0).unwrap();
+        crate::providers::contributions::install_schema(&db).unwrap();
+        db.execute(
+            "INSERT INTO usage_contributions (provider, day, key, tokens, account)
+             VALUES ('codex', ?1, ?2, 42, 0)",
+            [now.date().to_string(), "a".repeat(64)],
+        )
+        .unwrap();
+        *observations.0.lock().unwrap() = Some(observed_state(now));
+        core.request_refresh(RefreshSource::Manual).unwrap();
+        core.wait_for_refresh_completion().unwrap();
+
+        let (sent, received) = mpsc::sync_channel(4);
+        let runtime = PendingUsageSynchronization::start(SynchronizationEnvironment {
+            state: Arc::new(NativePendingUsageSnapshotState { core: core.clone() }),
+            online_gate: OnlineFeatureGate::default(),
+            authority: Arc::new(ReadyAuthority),
+            delivery: Arc::new(RejectKeys(sent)),
+            clock,
+            retry_interval: Duration::from_secs(60),
+        })
+        .unwrap();
+        runtime.request();
+        let receive = || received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(receive(), (true, true));
+        assert!(received.recv_timeout(Duration::from_millis(50)).is_err());
+        runtime.request();
+        assert_eq!(receive(), (true, false));
+        assert_eq!(receive(), (false, true));
+        runtime.shutdown();
+        assert!(
+            core.pending_usage_sync_batch(1)
+                .unwrap()
+                .unwrap()
+                .has_contributions()
+        );
+        core.shutdown();
+    }
+
+    #[test]
     fn session_failure_reports_only_after_terminal_rejection_of_current_session() {
         for scenario in 0..3 {
             let now = OffsetDateTime::from_unix_timestamp(1_775_908_800).unwrap();
@@ -1658,7 +1750,8 @@ mod tests {
                 wake,
                 worker: Mutex::new(None),
             });
-            let failures = crate::diagnostics::collect_failures_for_test(|| inner.run_attempt());
+            let failures =
+                crate::diagnostics::collect_failures_for_test(|| inner.run_attempt(&mut None));
             if scenario == 1 {
                 let [crate::diagnostics::Failure::Sync { context, .. }] = failures.as_slice()
                 else {

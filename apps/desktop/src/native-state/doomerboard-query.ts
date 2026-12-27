@@ -8,7 +8,7 @@ import {
   type DoomerboardView,
   type DoomerboardRowV1,
 } from "@touchgrass/contracts";
-import { queryOptions, type QueryClient } from "@tanstack/react-query";
+import { focusManager, queryOptions, type QueryClient } from "@tanstack/react-query";
 
 const doomerboardStaleTimeMs = 5 * 60 * 1_000;
 const doomerboardRankingDayCacheTimeMs = 24 * 60 * 60 * 1_000;
@@ -435,6 +435,20 @@ async function removeTokenmaxxerAndRefresh(
   }
 }
 
+function waitForPanelFocus(signal?: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    const unsubscribe = focusManager.subscribe((focused) => {
+      if (focused) resume();
+    });
+    function resume() {
+      unsubscribe();
+      signal?.removeEventListener("abort", resume);
+      resolve();
+    }
+    signal?.addEventListener("abort", resume, { once: true });
+  });
+}
+
 async function prefetchDoomerboardSelections({
   activeSelection,
   client,
@@ -452,6 +466,11 @@ async function prefetchDoomerboardSelections({
   let nextIndex = 0;
   const prefetchNext = async (): Promise<void> => {
     if (signal?.aborted) return;
+    // Let pending reads finish. Resume the queue only on the same UTC day.
+    while (!focusManager.isFocused()) {
+      await waitForPanelFocus(signal);
+      if (signal?.aborted || rankingDay !== currentRankingDay()) return;
+    }
     const selection = pending[nextIndex];
     nextIndex += 1;
     if (selection === undefined) return;

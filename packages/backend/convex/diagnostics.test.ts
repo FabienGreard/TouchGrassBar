@@ -221,6 +221,7 @@ test("anonymous narrow credential accepts all failure areas and assigns profile/
       (report.failure.area !== "database" || report.failure.context.sqliteCategory === undefined),
   );
   for (const report of legacyFixtures) {
+    vi.advanceTimersByTime(1_000);
     expect(
       await t.mutation(api.diagnostics.submit, {
         reporterId: owner.reporterId,
@@ -234,12 +235,13 @@ test("anonymous narrow credential accepts all failure areas and assigns profile/
     paginationOpts: { numItems: 10, cursor: null },
   });
   expect(page.page).toHaveLength(legacyFixtures.length);
-  for (const row of page.page) {
+  for (const [index, row] of page.page.entries()) {
+    const receivedAt = NOW + (legacyFixtures.length - index) * 1_000;
     expect(row).toMatchObject({
       ...owner,
       generation: 1,
-      receivedAt: NOW,
-      expiresAt: NOW + DIAGNOSTIC_SERVER_RETENTION_MS,
+      receivedAt,
+      expiresAt: receivedAt + DIAGNOSTIC_SERVER_RETENTION_MS,
     });
     expect(row.payloadDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
   }

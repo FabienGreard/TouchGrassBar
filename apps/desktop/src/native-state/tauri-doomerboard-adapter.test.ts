@@ -69,6 +69,26 @@ describe("Tauri Doomerboard adapter", () => {
     expect(stopFocus).toHaveBeenCalledOnce();
   });
 
+  test("reports an initially hidden panel before the first focus event", async () => {
+    let focus!: (event: { payload: boolean }) => void;
+    const adapter = createTauriDoomerboardAdapter({
+      invoke: vi.fn(),
+      listen: vi.fn(),
+      isFocused: () => false,
+      onFocusChanged: async (receive) => {
+        focus = receive;
+        return () => undefined;
+      },
+    });
+    const focused = vi.fn();
+    const subscription = await adapter.subscribeFocus(focused);
+    if (!subscription.ok) throw new Error("expected focus subscription");
+    expect(focused.mock.calls).toEqual([[false]]);
+    focus({ payload: true });
+    expect(focused.mock.calls).toEqual([[false], [true]]);
+    subscription.value();
+  });
+
   test("uses the narrow Add Tokenmaxxer command", async () => {
     const outcome = { contractVersion: 1, status: "added" } as const;
     const bindings: TauriDoomerboardBindings = {

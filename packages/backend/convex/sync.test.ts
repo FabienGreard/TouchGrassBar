@@ -173,7 +173,9 @@ function usageSnapshot(overrides: Partial<UsageSnapshot> = {}): UsageSnapshot {
 
 beforeEach(() => {
   vi.useFakeTimers();
-  vi.setSystemTime(NOW);
+  // With a frozen clock, convex-test rounds the authentication commits up to
+  // the next millisecond. Start one tick early so sync runs at exactly NOW.
+  vi.setSystemTime(NOW.getTime() - 1);
   vi.stubEnv("BETTER_AUTH_SECRET", `${crypto.randomUUID()}${crypto.randomUUID()}`);
   vi.stubEnv("CONVEX_SITE_URL", "https://example.convex.site");
 });
@@ -181,6 +183,94 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.useRealTimers();
+});
+
+test("a snapshot and its contributions use one daily write and match separate uploads", async () => {
+  const snapshots = [usageSnapshot({ observedTokens: 160 })];
+  const contributions = {
+    provider: "codex" as const,
+    rankingDay: TODAY,
+    entries: Array.from({ length: 16 }, (_, index) => ({
+      account: false,
+      key: index.toString(16).repeat(64),
+      tokens: 10,
+    })),
+  };
+  const run = async (together: boolean) => {
+    const t = testBackend();
+    const credential = installationCredential("A");
+    const { authenticated } = await createProfile(t, credential, "River");
+    const send = (rows: UsageSnapshot[], keys?: typeof contributions) =>
+      authenticated.run(async (ctx) => {
+        const result = await ctx.runMutation(api.sync.dailyUsage, {
+          activeMacGeneration: 1,
+          installationCredential: credential,
+          profileBackfillAnchor: null,
+          snapshots: rows,
+          ...(keys ? { contributions: keys } : {}),
+        });
+        const metrics = await ctx.meta.getTransactionMetrics();
+        return {
+          result,
+          writes: metrics.documentsWritten.used,
+          bytes: metrics.bytesRead.used + metrics.bytesWritten.used,
+        };
+      });
+    const first = await send(snapshots, together ? contributions : undefined);
+    const second = together ? null : await send([], contributions);
+    const scores = await t.query(async (ctx) =>
+      (await ctx.db.query("publicUsages").take(10)).map(
+        ({ boardKey, tokenScore, apiEquivalentCost }) => ({
+          boardKey,
+          tokenScore,
+          apiEquivalentCost,
+        }),
+      ),
+    );
+    return { ...first, scores, bytes: first.bytes + (second?.bytes ?? 0) };
+  };
+  const separate = await run(false);
+  const combined = await run(true);
+  expect(combined.result).toMatchObject([{ outcome: "committed", revision: 1 }]);
+  expect(combined.result).toEqual(separate.result);
+  expect(combined.scores).toHaveLength(9);
+  expect(combined.scores).toEqual(separate.scores);
+  expect(combined.scores).toContainEqual({
+    boardKey: "tokens-v1:combined:1d",
+    tokenScore: 160,
+    apiEquivalentCost: snapshots[0]!.apiEquivalentCost,
+  });
+  expect(combined.bytes).toBeLessThan(separate.bytes);
+  // Only the new keys require writes beyond those of the snapshot.
+  expect(combined.writes).toBe(separate.writes + contributions.entries.length);
+});
+
+test("a fresh snapshot still updates the score when its contribution keys repeat", async () => {
+  const t = testBackend();
+  const credential = installationCredential("A");
+  const { authenticated } = await createProfile(t, credential, "River");
+  const batch = {
+    activeMacGeneration: 1,
+    installationCredential: credential,
+    profileBackfillAnchor: null,
+    contributions: {
+      provider: "codex" as const,
+      rankingDay: TODAY,
+      entries: [{ account: false, key: "a".repeat(64), tokens: 100 }],
+    },
+  };
+  await authenticated.mutation(api.sync.dailyUsage, { ...batch, snapshots: [usageSnapshot()] });
+  const updated = usageSnapshot({ revision: 2, observedTokens: 110 });
+  const retry = { ...batch, snapshots: [updated] };
+  expect(await authenticated.mutation(api.sync.dailyUsage, retry)).toMatchObject([
+    { outcome: "committed", revision: 2 },
+  ]);
+  expect(await authenticated.mutation(api.sync.dailyUsage, retry)).toMatchObject([
+    { outcome: "idempotent", revision: 2 },
+  ]);
+  expect(
+    await authenticated.query(api.doomerboards.currentGlobal, { rankingDay: TODAY }),
+  ).toMatchObject([{ tokenScore: 110, apiEquivalentCost: updated.apiEquivalentCost }]);
 });
 
 test("first Profile accepts a thirty UTC day backfill atomically", async () => {

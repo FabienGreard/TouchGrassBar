@@ -34,6 +34,7 @@ pub(crate) enum UsageSyncTransportOutcome {
     Offline,
     SessionRejected,
     AuthorityRejected,
+    UsageRejected,
     Deferred,
 }
 
@@ -410,6 +411,9 @@ async fn send_authenticated_mutations(
             ParsedMutation::Deferred => {
                 args.diagnostics
                     .capture(SyncStage::DailyUsage, failure_reason, None);
+                if failure_reason == SyncReason::ServerRejected {
+                    return UsageSyncTransportOutcome::UsageRejected;
+                }
                 return UsageSyncTransportOutcome::Deferred;
             }
         }

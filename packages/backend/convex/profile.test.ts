@@ -276,7 +276,7 @@ test("Recovery Key signup is short-lived, hashed, and session-validating", async
       tokenmaxxers: await ctx.db.query("tokenmaxxers").collect(),
     })),
   ).toEqual({ devices: [], tokenmaxxers: [] });
-  const activeMacActivatedAt = Date.now();
+  const activeMacActivatedAt = await t.query(async () => Date.now());
   await expect(
     authenticated.mutation(api.tokenmaxxers.ensureProfile, {
       displayName: "Fabien",
@@ -572,7 +572,7 @@ test("Profile recovery is idempotent and revokes previous sessions only at commi
   expect(commit.status).toBe(200);
   const committed = await json(commit);
   expect(committed).toMatchObject({
-    activeMacActivatedAt: Date.now(),
+    activeMacActivatedAt: await t.query(async () => Date.now()),
     activeMacGeneration: 2,
     displayName: profile.displayName,
     touchGrassId: profile.touchGrassId,
@@ -1366,11 +1366,12 @@ test("adding a Mac preserves the first session and its pending uploads", async (
   ).resolves.toMatchObject({ outcome: "committed" });
   const list = await profilePost(t, "mac/list", second);
   expect(list.status).toBe(200);
+  const activatedAt = await t.query(async () => Date.now());
   expect((await json(list)).macs).toMatchObject([
-    { generation: 1, activatedAt: Date.now(), current: false, hasCurrentKey: false },
+    { generation: 1, activatedAt, current: false, hasCurrentKey: false },
     {
       generation: 2,
-      activatedAt: Date.now(),
+      activatedAt,
       current: true,
       hasCurrentKey: false,
       incomplete: true,
@@ -1548,6 +1549,8 @@ test("linked Macs build one daily score across retries, overlapping account tota
   await upload(first.authenticated, firstMac, 100, 10, 1);
   const second = await pairMac(t, first, "B");
   const secondClient = await openMac(t, second);
+  // Observe the first upload after the pairing transaction commits.
+  vi.advanceTimersByTime(1_000);
   await upload(secondClient, second, 120, 15, 1);
   expect(await upload(secondClient, second, 120, 15, 1)).toMatchObject([
     { outcome: "idempotent" },
@@ -1584,6 +1587,7 @@ test("linked Macs build one daily score across retries, overlapping account tota
   ).toMatchObject({ savedTokenmaxxerCount: 1 });
   // Both earlier Macs contributed to the frozen day. After recovery,
   // only the delta above the new Mac's activation baseline can upload.
+  vi.advanceTimersByTime(1_000);
   const afterRecovery = {
     activeMacGeneration: restored.generation,
     installationCredential: restored.installationCredential,
@@ -1609,10 +1613,12 @@ test("linked Macs build one daily score across retries, overlapping account tota
   expect(await board(current, 30)).toMatchObject([{ tokenScore: 287 }]);
   const next = await recoverMac(t, restored, "D");
   const latest = await openMac(t, next);
+  vi.advanceTimersByTime(1_000);
   await latest.mutation(api.sync.dailyUsage, {
     ...afterRecovery,
     activeMacGeneration: next.generation,
     installationCredential: next.installationCredential,
+    snapshots: [{ ...afterRecovery.snapshots[0]!, observedAt: Date.now() }],
   });
   expect(await board(latest, 1)).toMatchObject([{ tokenScore: 130 }]);
 });
