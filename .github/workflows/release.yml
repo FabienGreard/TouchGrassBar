@@ -43,7 +43,7 @@ jobs:
   candidate:
     name: Build signed and notarized draft
     needs: validate
-    runs-on: ${{ github.ref == 'refs/tags/v0.5.3' && format('tgb-053-release-{0}', github.sha) || 'macos-26' }}
+    runs-on: ${{ github.ref == 'refs/tags/v0.5.4' && format('tgb-054-release-{0}', github.sha) || 'macos-26' }}
     timeout-minutes: 90
     environment:
       name: macos-release
@@ -103,6 +103,9 @@ jobs:
         run: bun scripts/release-contract.ts presence
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
+      - name: Prepare keychain settings in the temporary home
+        if: runner.environment == 'self-hosted'
+        run: mkdir -p "$HOME/Library/Preferences" "$HOME/Library/Keychains"
       - name: Import Developer ID certificate
         uses: apple-actions/import-codesign-certs@v3
         with:
