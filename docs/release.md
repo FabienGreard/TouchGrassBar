@@ -179,7 +179,7 @@ review the new run under the release skill's authorization contract.
 
 ## Protected build
 
-The protected job uses an arm64 macOS 15 GitHub-hosted runner. It does this
+The protected job uses an arm64 macOS 26 GitHub-hosted runner. It does this
 work:
 
 1. It records required configuration as booleans. A missing name or the
