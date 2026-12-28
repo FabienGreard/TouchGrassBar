@@ -73,7 +73,7 @@ export const schedulePage = internalMutation({
     ) {
       return null;
     }
-    // A sync can change lastSyncedAt between pages. Creation order stays fixed.
+    // Profile and device changes cannot move the creation-order cursor.
     const page = await ctx.db.query("tokenmaxxers").withIndex("by_creation_time").paginate({
       cursor: args.cursor,
       maximumRowsRead: RECOMPUTE_PAGE_SIZE,

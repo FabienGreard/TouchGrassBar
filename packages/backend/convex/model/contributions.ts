@@ -59,16 +59,25 @@ export async function mergeContributions(
       throw new Error("Invalid usage contribution");
     }
     seen.add(key);
-    const previous = await ctx.db
-      .query("usageContributions")
-      .withIndex("by_tokenmaxxerId_provider_rankingDay_key", (q) =>
-        q
-          .eq("tokenmaxxerId", tokenmaxxerId)
-          .eq("provider", provider)
-          .eq("rankingDay", rankingDay)
-          .eq("key", key),
-      )
-      .unique();
+  }
+  // Each key is unique in this batch (at most 256). Read them together so
+  // another computer has less time to change a bucket during this mutation.
+  const previousEntries = await Promise.all(
+    entries.map(({ key }) =>
+      ctx.db
+        .query("usageContributions")
+        .withIndex("by_tokenmaxxerId_provider_rankingDay_key", (q) =>
+          q
+            .eq("tokenmaxxerId", tokenmaxxerId)
+            .eq("provider", provider)
+            .eq("rankingDay", rankingDay)
+            .eq("key", key),
+        )
+        .unique(),
+    ),
+  );
+  for (const [index, { account, key, tokens, superseded }] of entries.entries()) {
+    const previous = previousEntries[index];
     if (previous && previous.account !== account) throw new Error("Conflicting usage contribution");
     // Both providers can retire a local key. A late copy cannot restore it.
     // Only Claude uses retired tokens to correct a fully keyed snapshot.

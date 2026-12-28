@@ -22,9 +22,9 @@ import type * as internal_migrations from "../internal/migrations.js";
 import type * as internal_recompute from "../internal/recompute.js";
 import type * as model_authority from "../model/authority.js";
 import type * as model_contributions from "../model/contributions.js";
+import type * as model_deviceUsage from "../model/deviceUsage.js";
 import type * as model_diagnosticValues from "../model/diagnosticValues.js";
 import type * as model_diagnostics from "../model/diagnostics.js";
-import type * as model_doomerboard from "../model/doomerboard.js";
 import type * as model_profile from "../model/profile.js";
 import type * as model_rateLimits from "../model/rateLimits.js";
 import type * as model_scores from "../model/scores.js";
@@ -55,9 +55,9 @@ declare const fullApi: ApiFromModules<{
   "internal/recompute": typeof internal_recompute;
   "model/authority": typeof model_authority;
   "model/contributions": typeof model_contributions;
+  "model/deviceUsage": typeof model_deviceUsage;
   "model/diagnosticValues": typeof model_diagnosticValues;
   "model/diagnostics": typeof model_diagnostics;
-  "model/doomerboard": typeof model_doomerboard;
   "model/profile": typeof model_profile;
   "model/rateLimits": typeof model_rateLimits;
   "model/scores": typeof model_scores;
@@ -95,7 +95,6 @@ export declare const internal: FilterApi<
 >;
 
 export declare const components: {
-  doomerboard: import("@convex-dev/aggregate/_generated/component.js").ComponentApi<"doomerboard">;
   betterAuth: import("@convex-dev/better-auth/_generated/component.js").ComponentApi<"betterAuth">;
   migrations: import("@convex-dev/migrations/_generated/component.js").ComponentApi<"migrations">;
   rateLimiter: import("@convex-dev/rate-limiter/_generated/component.js").ComponentApi<"rateLimiter">;

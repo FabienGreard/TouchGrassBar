@@ -4,8 +4,9 @@ import type { Doc } from "./_generated/dataModel";
 import { query, type QueryCtx } from "./_generated/server";
 import { requireAuthUser } from "./auth";
 import { rejectAuthority } from "./model/authority";
+import { deviceObservations } from "./model/deviceUsage";
 import { tokenmaxxerForAuthUser, trustedDeviceForSession } from "./model/profile";
-import { calculateObservedScore, MAX_DAYS_PER_PROVIDER, publicProviders } from "./model/scores";
+import { calculateObservedScore, publicProviders } from "./model/scores";
 import {
   apiEquivalentCostValidator,
   assertRankingDay,
@@ -14,7 +15,6 @@ import {
   SCOPES,
   scoreScopeValidator,
   scoreWindowValidator,
-  subtractRankingDays,
   WINDOWS,
   type Provider,
 } from "./model/values";
@@ -30,24 +30,7 @@ async function deviceUsage(
   providers: Provider[],
   rankingDay: string,
 ) {
-  const fromDay = subtractRankingDays(rankingDay, MAX_DAYS_PER_PROVIDER - 1);
-  const buckets = (
-    await Promise.all(
-      providers.map((provider) =>
-        ctx.db
-          .query("usageBuckets")
-          .withIndex("by_device_id_and_provider_and_ranking_day", (q) =>
-            q
-              .eq("deviceId", device._id)
-              .eq("provider", provider)
-              .gte("rankingDay", fromDay)
-              .lte("rankingDay", rankingDay),
-          )
-          .take(MAX_DAYS_PER_PROVIDER),
-      ),
-    )
-  )
-    .flat()
+  const buckets = (await deviceObservations(ctx, device._id, providers, rankingDay))
     // Only tokens appear for each computer. The price belongs to the merged total.
     .map((bucket) => ({
       apiEquivalentCost: null,

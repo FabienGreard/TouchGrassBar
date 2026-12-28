@@ -6,7 +6,7 @@ Convex validates usage from each Active Mac and calculates the public scores. Th
 
 The deployed flow is:
 
-`usageBuckets + usageContributions → userDailyUsage → publicUsages → doomerboard`
+`usageBuckets + usageContributions → userDailyUsage → publicUsages → indexed Global query`
 
 `deviceProviderSettings → filtered publicUsages recompute`
 
@@ -18,13 +18,26 @@ recent accepted upload per Mac. A delayed upload can update this time without
 changing the current Ranking Day.
 Older rows can omit the sums until the first contribution arrives.
 
-`publicUsages` materializes each public scope and window. The
-`doomerboard` wraps `@convex-dev/aggregate` only for ordered
-pagination. It does not calculate daily usage or rolling scores.
+Routine uploads update only the computer's upload record for freshness.
+Provider settings do not change the last upload time. A historical
+`tokenmaxxers.lastSyncedAt` value can remain on an older Profile. Use
+`deviceUsageSync.lastSyncedAt` to check a computer's latest upload.
+This keeps the Profile stable while the server checks diagnostic authority.
 
-`computerUsage.current` reads `usageBuckets` for each connected computer and
-the `publicUsages` rows of the same Profile. It writes nothing and needs the
-session of a connected computer. It returns null for a Profile with one
+`publicUsages` stores each public scope and window. The Global query uses a
+Convex index on the Board Key, Token Score and TouchGrass ID.
+
+`computerUsage.current` reads the Profile's public scores and the daily token
+counts for each trusted computer. For a paired Profile, the first upload from
+each computer reads at most 30 UTC days per provider from `usageBuckets`.
+The same transaction stores these counts in `deviceUsageSync.dailyTokens`.
+Later uploads replace only the counts for committed snapshots and advance the
+window. Offset zero is the upload day. The server stores both providers so
+that a change in provider settings can restore earlier usage immediately.
+A solo upload removes the stored counts. If counts are absent, incomplete or
+out of date, the query reads the indexed buckets. No data migration is needed.
+
+The query requires the session of a connected computer. It returns null for a Profile with one
 computer, or when the scores are not from the requested Ranking Day. It returns
 no device ID, revision or contribution key. Rows include only the providers that
 contribute to the public scores. For each provider and period, a computer has
@@ -129,32 +142,18 @@ Automated fixtures must cover Quota Lane freshness and reset transitions; provid
 
 ## Score materialization
 
-Every accepted change writes `userDailyUsage` and recomputes the affected Tokenmaxxer's Codex, Claude, and Combined Token Scores for 1, 7, and 30 UTC days. Recompute reads at most 30 rows for each enabled provider through the Tokenmaxxer, provider, and Ranking Day index. It does not scan older history. The same mutation updates `publicUsages` and `doomerboard`. Each daily fact and score keeps the complete API-equivalent cost object: micros, quality, coverage, and pricing basis. Combined scores use the same conservative reduction as the native usage summary. They sum valid estimates, keep all pricing bases, use the weakest quality, and report token-weighted modeled coverage. An unpriced provider does not hide another provider's valid estimate.
+Every accepted change writes `userDailyUsage` and recomputes the affected Tokenmaxxer's Codex, Claude, and Combined Token Scores for 1, 7, and 30 UTC days. Recompute reads at most 30 rows for each enabled provider through the Tokenmaxxer, provider, and Ranking Day index. It does not scan older history. The same mutation updates all nine `publicUsages` rows and their native index. Each daily fact and score keeps the complete API-equivalent cost object: micros, quality, coverage, and pricing basis. Combined scores use the same conservative reduction as the native usage summary. They sum valid estimates, keep all pricing bases, use the weakest quality, and report token-weighted modeled coverage. An unpriced provider does not hide another provider's valid estimate.
 
-The `@convex-dev/aggregate` component has one installation named `doomerboard`.
-The local `doomerboard` symbol partitions score document IDs by keys
-such as:
+Global reads select positive scores for a single versioned Board Key, such
+as `tokens-v1:combined:1d`. The current query requires a live Profile and a UTC
+Ranking Day. It returns at most 100 current rows. At rollover, stale rows use
+positions in the 640-position scan limit.
 
-- `tokens-v1:codex:30d`
-- `tokens-v1:claude:7d`
-- `tokens-v1:combined:1d`
-
-Doomerboards use the composite Aggregate key `[-TokenScore, TouchGrass ID]`.
-Ascending Aggregate pagination therefore returns the highest score first and
-uses TouchGrass ID as the deterministic tie break. The current Global query is
-limited to the validated Codex, Claude, or Combined scope and the 1-, 7-, or
-30-day window. It requires the live Profile and returns at most 100 public
-rows. It accepts no client identity. The native caller sends its validated UTC
-Ranking Day, scope, and window. The Ranking Day keeps the cached query stable
-within a day and changes its argument at rollover.
-
-`publicUsages` and `doomerboard` have one write path: every insert,
-replacement, or deletion changes both within the same mutation. Global reads
-use the canonical composite key to select positive scores. The current Global
-query scans at most 640 keys. It reads score documents in rank order, in
-batches, until it has enough rows for the requested Ranking Day or runs out of
-keys. Each stale row counts toward the scan limit. Production dashboard edits
-to either side are prohibited.
+The index returns the highest scores first. A descending scan also returns
+equal scores in descending ID order. At a cutoff, the query reads smaller
+IDs for that score in ascending order and reuses the tied rows it already
+read. This preserves ascending TouchGrass ID order for ties. Each of the two
+disjoint index ranges is bounded. See [ADR 0024](adr/0024-index-public-scores.md).
 
 My Tokenmaxxers contains at most 100 saved Tokenmaxxers. The add mutation
 rejects a new unique entry at that limit but keeps an existing entry

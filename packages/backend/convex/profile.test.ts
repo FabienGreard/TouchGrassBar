@@ -1,7 +1,6 @@
 /// <reference types="vite/client" />
 
 import betterAuthTest from "@convex-dev/better-auth/test";
-import doomerboardIndexTest from "@convex-dev/aggregate/test";
 import rateLimiterTest from "@convex-dev/rate-limiter/test";
 import { convexTest } from "convex-test";
 import { afterEach, expect, test, vi } from "vitest";
@@ -25,7 +24,6 @@ const INSTALLATION_CREDENTIAL = "A".repeat(52);
 function testBackend() {
   const t = convexTest(schema, modules);
   betterAuthTest.register(t);
-  doomerboardIndexTest.register(t, "doomerboard");
   rateLimiterTest.register(t);
   return t;
 }

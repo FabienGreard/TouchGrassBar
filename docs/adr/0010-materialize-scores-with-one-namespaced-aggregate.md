@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted
+[ADR 0024](0024-index-public-scores.md) replaces the Aggregate component.
+The score definitions and Board Keys still apply.
 
 ## Context
 

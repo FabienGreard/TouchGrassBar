@@ -3,7 +3,6 @@ import type { GenericId } from "convex/values";
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { MAX_TRUSTED_MACS, trustedDevices } from "./profile";
-import { doomerboard, doomerboardKey } from "./doomerboard";
 import {
   SCOPES,
   WINDOWS,
@@ -221,59 +220,24 @@ async function upsertPublicUsage(
   publicUsages: Doc<"publicUsages">[],
 ) {
   const existing = publicUsages.find((row) => row.scope === scope && row.windowDays === windowDays);
-  const namespace = boardKey(scope, windowDays);
+
   const values = {
-    boardKey: namespace,
+    apiEquivalentCost: score.apiEquivalentCost,
+    boardKey: boardKey(scope, windowDays),
     computedAt: Date.now(),
     displayName: tokenmaxxer.displayName,
     scope,
     tokenScore: score.tokenScore,
+    tokenmaxxerId: tokenmaxxer._id,
     touchGrassId: tokenmaxxer.publicId,
     windowDays,
   };
 
   if (existing) {
-    await ctx.db.patch(existing._id, {
-      ...values,
-      apiEquivalentCost: score.apiEquivalentCost,
-    });
-    const key = doomerboardKey(score.tokenScore, tokenmaxxer.publicId);
-    const rankUnchanged =
-      existing.tokenScore === score.tokenScore &&
-      existing.touchGrassId === tokenmaxxer.publicId &&
-      existing.boardKey === namespace;
-    // Check the exact entry so an unchanged projection can still repair a missing rank.
-    const bound = { id: existing._id, inclusive: true, key };
-    const indexed =
-      rankUnchanged &&
-      (await doomerboard.count(ctx, {
-        bounds: { lower: bound, upper: bound },
-        namespace,
-      })) === 1;
-    if (!indexed) {
-      await doomerboard.replaceOrInsert(
-        ctx,
-        {
-          id: existing._id,
-          key: doomerboardKey(existing.tokenScore, existing.touchGrassId),
-          namespace: existing.boardKey,
-        },
-        { key, namespace },
-      );
-    }
-    return;
+    await ctx.db.replace("publicUsages", existing._id, values);
+  } else {
+    await ctx.db.insert("publicUsages", values);
   }
-
-  const publicUsageId = await ctx.db.insert("publicUsages", {
-    ...values,
-    apiEquivalentCost: score.apiEquivalentCost,
-    tokenmaxxerId: tokenmaxxer._id,
-  });
-  await doomerboard.insert(ctx, {
-    id: publicUsageId,
-    key: doomerboardKey(score.tokenScore, tokenmaxxer.publicId),
-    namespace,
-  });
 }
 
 // A provider contributes to the public scores while any trusted computer enables it.

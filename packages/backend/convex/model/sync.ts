@@ -3,6 +3,7 @@ import type { GenericId } from "convex/values";
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { mergeContributions, type ContributionBatch } from "./contributions";
+import { recordDeviceUpload } from "./deviceUsage";
 import { rateLimiter } from "./rateLimits";
 import { requireActiveDevice, type AuthUserReference } from "./profile";
 import { calculateScore, recomputeScores } from "./scores";
@@ -536,16 +537,23 @@ async function planSnapshots(
   snapshots: UsageSnapshot[],
 ) {
   const plans: SnapshotPlan[] = [];
-  for (const snapshot of snapshots) {
-    const existing = await ctx.db
-      .query("usageBuckets")
-      .withIndex("by_device_id_and_provider_and_ranking_day", (q) =>
-        q
-          .eq("deviceId", deviceId)
-          .eq("provider", snapshot.provider)
-          .eq("rankingDay", snapshot.rankingDay),
-      )
-      .unique();
+  // validateBatch guarantees distinct keys. Read the bounded batch together
+  // and preserve the original order for the acknowledgements.
+  const buckets = await Promise.all(
+    snapshots.map((snapshot) =>
+      ctx.db
+        .query("usageBuckets")
+        .withIndex("by_device_id_and_provider_and_ranking_day", (q) =>
+          q
+            .eq("deviceId", deviceId)
+            .eq("provider", snapshot.provider)
+            .eq("rankingDay", snapshot.rankingDay),
+        )
+        .unique(),
+    ),
+  );
+  for (const [index, snapshot] of snapshots.entries()) {
+    const existing = buckets[index] ?? null;
     if (existing && snapshot.revision < existing.revision) {
       plans.push({
         acknowledgement: {
@@ -760,14 +768,13 @@ export async function applyUsageSnapshots(
     await upsertDailyUsage(ctx, tokenmaxxer._id, contributions, false, changes ?? undefined);
   }
   if (committed.length > 0 || changes) {
-    const syncedAt = Date.now();
-    const previous = await ctx.db
-      .query("deviceUsageSync")
-      .withIndex("by_deviceId", (q) => q.eq("deviceId", device._id))
-      .unique();
-    if (previous) await ctx.db.patch(previous._id, { lastSyncedAt: syncedAt });
-    else await ctx.db.insert("deviceUsageSync", { deviceId: device._id, lastSyncedAt: syncedAt });
-    await ctx.db.patch(tokenmaxxer._id, { lastSyncedAt: syncedAt });
+    await recordDeviceUpload(
+      ctx,
+      device._id,
+      !!tokenmaxxer.linkedDeviceIds?.length,
+      committed.map(({ snapshot }) => snapshot),
+      now,
+    );
     await recomputeScores(ctx, tokenmaxxer._id, today);
   }
   if (
@@ -845,7 +852,6 @@ export async function applyProviderSettings(
       deviceId: device._id,
     });
   }
-  await ctx.db.patch(tokenmaxxer._id, { lastSyncedAt: now });
   await recomputeScores(ctx, tokenmaxxer._id, rankingDayAt(now));
   return { outcome: "committed", revision };
 }

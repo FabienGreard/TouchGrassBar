@@ -3,7 +3,6 @@ import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel";
 import { query, type QueryCtx } from "./_generated/server";
 import { requireAuthUser } from "./auth";
-import { doomerboard, type DoomerboardKey } from "./model/doomerboard";
 import { rejectAuthority } from "./model/authority";
 import { tokenmaxxerForAuthUser } from "./model/profile";
 import {
@@ -27,17 +26,7 @@ const doomerboardRow = v.object({
 
 const CURRENT_GLOBAL_SCAN_LIMIT = 640;
 const MAX_GLOBAL_ROWS = 100;
-const positiveScoreBounds = {
-  lower: {
-    inclusive: true,
-    key: [-Number.MAX_SAFE_INTEGER, ""] as DoomerboardKey,
-  },
-  upper: {
-    inclusive: true,
-    // The first key is the negative Token Score. One is the smallest positive score.
-    key: [-1, "\uffff"] as DoomerboardKey,
-  },
-};
+
 export function rankRows<
   T extends {
     apiEquivalentCost: ApiEquivalentCost | null;
@@ -78,33 +67,48 @@ async function globalRows(
   await requireDoomerboardProfile(ctx);
   const limit = Math.min(Math.max(Math.floor(requestedLimit ?? 50), 1), MAX_GLOBAL_ROWS);
   if (Number.isNaN(limit)) return [];
-  const { page } = await doomerboard.paginate(ctx, {
-    bounds: positiveScoreBounds,
-    namespace: boardKey(scope, windowDays),
-    order: "asc",
-    pageSize: requiredComputedRankingDay === undefined ? limit : CURRENT_GLOBAL_SCAN_LIMIT,
-  });
-  const rowsById = new Map<Doc<"publicUsages">["_id"], Doc<"publicUsages">>();
-  let batchSize = limit;
-  let offset = 0;
-  while (offset < page.length && rowsById.size < limit) {
-    const batch = page.slice(offset, offset + batchSize);
-    const candidates = await Promise.all(batch.map((item) => ctx.db.get(item.id)));
-    for (const row of candidates) {
-      if (
-        row !== null &&
-        row.tokenScore > 0 &&
-        (requiredComputedRankingDay === undefined ||
-          rankingDayAt(row.computedAt) === requiredComputedRankingDay)
-      ) {
-        rowsById.set(row._id, row);
-      }
+  const board = boardKey(scope, windowDays);
+  const isCurrent = (row: Doc<"publicUsages">) =>
+    requiredComputedRankingDay === undefined ||
+    rankingDayAt(row.computedAt) === requiredComputedRankingDay;
+  const candidates = ctx.db
+    .query("publicUsages")
+    .withIndex("by_boardKey_tokenScore_touchGrassId", (q) =>
+      q.eq("boardKey", board).gt("tokenScore", 0),
+    )
+    .order("desc");
+  const rows: Doc<"publicUsages">[] = [];
+  let matches = 0;
+  for await (const row of candidates) {
+    rows.push(row);
+    if (isCurrent(row)) matches += 1;
+    if (matches < limit && rows.length < CURRENT_GLOBAL_SCAN_LIMIT) continue;
+
+    // Descending order also reverses TouchGrass IDs. At the cutoff, read only
+    // the smaller IDs in the tie, then reuse the IDs we have already seen.
+    const tieStart = rows.findIndex((entry) => entry.tokenScore === row.tokenScore);
+    const seenTies = rows.splice(tieStart);
+    const earlierTies = ctx.db
+      .query("publicUsages")
+      .withIndex("by_boardKey_tokenScore_touchGrassId", (q) =>
+        q
+          .eq("boardKey", board)
+          .eq("tokenScore", row.tokenScore)
+          .lt("touchGrassId", row.touchGrassId),
+      )
+      .order("asc");
+    matches = rows.filter(isCurrent).length;
+    for await (const entry of earlierTies) {
+      rows.push(entry);
+      if (isCurrent(entry)) matches += 1;
+      if (matches === limit || rows.length === CURRENT_GLOBAL_SCAN_LIMIT) break;
     }
-    offset += batch.length;
-    // At UTC rollover, many leading rows can still belong to the previous day.
-    batchSize = Math.max(MAX_GLOBAL_ROWS, batchSize * 2);
+    // Stale rows still use a scan position. The smallest IDs we saw came last.
+    const remaining = CURRENT_GLOBAL_SCAN_LIMIT - rows.length;
+    if (remaining > 0) rows.push(...seenTies.slice(-remaining));
+    break;
   }
-  return rankRows([...rowsById.values()]).slice(0, limit);
+  return rankRows(rows.filter(isCurrent)).slice(0, limit);
 }
 
 export const currentGlobal = query({

@@ -55,12 +55,12 @@ export default defineSchema({
     displayName: v.string(),
     publicId: v.string(),
     createdAt: v.number(),
+    // Historical contact only. Current uploads are recorded per computer in deviceUsageSync.
     lastSyncedAt: v.optional(v.number()),
     recoveryAttemptId: v.optional(v.id("profileRecoveryAttempts")),
   })
     .index("by_auth_subject", ["authSubject"])
-    .index("by_public_id", ["publicId"])
-    .index("by_last_synced_at", ["lastSyncedAt"]),
+    .index("by_public_id", ["publicId"]),
 
   devices: defineTable({
     platform: v.optional(computerPlatform),
@@ -78,6 +78,14 @@ export default defineSchema({
   deviceUsageSync: defineTable({
     deviceId: v.id("devices"),
     lastSyncedAt: v.number(),
+    // Paired devices only. Offset zero is the UTC day of the last upload.
+    dailyTokens: v.optional(
+      v.object({
+        syncedAt: v.number(),
+        codex: v.array(v.union(v.number(), v.null())),
+        claude: v.array(v.union(v.number(), v.null())),
+      }),
+    ),
   }).index("by_deviceId", ["deviceId"]),
 
   diagnosticReporters: defineTable({
@@ -259,7 +267,7 @@ export default defineSchema({
     computedAt: v.number(),
   })
     .index("by_tokenmaxxer_id", ["tokenmaxxerId"])
-    .index("by_board_key", ["boardKey"])
+    .index("by_boardKey_tokenScore_touchGrassId", ["boardKey", "tokenScore", "touchGrassId"])
     .index("by_tokenmaxxer_id_and_scope_and_window_days", ["tokenmaxxerId", "scope", "windowDays"]),
 
   addedTokenmaxxers: defineTable({

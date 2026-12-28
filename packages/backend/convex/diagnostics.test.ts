@@ -1,7 +1,6 @@
 /// <reference types="vite/client" />
 
 import betterAuthTest from "@convex-dev/better-auth/test";
-import doomerboardIndexTest from "@convex-dev/aggregate/test";
 import rateLimiterTest from "@convex-dev/rate-limiter/test";
 import {
   DIAGNOSTIC_LOCAL_MAX_AGE_MS,
@@ -56,7 +55,6 @@ test("provider operations have separate support groups", async () => {
 function testBackend() {
   const t = convexTest(schema, modules);
   betterAuthTest.register(t);
-  doomerboardIndexTest.register(t, "doomerboard");
   rateLimiterTest.register(t);
   return t;
 }

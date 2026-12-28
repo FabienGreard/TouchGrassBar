@@ -1,12 +1,10 @@
 /// <reference types="vite/client" />
 
-import doomerboardIndexTest from "@convex-dev/aggregate/test";
 import rateLimiterTest from "@convex-dev/rate-limiter/test";
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { rankRows } from "./doomerboards";
-import { doomerboard, doomerboardKey } from "./model/doomerboard";
 import { claimActiveDevice } from "./model/profile";
 import { calculateScore, recomputeScores } from "./model/scores";
 import { applyProviderSettings, applyUsageSnapshots } from "./model/sync";
@@ -19,7 +17,6 @@ const SCORE_NOW = new Date(`${SCORE_DAY}T12:00:00Z`);
 
 function scoreBackend() {
   const t = convexTest(schema, modules);
-  doomerboardIndexTest.register(t, "doomerboard");
   rateLimiterTest.register(t);
   return t;
 }
@@ -59,7 +56,21 @@ describe("materialized score updates", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  test("a cost-only recompute updates projections without rewriting rank entries", async () => {
+  test("a new token total updates all nine boards without shared ranking writes", async () => {
+    const t = scoreBackend();
+    const owner = await seedScores(t);
+    await t.run((ctx) => ctx.db.patch(owner.dailyId, { observedTokens: 200 }));
+    const metrics = await t.run(async (ctx) => {
+      await recomputeScores(ctx, owner.tokenmaxxerId, SCORE_DAY);
+      return ctx.meta.getTransactionMetrics();
+    });
+    // One profile, one daily row and nine projections read and replaced.
+    expect(metrics.documentsWritten.used).toBe(9);
+    expect(metrics.documentsRead.used).toBeLessThanOrEqual(20);
+    expect(metrics.bytesRead.used + metrics.bytesWritten.used).toBeLessThan(11_000);
+  });
+
+  test("a cost-only recompute updates the indexed projections", async () => {
     const t = scoreBackend();
     const owner = await seedScores(t);
     await t.run(async (ctx) => {
@@ -73,9 +84,9 @@ describe("materialized score updates", () => {
       await recomputeScores(ctx, owner.tokenmaxxerId, SCORE_DAY);
       return ctx.meta.getTransactionMetrics();
     });
-    // Nine public projections need fresh cost/time values. Their rank keys stay unchanged.
+    // Repricing all nine projections cannot change their rank keys.
     expect(metrics.documentsWritten.used).toBe(9);
-    expect(metrics.documentsRead.used).toBeLessThanOrEqual(50);
+    expect(metrics.documentsRead.used).toBeLessThanOrEqual(20);
     await t.run(async (ctx) => {
       const rows = await ctx.db
         .query("publicUsages")
@@ -89,40 +100,15 @@ describe("materialized score updates", () => {
           )!;
           expect(row.tokenScore).toBe(scope === "claude" ? 0 : 100);
           expect(row.apiEquivalentCost?.micros ?? null).toBe(scope === "claude" ? null : 2_000);
-          expect(await doomerboard.count(ctx, { namespace: boardKey(scope, windowDays) })).toBe(1);
-          expect(
-            await doomerboard.at(ctx, 0, { namespace: boardKey(scope, windowDays) }),
-          ).toMatchObject({
-            id: row._id,
-            key: doomerboardKey(row.tokenScore, row.touchGrassId),
-          });
+          const ranked = await ctx.db
+            .query("publicUsages")
+            .withIndex("by_boardKey_tokenScore_touchGrassId", (q) =>
+              q.eq("boardKey", boardKey(scope, windowDays)).eq("tokenScore", row.tokenScore),
+            )
+            .unique();
+          expect(ranked?._id).toBe(row._id);
         }
       }
-    });
-  });
-
-  test("an unchanged score repairs a missing aggregate entry", async () => {
-    const t = scoreBackend();
-    const owner = await seedScores(t);
-    await t.run(async (ctx) => {
-      const row = await ctx.db
-        .query("publicUsages")
-        .withIndex("by_tokenmaxxer_id_and_scope_and_window_days", (q) =>
-          q.eq("tokenmaxxerId", owner.tokenmaxxerId).eq("scope", "combined").eq("windowDays", 1),
-        )
-        .unique();
-      if (!row) throw new Error("Synthetic projection missing");
-      await doomerboard.delete(ctx, {
-        id: row._id,
-        key: doomerboardKey(row.tokenScore, row.touchGrassId),
-        namespace: row.boardKey,
-      });
-      expect(await doomerboard.count(ctx, { namespace: row.boardKey })).toBe(0);
-      await recomputeScores(ctx, owner.tokenmaxxerId, SCORE_DAY);
-      expect(await doomerboard.count(ctx, { namespace: row.boardKey })).toBe(1);
-      expect(await doomerboard.at(ctx, 0, { namespace: row.boardKey })).toMatchObject({
-        id: row._id,
-      });
     });
   });
 
@@ -140,7 +126,9 @@ describe("materialized score updates", () => {
       await ctx.db.patch(device._id, { usageBackfillCompletedAt: Date.now() });
       return (await ctx.db.get(device._id))!;
     });
+    const profileBefore = await t.run((ctx) => ctx.db.get(owner.tokenmaxxerId));
     vi.advanceTimersByTime(10_000);
+    const uploadTime = Date.now();
     await t.run(async (ctx) => {
       expect(
         await applyUsageSnapshots(
@@ -166,7 +154,8 @@ describe("materialized score updates", () => {
         ),
       ).toMatchObject([{ outcome: "committed" }]);
       expect(await ctx.db.get(before._id)).toEqual(before);
-      expect((await ctx.db.get(owner.tokenmaxxerId))?.lastSyncedAt).toBe(Date.now());
+      expect(await ctx.db.get(owner.tokenmaxxerId)).toEqual(profileBefore);
+      expect((await ctx.db.query("deviceUsageSync").unique())?.lastSyncedAt).toBe(uploadTime);
     });
     vi.advanceTimersByTime(10_000);
     await t.run(async (ctx) => {
@@ -181,7 +170,8 @@ describe("materialized score updates", () => {
         ),
       ).toEqual({ outcome: "committed", revision: 1 });
       expect(await ctx.db.get(before._id)).toEqual(before);
-      expect((await ctx.db.get(owner.tokenmaxxerId))?.lastSyncedAt).toBe(Date.now());
+      expect(await ctx.db.get(owner.tokenmaxxerId)).toEqual(profileBefore);
+      expect((await ctx.db.query("deviceUsageSync").unique())?.lastSyncedAt).toBe(uploadTime);
     });
   });
 
@@ -197,21 +187,18 @@ describe("materialized score updates", () => {
         .unique();
       if (!row) throw new Error("Synthetic projection missing");
       const oldNamespace = "tokens-v0:combined:1d";
-      await doomerboard.replaceOrInsert(
-        ctx,
-        {
-          id: row._id,
-          key: doomerboardKey(row.tokenScore, row.touchGrassId),
-          namespace: row.boardKey,
-        },
-        { key: doomerboardKey(50, row.touchGrassId), namespace: oldNamespace },
-      );
       await ctx.db.patch(row._id, { boardKey: oldNamespace, tokenScore: 50 });
       await recomputeScores(ctx, owner.tokenmaxxerId, SCORE_DAY);
-      expect(await doomerboard.count(ctx, { namespace: oldNamespace })).toBe(0);
-      expect(await doomerboard.at(ctx, 0, { namespace: boardKey("combined", 1) })).toMatchObject({
-        id: row._id,
-        key: doomerboardKey(100, row.touchGrassId),
+      const indexed = (key: string) =>
+        ctx.db
+          .query("publicUsages")
+          .withIndex("by_boardKey_tokenScore_touchGrassId", (q) => q.eq("boardKey", key))
+          .unique();
+      expect(await indexed(oldNamespace)).toBeNull();
+      expect(await indexed(boardKey("combined", 1))).toMatchObject({
+        _id: row._id,
+        tokenScore: 100,
+        touchGrassId: row.touchGrassId,
       });
     });
   });

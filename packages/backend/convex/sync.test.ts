@@ -1,6 +1,5 @@
 /// <reference types="vite/client" />
 
-import doomerboardIndexTest from "@convex-dev/aggregate/test";
 import betterAuthTest from "@convex-dev/better-auth/test";
 import migrationsTest from "@convex-dev/migrations/test";
 import rateLimiterTest from "@convex-dev/rate-limiter/test";
@@ -10,7 +9,6 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { api, internal } from "./_generated/api";
 import { authFetch, bearer, json, jwtPayload, macPairing } from "../tests/mac-pairing";
-import { doomerboard, doomerboardKey } from "./model/doomerboard";
 import { installationCredentialDigest } from "./model/profile";
 import type { UsageSnapshot } from "./model/values";
 import schema from "./schema";
@@ -32,7 +30,6 @@ function publicIdFor(index: number) {
 
 function testBackend() {
   const t = convexTest(schema, modules);
-  doomerboardIndexTest.register(t, "doomerboard");
   betterAuthTest.register(t);
   migrationsTest.register(t);
   rateLimiterTest.register(t);
@@ -949,7 +946,9 @@ test("a Claude pricing catalog correction accepts the new basis without changing
   const tokenScore = await t.run(async (ctx) => {
     const board = await ctx.db
       .query("publicUsages")
-      .withIndex("by_board_key", (q) => q.eq("boardKey", "tokens-v1:claude:1d"))
+      .withIndex("by_boardKey_tokenScore_touchGrassId", (q) =>
+        q.eq("boardKey", "tokens-v1:claude:1d"),
+      )
       .first();
     return board?.tokenScore;
   });
@@ -983,7 +982,9 @@ test("a Claude pricing catalog correction accepts the new basis without changing
     await t.run(async (ctx) => {
       const board = await ctx.db
         .query("publicUsages")
-        .withIndex("by_board_key", (q) => q.eq("boardKey", "tokens-v1:claude:1d"))
+        .withIndex("by_boardKey_tokenScore_touchGrassId", (q) =>
+          q.eq("boardKey", "tokens-v1:claude:1d"),
+        )
         .first();
       return board?.tokenScore;
     }),
@@ -1790,6 +1791,73 @@ test("My Tokenmaxxers rejects a new entry at its 100-entry limit", async () => {
   ).resolves.toEqual({ rows: [], savedTokenmaxxerCount: 100 });
 });
 
+async function seedGlobalRows(
+  t: ReturnType<typeof testBackend>,
+  rows: { displayName: string; tokenScore: number; touchGrassId: string }[],
+  computedAt: number,
+) {
+  for (let offset = 0; offset < rows.length; offset += 50) {
+    await t.run(async (ctx) => {
+      for (const row of rows.slice(offset, offset + 50)) {
+        const tokenmaxxerId = await ctx.db.insert("tokenmaxxers", {
+          activeAuthSessionId: null,
+          authSessionGeneration: 0,
+          authSubject: `seed-${row.touchGrassId}`,
+          createdAt: NOW.getTime(),
+          displayName: row.displayName,
+          publicId: row.touchGrassId,
+        });
+        await ctx.db.insert("publicUsages", {
+          ...row,
+          apiEquivalentCost: null,
+          boardKey: "tokens-v1:combined:1d",
+          computedAt,
+          scope: "combined",
+          tokenmaxxerId,
+          windowDays: 1,
+        });
+      }
+    });
+  }
+}
+
+test("Global breaks ties by ascending TouchGrass ID at the result and Ranking Day scan limits", async () => {
+  const t = testBackend();
+  const { authenticated } = await createProfile(t, installationCredential("A"), "River");
+  const tie = (index: number) => ({
+    displayName: `Tokenmaxxer ${index}`,
+    tokenScore: 100,
+    touchGrassId: publicIdFor(index),
+  });
+  const winner = { ...tie(700), tokenScore: 200 };
+  await seedGlobalRows(t, [winner, ...[1, 3, 638, 639, 640, 641].map(tie)], NOW.getTime());
+  const stale = Array.from({ length: 638 }, (_, index) => index).filter(
+    (index) => index !== 1 && index !== 3,
+  );
+  await seedGlobalRows(t, stale.map(tie), NOW.getTime() - 86_400_000);
+
+  const board = { scope: "combined", windowDays: 1 } as const;
+  const all = await authenticated.query(api.doomerboards.global, { ...board, limit: 3 });
+  expect(all.map((row) => row.touchGrassId)).toEqual([700, 0, 1].map(publicIdFor));
+  const current = (limit: number) =>
+    authenticated.run(async (ctx) => {
+      const rows = await ctx.runQuery(api.doomerboards.currentGlobal, {
+        ...board,
+        limit,
+        rankingDay: TODAY,
+      });
+      const metrics = await ctx.meta.getTransactionMetrics();
+      return { rows, reads: metrics.documentsRead.used };
+    });
+  const top = await current(3);
+  expect(top.rows.map((row) => row.touchGrassId)).toEqual([700, 1, 3].map(publicIdFor));
+  expect(top.reads).toBeLessThan(20);
+  // The winner leaves 639 positions for the tie. Stale rows also use a position.
+  const rollover = await current(100);
+  expect(rollover.rows.map((row) => row.touchGrassId)).toEqual([700, 1, 3, 638].map(publicIdFor));
+  expect(rollover.reads).toBeLessThan(660);
+});
+
 test("the current Global Doomerboard is authenticated, current, bounded, deterministic, and public-only", async () => {
   const t = testBackend();
   const credential = installationCredential("A");
@@ -1809,38 +1877,6 @@ test("the current Global Doomerboard is authenticated, current, bounded, determi
   }));
   const yesterday = NOW.getTime() - 24 * 60 * 60 * 1_000;
 
-  async function seedRows(rows: typeof expected, computedAt: number) {
-    for (let offset = 0; offset < rows.length; offset += 50) {
-      await t.run(async (ctx) => {
-        for (const row of rows.slice(offset, offset + 50)) {
-          const tokenmaxxerId = await ctx.db.insert("tokenmaxxers", {
-            activeAuthSessionId: null,
-            authSessionGeneration: 0,
-            authSubject: `seed-${row.touchGrassId}`,
-            createdAt: NOW.getTime(),
-            displayName: row.displayName,
-            publicId: row.touchGrassId,
-          });
-          const publicUsageId = await ctx.db.insert("publicUsages", {
-            apiEquivalentCost: null,
-            boardKey: "tokens-v1:combined:1d",
-            computedAt,
-            displayName: row.displayName,
-            scope: "combined",
-            tokenmaxxerId,
-            tokenScore: row.tokenScore,
-            touchGrassId: row.touchGrassId,
-            windowDays: 1,
-          });
-          await doomerboard.insert(ctx, {
-            id: publicUsageId,
-            key: doomerboardKey(row.tokenScore, row.touchGrassId),
-            namespace: "tokens-v1:combined:1d",
-          });
-        }
-      });
-    }
-  }
   const readBoard = () =>
     authenticated.run(async (ctx) => {
       const rows = await ctx.runQuery(api.doomerboards.currentGlobal, { rankingDay: TODAY });
@@ -1853,18 +1889,18 @@ test("the current Global Doomerboard is authenticated, current, bounded, determi
     tokenScore: index === 0 ? 1 : 0,
     touchGrassId: publicIdFor(800 + index),
   }));
-  await seedRows(lowScores, NOW.getTime());
+  await seedGlobalRows(t, lowScores, NOW.getTime());
   const low = await readBoard();
   expect(low.rows).toMatchObject([{ rank: 1, tokenScore: 1 }]);
   expect(low.reads).toBeLessThan(30);
 
-  await seedRows(expected, NOW.getTime());
+  await seedGlobalRows(t, expected, NOW.getTime());
   const fresh = await readBoard();
   expect(fresh.rows).toHaveLength(50);
-  // Allow for authentication and Aggregate reads in addition to the 50 score documents.
+  // Allow for authentication and a tie at the edge of the 50 requested scores.
   expect(fresh.reads).toBeLessThan(90);
 
-  await seedRows(staleRows.slice(0, 205), yesterday);
+  await seedGlobalRows(t, staleRows.slice(0, 205), yesterday);
 
   await expect(
     t.query(api.doomerboards.currentGlobal, {
@@ -1885,9 +1921,7 @@ test("the current Global Doomerboard is authenticated, current, bounded, determi
     }),
   ).rejects.toThrow("rankingDay is not a real UTC calendar day");
 
-  const defaultPage = await authenticated.query(api.doomerboards.currentGlobal, {
-    rankingDay: TODAY,
-  });
+  const { rows: defaultPage } = await readBoard();
   const cappedPage = await authenticated.query(api.doomerboards.currentGlobal, {
     limit: 500,
     rankingDay: TODAY,
@@ -1915,10 +1949,16 @@ test("the current Global Doomerboard is authenticated, current, bounded, determi
   );
 
   // The first current score is at position 640. The next current score is outside the limit.
-  await seedRows(staleRows.slice(205), yesterday);
-  await expect(
-    authenticated.query(api.doomerboards.currentGlobal, { rankingDay: TODAY }),
-  ).resolves.toEqual(fresh.rows.slice(0, 1));
+  await seedGlobalRows(t, staleRows.slice(205), yesterday);
+  expect((await readBoard()).rows).toEqual(fresh.rows.slice(0, 1));
+  await seedGlobalRows(
+    t,
+    [{ displayName: "Stale", tokenScore: 2_000_000, touchGrassId: publicIdFor(999) }],
+    yesterday,
+  );
+  const allStale = await readBoard();
+  expect(allStale.rows).toEqual([]);
+  expect(allStale.reads).toBeLessThan(660);
 }, 10_000);
 
 test("the device completion migration preserves pending Profile authority", async () => {
@@ -4023,6 +4063,34 @@ test("late uploads stay valid after the local history window or an earlier recov
   expect(await authenticated.mutation(api.sync.dailyUsage, delayed)).toMatchObject([
     { outcome: "idempotent" },
   ]);
+});
+
+test("a full contribution batch keeps key order, rejects duplicates and counts retries once", async () => {
+  const t = testBackend();
+  const credential = installationCredential("A");
+  const { authenticated } = await createProfile(t, credential, "River");
+  const entries = Array.from({ length: 256 }, (_, i) => ({
+    key: i.toString(16).padStart(64, "0"),
+    account: false,
+    tokens: i + 1,
+  }));
+  const send = (batch: typeof entries) =>
+    authenticated.mutation(api.sync.dailyUsage, {
+      activeMacGeneration: 1,
+      installationCredential: credential,
+      profileBackfillAnchor: null,
+      snapshots: [],
+      contributions: { provider: "codex", rankingDay: TODAY, entries: batch },
+    });
+  await send(entries);
+  const retry = [...entries].sort((a, b) => b.tokens - a.tokens);
+  await send(retry);
+  await expect(
+    send([{ ...retry[0]!, tokens: 999 }, ...retry.slice(1, -1), retry[0]!]),
+  ).rejects.toThrow("Invalid usage contribution");
+  await send([{ ...retry[0]!, tokens: 257 }, ...retry.slice(1)]);
+  const board = await authenticated.query(api.doomerboards.currentGlobal, { rankingDay: TODAY });
+  expect(board).toMatchObject([{ tokenScore: (256 * 257) / 2 + 1 }]);
 });
 
 test("a completed Claude correction excludes a superseded message even after a late replay", async () => {

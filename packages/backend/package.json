@@ -15,7 +15,6 @@
     "typecheck": "bunx --bun tsc --noEmit"
   },
   "dependencies": {
-    "@convex-dev/aggregate": "0.4.2",
     "@convex-dev/better-auth": "0.12.7",
     "@convex-dev/migrations": "0.3.9",
     "@convex-dev/rate-limiter": "0.5.0",
