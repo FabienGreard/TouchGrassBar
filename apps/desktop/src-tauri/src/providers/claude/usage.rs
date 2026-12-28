@@ -10851,7 +10851,7 @@ mod tests {
     }
 
     #[test]
-    fn chart_reads_the_retained_messages_once_and_keeps_model_evidence() {
+    fn chart_skips_disabled_claude_then_reads_retained_messages_once_on_reenable() {
         use crate::providers::CodingProvider;
         use crate::sanitized::ProviderPresentation;
 
@@ -10872,6 +10872,17 @@ mod tests {
         provider.usage = project_usage_periods(Some(&local), now());
         let connection = Connection::open(fixture.database()).unwrap();
         let reads = count_message_reads(&connection);
+        let disabled = crate::usage_history::load(
+            &connection,
+            now(),
+            std::slice::from_ref(&provider),
+            &BTreeSet::from([CodingProvider::Codex]),
+        )
+        .unwrap();
+        assert_eq!(disabled.scopes.len(), 1);
+        assert!(disabled.scopes[0].top_models.today.is_none());
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+
         let enabled = BTreeSet::from([CodingProvider::Claude]);
         let history =
             crate::usage_history::load(&connection, now(), &[provider], &enabled).unwrap();
@@ -10909,7 +10920,15 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert!(crate::usage_history::load(&connection, now(), &[], &BTreeSet::new()).is_err());
+        assert!(
+            crate::usage_history::load(
+                &connection,
+                now(),
+                &[],
+                &BTreeSet::from([CodingProvider::Claude]),
+            )
+            .is_err()
+        );
         for length in [30, 60] {
             assert!(
                 crate::providers::load_daily_usage_history(

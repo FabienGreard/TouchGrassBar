@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     io::Read,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -149,11 +149,6 @@ fn installation_fingerprint(secret: &Secret) -> String {
         .collect()
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn read_credential() -> Result<Option<Credential>, DiagnosticError> {
-    read_from(&MacKeychain)
-}
-
 fn recovery_pending(custody: &dyn SecretCustody) -> Result<bool, DiagnosticError> {
     custody
         .read(SecretKind::RecoveryPreparation)
@@ -179,11 +174,20 @@ pub(super) fn initialize_binding(queue: &mut super::queue::Queue) -> Result<bool
 }
 
 #[cfg(target_os = "macos")]
+struct IdleReporter {
+    checked_at: Instant,
+    epoch: u64,
+    touch_grass_id: String,
+    binding: Binding,
+}
+
+#[cfg(target_os = "macos")]
 pub(super) struct Client {
     http: reqwest::blocking::Client,
     registration: HttpProfileTransport,
     next_registration_at: u64,
     registration_attempts: u32,
+    idle: Option<IdleReporter>,
 }
 
 #[cfg(target_os = "macos")]
@@ -194,14 +198,46 @@ impl Client {
             registration: HttpProfileTransport::from_build_configuration(),
             next_registration_at: 0,
             registration_attempts: 0,
+            idle: None,
         }
     }
 
     pub fn pump(&mut self, shared: &Arc<Shared>, profile: &Arc<Mutex<ProfileCoordinator>>) {
+        self.pump_with_custody(shared, profile, &MacKeychain, Instant::now());
+    }
+
+    fn pump_with_custody(
+        &mut self,
+        shared: &Shared,
+        profile: &Mutex<ProfileCoordinator>,
+        custody: &dyn SecretCustody,
+        tick: Instant,
+    ) {
         use std::sync::atomic::Ordering;
         let now = super::now();
         let mut authority_epoch = shared.authority_epoch.load(Ordering::SeqCst);
-        match recovery_pending(&MacKeychain) {
+        // Only skip idle polls. A report, recovery or a different Profile must
+        // always go through the full Keychain checks. Never cache a secret.
+        if let Some(idle) = &self.idle
+            && tick.saturating_duration_since(idle.checked_at) < Duration::from_secs(300)
+            && idle.epoch == authority_epoch
+            && !shared.suspended.load(Ordering::SeqCst)
+            && shared
+                .queue
+                .try_lock()
+                .is_ok_and(|queue| queue.idle_for(&idle.binding))
+            && profile
+                .try_lock()
+                .ok()
+                .and_then(|profile| profile.diagnostic_authority())
+                .is_some_and(|(id, authority)| {
+                    id == idle.touch_grass_id && authority.generation == idle.binding.generation
+                })
+        {
+            return;
+        }
+        self.idle = None;
+        match recovery_pending(custody) {
             Ok(true) => {
                 super::suspend(shared);
                 super::persist_suspension(shared);
@@ -210,7 +246,7 @@ impl Client {
             Err(_) => return,
             Ok(false) => {}
         }
-        let Ok(mut credential) = read_credential() else {
+        let Ok(mut credential) = read_from(custody) else {
             return;
         };
         let registered = credential
@@ -250,7 +286,7 @@ impl Client {
                 };
                 use zeroize::Zeroize;
                 random.zeroize();
-                if new.save(&MacKeychain).is_err() {
+                if new.save(custody).is_err() {
                     return;
                 }
                 credential = Some(new);
@@ -276,7 +312,7 @@ impl Client {
                 return;
             };
             credential.reporter_id = Some(reporter_id);
-            if credential.save(&MacKeychain).is_err() {
+            if credential.save(custody).is_err() {
                 return;
             }
             self.registration_attempts = 0;
@@ -309,6 +345,14 @@ impl Client {
             let Ok(report) = queue.next(&binding, now) else {
                 return;
             };
+            if queue.idle_for(&binding) {
+                self.idle = Some(IdleReporter {
+                    checked_at: tick,
+                    epoch: authority_epoch,
+                    touch_grass_id: credential.touch_grass_id.clone(),
+                    binding,
+                });
+            }
             report
         };
         let Some(report) = report else {
@@ -321,7 +365,7 @@ impl Client {
         }
         let outcome = self.submit(&credential, &report);
         if matches!(outcome, Delivery::Revoked) {
-            let _ = MacKeychain.delete(SecretKind::DiagnosticReporter);
+            let _ = custody.delete(SecretKind::DiagnosticReporter);
             self.next_registration_at = now.saturating_add(60 * 60_000);
         }
         if let Ok(mut queue) = shared.queue.lock() {
@@ -452,23 +496,108 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct MemoryCustody(std::sync::Mutex<std::collections::BTreeMap<SecretKind, Secret>>);
+    struct MemoryCustody {
+        values: std::sync::Mutex<std::collections::BTreeMap<SecretKind, Secret>>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
     impl SecretCustody for MemoryCustody {
         fn delete(&self, kind: SecretKind) -> Result<(), crate::profile::ProfileError> {
-            self.0.lock().unwrap().remove(&kind);
+            self.values.lock().unwrap().remove(&kind);
             Ok(())
         }
         fn read(&self, kind: SecretKind) -> Result<Option<Secret>, crate::profile::ProfileError> {
-            Ok(self.0.lock().unwrap().get(&kind).cloned())
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(self.values.lock().unwrap().get(&kind).cloned())
         }
         fn write(
             &self,
             kind: SecretKind,
             value: &Secret,
         ) -> Result<(), crate::profile::ProfileError> {
-            self.0.lock().unwrap().insert(kind, value.clone());
+            self.values.lock().unwrap().insert(kind, value.clone());
             Ok(())
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn idle_reporter_limits_keychain_reads_and_checks_recovery_before_delivery() {
+        use super::super::*;
+        let (touch_grass_id, profile) = crate::profile::ready_test_coordinator();
+        let profile = Mutex::new(profile);
+        let custody = MemoryCustody::default();
+        let installation = Secret::new("synthetic-installation".into());
+        custody
+            .write(SecretKind::InstallationCredential, &installation)
+            .unwrap();
+        let credential = Credential {
+            touch_grass_id,
+            generation: 1,
+            reporter_id: Some("testreporter".into()),
+            installation_fingerprint: installation_fingerprint(&installation),
+            secret: Secret::new("a".repeat(64)),
+        };
+        credential.save(&custody).unwrap();
+        let shared = Shared::new(
+            Queue::open(
+                None,
+                AppContext {
+                    version: "0.5.4".into(),
+                    build: None,
+                    os_version: None,
+                    architecture: Architecture::Unknown,
+                },
+                now(),
+            ),
+            false,
+        );
+        let mut client = Client::new();
+        let start = Instant::now();
+        let reads = || custody.reads.load(Ordering::Relaxed);
+        let at = |seconds| start + Duration::from_secs(seconds);
+        for n in 0..360 {
+            client.pump_with_custody(&shared, &profile, &custody, at(n * 10));
+        }
+        // Three reads at startup and every five minutes during an idle hour.
+        assert_eq!(reads(), 36);
+        // A previous Profile or a new authority epoch must invalidate the idle check.
+        client.idle.as_mut().unwrap().touch_grass_id = "previous-profile".into();
+        client.pump_with_custody(&shared, &profile, &custody, at(3591));
+        assert_eq!(reads(), 39);
+        shared.authority_epoch.fetch_add(1, Ordering::SeqCst);
+        client.pump_with_custody(&shared, &profile, &custody, at(3592));
+        assert_eq!(reads(), 42);
+        custody
+            .write(
+                SecretKind::RecoveryPreparation,
+                &Secret::new("pending".into()),
+            )
+            .unwrap();
+        shared
+            .queue
+            .lock()
+            .unwrap()
+            .capture(
+                Failure::Database {
+                    code: DatabaseCode::DatabaseOpenFailed,
+                    provider: None,
+                    context: DatabaseContext {
+                        sqlite_category: None,
+                        stage: Some("open-database".into()),
+                        observed_format: None,
+                        expected_format: None,
+                        modules: vec![],
+                        backup_state: BackupState::Unknown,
+                    },
+                },
+                now(),
+            )
+            .unwrap();
+        client.pump_with_custody(&shared, &profile, &custody, at(3593));
+        assert_eq!(reads(), 43);
+        assert!(shared.suspended.load(Ordering::SeqCst));
+        assert!(shared.queue.lock().unwrap().suspended());
     }
 
     #[test]

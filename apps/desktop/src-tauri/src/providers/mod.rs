@@ -250,13 +250,24 @@ pub(crate) fn load_daily_usage_history(
     load_history(connection, now, anchor_day, length, None)
 }
 
-pub(crate) fn load_chart_history(
+#[cfg(test)]
+fn load_chart_history(
     connection: &rusqlite::Connection,
     now: OffsetDateTime,
     today: Date,
 ) -> Result<(Vec<ProviderDailyUsage>, ProviderHistoryDetail), ()> {
+    let enabled = BTreeSet::from(PROVIDER_REGISTRY.map(|descriptor| descriptor.provider));
+    load_enabled_chart_history(connection, now, today, &enabled)
+}
+
+pub(crate) fn load_enabled_chart_history(
+    connection: &rusqlite::Connection,
+    now: OffsetDateTime,
+    today: Date,
+    enabled: &BTreeSet<CodingProvider>,
+) -> Result<(Vec<ProviderDailyUsage>, ProviderHistoryDetail), ()> {
     let mut detail = ProviderHistoryDetail::default();
-    let daily = load_history(connection, now, today, 30, Some(&mut detail))?;
+    let daily = load_history(connection, now, today, 30, Some((enabled, &mut detail)))?;
     Ok((daily, detail))
 }
 
@@ -265,44 +276,51 @@ fn load_history(
     now: OffsetDateTime,
     anchor_day: Date,
     length: i64,
-    mut detail: Option<&mut ProviderHistoryDetail>,
+    chart: Option<(&BTreeSet<CodingProvider>, &mut ProviderHistoryDetail)>,
 ) -> Result<Vec<ProviderDailyUsage>, ()> {
+    // Sync still needs retained usage for every provider, including disabled ones.
+    let (enabled, mut detail) = chart.unzip();
+    let include = |provider| enabled.is_none_or(|set| set.contains(&provider));
     let mut daily = Vec::new();
-    match codex::usage_index_schema_version(connection)? {
-        0 => {}
-        CODEX_USAGE_SCHEMA_VERSION => {
-            daily.extend(
-                codex::load_daily_usage_history(
-                    connection,
-                    now,
-                    anchor_day,
-                    length,
-                    detail.as_deref_mut(),
-                )?
-                .into_iter()
-                .map(|(day, total)| ProviderDailyUsage {
-                    provider: CodingProvider::Codex,
-                    day,
-                    correction: codex::parser_correction(&total),
-                    total,
-                }),
-            );
+    if include(CodingProvider::Codex) {
+        match codex::usage_index_schema_version(connection)? {
+            0 => {}
+            CODEX_USAGE_SCHEMA_VERSION => {
+                daily.extend(
+                    codex::load_daily_usage_history(
+                        connection,
+                        now,
+                        anchor_day,
+                        length,
+                        detail.as_deref_mut(),
+                    )?
+                    .into_iter()
+                    .map(|(day, total)| ProviderDailyUsage {
+                        provider: CodingProvider::Codex,
+                        day,
+                        correction: codex::parser_correction(&total),
+                        total,
+                    }),
+                );
+            }
+            _ => return Err(()),
         }
-        _ => return Err(()),
     }
-    match claude::usage_index_schema_version(connection)? {
-        0 => {}
-        CLAUDE_USAGE_SCHEMA_VERSION => daily.extend(
-            claude::load_daily_usage_history(connection, now, anchor_day, length, detail)?
-                .into_iter()
-                .map(|(day, total, correction)| ProviderDailyUsage {
-                    provider: CodingProvider::Claude,
-                    day,
-                    total,
-                    correction,
-                }),
-        ),
-        _ => return Err(()),
+    if include(CodingProvider::Claude) {
+        match claude::usage_index_schema_version(connection)? {
+            0 => {}
+            CLAUDE_USAGE_SCHEMA_VERSION => daily.extend(
+                claude::load_daily_usage_history(connection, now, anchor_day, length, detail)?
+                    .into_iter()
+                    .map(|(day, total, correction)| ProviderDailyUsage {
+                        provider: CodingProvider::Claude,
+                        day,
+                        total,
+                        correction,
+                    }),
+            ),
+            _ => return Err(()),
+        }
     }
     daily.sort_by_key(|aggregate| (aggregate.day, aggregate.provider));
     Ok(daily)
@@ -534,6 +552,7 @@ impl ProviderObservationCoordinator {
         let mut corrections = BTreeMap::new();
         let defer_progress = attempt.includes_local_usage_catch_up();
         let mut deferred_progress = Vec::new();
+        let mut last_report_included_snapshot = false;
 
         thread::scope(|scope| -> Result<(), RefreshFailure> {
             let (result_sender, result_receiver) = mpsc::channel();
@@ -642,6 +661,7 @@ impl ProviderObservationCoordinator {
                 if let Some(progress) = progress
                     && (provider_changed || provider_completed || provider_correction.is_some())
                 {
+                    last_report_included_snapshot = provider_changed;
                     let outcome = SnapshotRefreshOutcome {
                         snapshot: provider_changed.then(|| cached.clone()),
                         completed_providers: if provider_completed {
@@ -672,9 +692,14 @@ impl ProviderObservationCoordinator {
         }
 
         attempt.remaining()?;
-        cached.refresh_combined_usage();
+        // A changed provider already sent the combined snapshot. Repeating it
+        // would load the same chart history again. Keep the final refresh for
+        // registry changes and for callers that do not receive progress.
+        if !last_report_included_snapshot {
+            cached.refresh_combined_usage();
+        }
         Ok(SnapshotRefreshOutcome {
-            snapshot: (cached != previous).then_some(cached),
+            snapshot: (!last_report_included_snapshot && cached != previous).then_some(cached),
             completed_providers,
             corrections,
         })
@@ -1056,6 +1081,27 @@ mod tests {
         ApiEquivalentCostQuality, UsageCoverage, UsageEvidenceBasis, UsageScanStatus, UsageTotal,
         unavailable_state,
     };
+
+    #[test]
+    fn disabled_codex_index_is_skipped_only_for_the_chart() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE touchgrassbar_schema_versions(module TEXT PRIMARY KEY, version INTEGER);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO touchgrassbar_schema_versions VALUES (?1, ?2)",
+                (CODEX_USAGE_SCHEMA_MODULE, CODEX_USAGE_SCHEMA_VERSION + 1),
+            )
+            .unwrap();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let enabled = BTreeSet::from([CodingProvider::Claude]);
+        assert!(crate::usage_history::load(&connection, now, &[], &enabled).is_ok());
+        assert!(load_chart_history(&connection, now, now.date()).is_err());
+        assert!(load_daily_usage_history(&connection, now, now.date(), 30).is_err());
+    }
 
     #[derive(Clone)]
     struct FixedAdapter {
@@ -1665,14 +1711,15 @@ mod tests {
             )
             .expect("local usage progress must persist after provider database writes finish");
 
-        assert!(
+        assert_eq!(
             Connection::open(&database.0)
                 .unwrap()
                 .query_row("SELECT COUNT(*) FROM refresh_progress", [], |row| {
                     row.get::<_, u64>(0)
                 })
-                .unwrap()
-                >= 2
+                .unwrap(),
+            2,
+            "each provider must report its result once"
         );
     }
 

@@ -1713,11 +1713,30 @@ impl CachedProjection {
         }
     }
 
+    // Keep reads short. Do not acquire other locks or perform I/O in the callback.
+    fn read_snapshot<T>(
+        &self,
+        read: impl FnOnce(&SanitizedDesktopStateV3) -> T,
+    ) -> Result<T, &'static str> {
+        let state = self.state.lock().map_err(|_| "native state unavailable")?;
+        Ok(read(&state.snapshot))
+    }
+
     fn snapshot(&self) -> Result<SanitizedDesktopStateV3, &'static str> {
-        self.state
-            .lock()
-            .map(|state| state.snapshot.clone())
-            .map_err(|_| "native state unavailable")
+        self.read_snapshot(Clone::clone)
+    }
+
+    fn touch_grass_id(&self) -> Result<Option<String>, &'static str> {
+        self.read_snapshot(|state| match &state.profile {
+            SanitizedProfileOutcome::Ready { touch_grass_id, .. } => Some(touch_grass_id.clone()),
+            SanitizedProfileOutcome::NotAuthorized | SanitizedProfileOutcome::ProfilePending => {
+                None
+            }
+        })
+    }
+
+    fn sync_status(&self) -> Result<SyncStatus, &'static str> {
+        self.read_snapshot(|state| state.sync.status)
     }
 
     fn panel_snapshot(&self) -> Result<SanitizedDesktopStateV3, &'static str> {
@@ -1739,11 +1758,27 @@ impl CachedProjection {
         Ok(snapshot)
     }
 
-    fn menu_bar_snapshot(
-        &self,
-    ) -> Result<(SanitizedDesktopStateV3, BTreeSet<CodingProvider>), &'static str> {
+    fn menu_bar_snapshot(&self) -> Result<(u64, Vec<ProviderSnapshot>), &'static str> {
         let state = self.state.lock().map_err(|_| "native state unavailable")?;
-        Ok((state.snapshot.clone(), state.enabled_providers.clone()))
+        let snapshot = &state.snapshot;
+        let revision = snapshot
+            .revision
+            .parse::<u64>()
+            .map_err(|_| "native revision unavailable")?;
+        let enabled_quotas = PROVIDER_REGISTRY
+            .iter()
+            .filter(|descriptor| state.enabled_providers.contains(&descriptor.provider))
+            .map(|descriptor| {
+                snapshot
+                    .provider(descriptor.provider)
+                    .map(|provider| provider.quota.clone())
+                    .unwrap_or(ProviderSnapshot::Unavailable {
+                        provider: descriptor.provider,
+                        quota_lanes: [],
+                    })
+            })
+            .collect::<Vec<_>>();
+        Ok((revision, enabled_quotas))
     }
 
     fn enabled_providers(&self) -> Result<BTreeSet<CodingProvider>, &'static str> {
@@ -2395,8 +2430,7 @@ impl RefreshCoordinator {
         }));
         let now = clock.now();
         let next_scheduled_at = projection
-            .snapshot()
-            .map(|state| next_refresh_at(&state, now))
+            .read_snapshot(|state| next_refresh_at(state, now))
             .unwrap_or(now + to_time_duration(REFRESH_INTERVAL));
         let worker = CoordinatorWorker {
             projection,
@@ -2767,15 +2801,14 @@ impl CoordinatorWorker {
 
     fn local_usage_catch_up_wait(&self) -> Option<Duration> {
         self.projection
-            .snapshot()
-            .ok()
-            .filter(|state| {
+            .read_snapshot(|state| {
                 state
                     .providers
                     .iter()
                     .any(ProviderPresentation::needs_local_usage_catch_up)
             })
-            .map(|_| {
+            .unwrap_or(false)
+            .then(|| {
                 self.next_local_usage_catch_up_at
                     .saturating_duration_since(Instant::now())
             })
@@ -2829,8 +2862,8 @@ impl CoordinatorWorker {
         if sources.contains(RefreshSource::StalePanelOpen)
             && self
                 .projection
-                .snapshot()
-                .is_ok_and(|state| snapshot_needs_refresh(&state, now))
+                .read_snapshot(|state| snapshot_needs_refresh(state, now))
+                .unwrap_or(false)
         {
             return true;
         }
@@ -2918,8 +2951,7 @@ impl CoordinatorWorker {
     fn record_refresh_result(&mut self, failed: bool, now: OffsetDateTime) {
         self.next_scheduled_at = self
             .projection
-            .snapshot()
-            .map(|state| next_refresh_at(&state, now))
+            .read_snapshot(|state| next_refresh_at(state, now))
             .unwrap_or(now + to_time_duration(REFRESH_INTERVAL));
         if failed {
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
@@ -3186,24 +3218,7 @@ impl NativeCore {
     /// Returns one menu-bar projection from the committed in-memory snapshot.
     /// This method does not perform provider, disk, Keychain, or network I/O.
     pub(crate) fn menu_bar_headroom(&self) -> Result<RevisionedOverallQuotaHeadroom, &'static str> {
-        let (snapshot, enabled_providers) = self.inner.projection.menu_bar_snapshot()?;
-        let revision = snapshot
-            .revision
-            .parse::<u64>()
-            .map_err(|_| "native revision unavailable")?;
-        let enabled_quotas = PROVIDER_REGISTRY
-            .iter()
-            .filter(|descriptor| enabled_providers.contains(&descriptor.provider))
-            .map(|descriptor| {
-                snapshot
-                    .provider(descriptor.provider)
-                    .map(|provider| provider.quota.clone())
-                    .unwrap_or(ProviderSnapshot::Unavailable {
-                        provider: descriptor.provider,
-                        quota_lanes: [],
-                    })
-            })
-            .collect::<Vec<_>>();
+        let (revision, enabled_quotas) = self.inner.projection.menu_bar_snapshot()?;
         Ok(RevisionedOverallQuotaHeadroom {
             revision,
             headroom: overall_quota_headroom(enabled_quotas.iter(), self.inner.clock.now()),
@@ -3466,8 +3481,7 @@ impl NativeCore {
             }
         }
         if let Some(batch) = &mut pending
-            && let SanitizedProfileOutcome::Ready { touch_grass_id, .. } =
-                self.inner.projection.snapshot()?.profile
+            && let Some(touch_grass_id) = self.inner.projection.touch_grass_id()?
             && let ReadModelStore::Persistent(db) = &*store
         {
             batch
@@ -3521,12 +3535,7 @@ impl NativeCore {
             ReadModelStore::Persistent(persistent) => persistent.active_mac_generation,
             ReadModelStore::Memory => None,
         };
-        let touch_grass_id = match self.inner.projection.snapshot()?.profile {
-            SanitizedProfileOutcome::Ready { touch_grass_id, .. } => Some(touch_grass_id),
-            SanitizedProfileOutcome::NotAuthorized | SanitizedProfileOutcome::ProfilePending => {
-                None
-            }
-        };
+        let touch_grass_id = self.inner.projection.touch_grass_id()?;
         Ok(UsageSyncAuthorityIdentity {
             active_mac_generation,
             touch_grass_id,
@@ -3560,7 +3569,7 @@ impl NativeCore {
         result: UsageSyncAttemptResult,
     ) -> Result<(), &'static str> {
         if matches!(result, UsageSyncAttemptResult::Offline)
-            && self.inner.projection.snapshot()?.sync.status == SyncStatus::Offline
+            && self.inner.projection.sync_status()? == SyncStatus::Offline
         {
             return Ok(());
         }
@@ -3571,7 +3580,7 @@ impl NativeCore {
             .map_err(|_| "native state unavailable")?;
         let enabled_providers = self.inner.projection.enabled_providers()?;
         if matches!(result, UsageSyncAttemptResult::Deferred)
-            && self.inner.projection.snapshot()?.sync.status == SyncStatus::Pending
+            && self.inner.projection.sync_status()? == SyncStatus::Pending
             && matches!(
                 &*store,
                 ReadModelStore::Persistent(persistent)
@@ -3632,7 +3641,7 @@ impl NativeCore {
 
     #[cfg(test)]
     pub(crate) fn mark_usage_sync_offline(&self) -> Result<(), &'static str> {
-        if self.inner.projection.snapshot()?.sync.status == SyncStatus::Offline {
+        if self.inner.projection.sync_status()? == SyncStatus::Offline {
             return Ok(());
         }
         let mut store = self
@@ -3654,7 +3663,7 @@ impl NativeCore {
 
     #[cfg(test)]
     pub(crate) fn mark_usage_sync_pending(&self) -> Result<(), &'static str> {
-        if self.inner.projection.snapshot()?.sync.status == SyncStatus::Pending
+        if self.inner.projection.sync_status()? == SyncStatus::Pending
             && let Some(generation) = self.active_usage_sync_generation()?
             && self.pending_usage_sync_batch(generation)?.is_some()
         {
@@ -3690,12 +3699,7 @@ impl NativeCore {
             ReadModelStore::Persistent(persistent) => persistent.active_mac_generation,
             ReadModelStore::Memory => None,
         };
-        let touch_grass_id = match self.inner.projection.snapshot()?.profile {
-            SanitizedProfileOutcome::Ready { touch_grass_id, .. } => Some(touch_grass_id),
-            SanitizedProfileOutcome::NotAuthorized | SanitizedProfileOutcome::ProfilePending => {
-                None
-            }
-        };
+        let touch_grass_id = self.inner.projection.touch_grass_id()?;
         if *expected_authority
             != (UsageSyncAuthorityIdentity {
                 active_mac_generation,
@@ -3704,7 +3708,7 @@ impl NativeCore {
         {
             return Ok(());
         }
-        if self.inner.projection.snapshot()?.sync.status == SyncStatus::AuthorityRejected {
+        if self.inner.projection.sync_status()? == SyncStatus::AuthorityRejected {
             match active_mac_generation {
                 Some(active_mac_generation)
                     if matches!(
@@ -5168,6 +5172,31 @@ mod tests {
         fn is_provider_enabled(&self, provider: CodingProvider) -> bool {
             provider == CodingProvider::Codex || self.enabled.load(Ordering::Acquire)
         }
+    }
+
+    #[test]
+    fn menu_bar_marks_an_enabled_provider_without_a_cached_row_as_incomplete() {
+        let mut state = observed_state(test_time(), 42);
+        state
+            .providers
+            .retain(|p| p.provider == CodingProvider::Codex);
+        let core = NativeCore::with_components(
+            state,
+            ReadModelStore::Memory,
+            Arc::new(FixtureClock::new(test_time())),
+            Arc::new(CachedProjectionRefreshAdapter),
+            all_providers_enabled_policy(),
+        );
+        let headroom = core.menu_bar_headroom().unwrap();
+        assert_eq!(headroom.revision, 1);
+        assert_eq!(
+            headroom.headroom,
+            expected_headroom(
+                74.0,
+                crate::quota_headroom::HeadroomFreshness::Current,
+                crate::quota_headroom::HeadroomCompleteness::Incomplete,
+            )
+        );
     }
 
     #[test]

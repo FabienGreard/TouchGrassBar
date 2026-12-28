@@ -117,6 +117,10 @@ impl Queue {
         self.state.binding.as_ref() == Some(binding)
     }
 
+    pub fn idle_for(&self, binding: &Binding) -> bool {
+        self.state.entries.is_empty() && !self.suspended() && self.matches_binding(binding)
+    }
+
     pub fn expire(&mut self, now: u64) -> Result<(), DiagnosticError> {
         if self.prune(now) {
             self.persist()?;

@@ -1431,6 +1431,13 @@ impl ProfileCoordinator {
         self.active_sync_credentials()
     }
 
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn diagnostic_authority(&self) -> Option<(String, ActiveMacActivation)> {
+        let id = self.lifecycle.ready_touch_grass_id()?;
+        let authority = (*self.active_mac_authority.try_lock().ok()?)?;
+        Some((id, authority))
+    }
+
     /// Read credentials only if the verified Profile needs a new registration.
     // Only the macOS diagnostics transport registers a reporter.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -1438,8 +1445,7 @@ impl ProfileCoordinator {
         &self,
         registered: Option<(&str, u64)>,
     ) -> Option<(String, ActiveSyncCredentials)> {
-        let touch_grass_id = self.lifecycle.ready_touch_grass_id()?;
-        let authority = (*self.active_mac_authority.try_lock().ok()?)?;
+        let (touch_grass_id, authority) = self.diagnostic_authority()?;
         if registered == Some((touch_grass_id.as_str(), authority.generation)) {
             return None;
         }

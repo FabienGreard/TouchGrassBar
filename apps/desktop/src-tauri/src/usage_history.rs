@@ -98,14 +98,15 @@ pub(crate) fn load(
     enabled: &BTreeSet<CodingProvider>,
 ) -> Result<UsageHistory, ()> {
     let today = now.to_offset(UtcOffset::UTC).date();
-    // Resolve both providers, their account selections and the chart data on
+    // Resolve enabled providers, their account selections and the chart data on
     // one read snapshot. Settings may change while this query runs.
     let _snapshot = connection
         .is_autocommit()
         .then(|| connection.unchecked_transaction())
         .transpose()
         .map_err(|_| ())?;
-    let (mut daily, detail) = providers::load_chart_history(connection, now, today)?;
+    let (mut daily, detail) =
+        providers::load_enabled_chart_history(connection, now, today, enabled)?;
     // The retained ledger covers all accounts. Even equal token counts cannot
     // establish the same scope after a folder disconnects.
     if enabled.contains(&CodingProvider::Codex)
