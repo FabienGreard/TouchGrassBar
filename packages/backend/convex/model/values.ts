@@ -57,6 +57,19 @@ export function boardKey(scope: ScoreScope, windowDays: ScoreWindow) {
   return `tokens-v1:${scope}:${windowDays}d`;
 }
 
+export function sameApiEquivalentCost(
+  left: ApiEquivalentCost | null,
+  right: ApiEquivalentCost | null,
+) {
+  if (left === null || right === null) return left === right;
+  return (
+    left.coveragePercent === right.coveragePercent &&
+    left.micros === right.micros &&
+    left.pricingBasis === right.pricingBasis &&
+    left.quality === right.quality
+  );
+}
+
 export function assertUsageSnapshot(
   snapshot: UsageSnapshot,
   currentRankingDay = rankingDayAt(),

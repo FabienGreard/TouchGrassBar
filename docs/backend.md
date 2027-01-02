@@ -87,7 +87,7 @@ total exceeds the snapshot total, API-Equivalent Cost is unavailable. See
 
 One Usage Bucket represents one Active Mac generation, Coding Provider, and UTC Ranking Day. Rust sends a cumulative Daily Usage Snapshot with a monotonically increasing revision. The server treats an equal, exact payload as idempotent. A lower revision is stale. An equal revision with different data is also stale if its token total is not lower. The client rebases that snapshot to the server revision plus one. A snapshot is a conflict if its observation time moves backward or an equal revision has a lower unproved total. The client keeps that uncommitted request, records a terminal conflict for the exact revision, and stops retrying it. A new local observation can create a later revision. An older observation cannot overwrite a newer one. A higher revision may increase the total; a decrease is accepted only with an explicit provider-replacement or parser-correction reason. The request pairs that reason with the original correction revision. A later cumulative retry can identify the same correction without a second audit or authority for a new decrease. Disappearance of a local record is never valid downward evidence.
 
-Each request contains at most 62 snapshots and commits atomically. A committed or idempotent acknowledgement names the submitted revision. A conflict result also names the submitted revision, but it does not acknowledge a commit. A stale acknowledgement names the same or a newer server revision. A timeout retry or concurrent duplicate is a no-op; one invalid snapshot rolls back the whole request. An accepted snapshot updates its Usage Bucket. The server then updates the private daily total. It recomputes the derived score state in the same mutation. “Corrected” is audit provenance rather than a lasting public state. The client cannot submit a Tokenmaxxer ID, combined total, Token Score, rank, or public projection.
+Each request contains at most 62 snapshots and commits atomically. A committed or idempotent acknowledgement names the submitted revision. A conflict result also names the submitted revision, but it does not acknowledge a commit. A stale acknowledgement names the same or a newer server revision. A timeout retry or concurrent duplicate is a no-op; one invalid snapshot rolls back the whole request. An accepted snapshot updates its Usage Bucket. A change to usage, pricing, or contribution keys updates the private daily total and the scores in the same mutation. If only the revision or observation time changes today, the server records the upload and checks the contribution keys. It can skip the shared totals when the evidence is unchanged. “Corrected” is audit provenance rather than a lasting public state. The client cannot submit a Tokenmaxxer ID, combined total, Token Score, rank, or public projection.
 
 The native synchronization module also keeps one latest-only provider-setting
 outbox row for the Active Mac generation. Its authenticated mutation stores a
@@ -142,7 +142,25 @@ Automated fixtures must cover Quota Lane freshness and reset transitions; provid
 
 ## Score materialization
 
-Every accepted change writes `userDailyUsage` and recomputes the affected Tokenmaxxer's Codex, Claude, and Combined Token Scores for 1, 7, and 30 UTC days. Recompute reads at most 30 rows for each enabled provider through the Tokenmaxxer, provider, and Ranking Day index. It does not scan older history. The same mutation updates all nine `publicUsages` rows and their native index. Each daily fact and score keeps the complete API-equivalent cost object: micros, quality, coverage, and pricing basis. Combined scores use the same conservative reduction as the native usage summary. They sum valid estimates, keep all pricing bases, use the weakest quality, and report token-weighted modeled coverage. An unpriced provider does not hide another provider's valid estimate.
+Convex reads up to 30 `userDailyUsage` rows for each enabled provider.
+It uses the index on Tokenmaxxer, provider, and Ranking Day. It calculates
+the Codex, Claude, and Combined Token Scores for 1, 7, and 30 UTC days.
+It writes a `publicUsages` row only if the score, price, public identity,
+Board Key, or UTC day changes. The first calculation of a new UTC day
+refreshes all nine rows. Use `deviceUsageSync.lastSyncedAt` for the last
+upload time. The score's `computedAt` identifies the day the score covers.
+
+The daily cost used for recovery can be unavailable even when part of the
+work has a price. Convex stores this separate public estimate in the private
+`mergedPrice` field. It also records when no estimate is available. The next
+calculation can reuse that result if the trusted Macs and daily evidence
+are unchanged. A change to a snapshot or contribution updates the estimate
+or clears it for the next calculation. Convex checks the daily update time
+and the trusted Mac IDs before reuse. Existing rows get estimates as needed.
+
+Combined scores sum valid estimates, keep all pricing bases, use the weakest
+quality, and report token-weighted modeled coverage. An unpriced provider
+does not hide another provider's valid estimate.
 
 Global reads select positive scores for a single versioned Board Key, such
 as `tokens-v1:combined:1d`. The current query requires a live Profile and a UTC

@@ -56,7 +56,27 @@ describe("materialized score updates", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  test("a new token total updates all nine boards without shared ranking writes", async () => {
+  test("unchanged scores skip writes until the next UTC day", async () => {
+    const t = scoreBackend();
+    const { tokenmaxxerId } = await seedScores(t);
+    const writes = (day: string) =>
+      t.run(async (ctx) => {
+        await recomputeScores(ctx, tokenmaxxerId, day);
+        return (await ctx.meta.getTransactionMetrics()).documentsWritten.used;
+      });
+    vi.setSystemTime(new Date("2026-10-09T23:59:59Z"));
+    expect(await writes(SCORE_DAY)).toBe(0);
+    vi.advanceTimersByTime(1_000);
+    expect(await writes("2026-10-10")).toBe(9);
+    const rows = await t.run((ctx) => ctx.db.query("publicUsages").take(10));
+    expect(rows).toHaveLength(9);
+    for (const row of rows) {
+      expect(new Date(row.computedAt).toISOString().slice(0, 10)).toBe("2026-10-10");
+      expect(row.tokenScore).toBe(row.scope === "claude" || row.windowDays === 1 ? 0 : 100);
+    }
+  });
+
+  test("a new Codex total updates only the Codex and Combined boards", async () => {
     const t = scoreBackend();
     const owner = await seedScores(t);
     await t.run((ctx) => ctx.db.patch(owner.dailyId, { observedTokens: 200 }));
@@ -64,8 +84,7 @@ describe("materialized score updates", () => {
       await recomputeScores(ctx, owner.tokenmaxxerId, SCORE_DAY);
       return ctx.meta.getTransactionMetrics();
     });
-    // One profile, one daily row and nine projections read and replaced.
-    expect(metrics.documentsWritten.used).toBe(9);
+    expect(metrics.documentsWritten.used).toBe(6);
     expect(metrics.documentsRead.used).toBeLessThanOrEqual(20);
     expect(metrics.bytesRead.used + metrics.bytesWritten.used).toBeLessThan(11_000);
   });
@@ -84,8 +103,7 @@ describe("materialized score updates", () => {
       await recomputeScores(ctx, owner.tokenmaxxerId, SCORE_DAY);
       return ctx.meta.getTransactionMetrics();
     });
-    // Repricing all nine projections cannot change their rank keys.
-    expect(metrics.documentsWritten.used).toBe(9);
+    expect(metrics.documentsWritten.used).toBe(6);
     expect(metrics.documentsRead.used).toBeLessThanOrEqual(20);
     await t.run(async (ctx) => {
       const rows = await ctx.db
@@ -110,6 +128,39 @@ describe("materialized score updates", () => {
         }
       }
     });
+  });
+
+  test("recompute repairs changed price details and public identity even at the same score", async () => {
+    const t = scoreBackend();
+    const { dailyId, tokenmaxxerId } = await seedScores(t);
+    const cost = {
+      coveragePercent: 75,
+      micros: 1_000,
+      pricingBasis: "openai-api-2026-08-09-v3",
+      quality: "modeled" as const,
+    };
+    const read = async () => {
+      const rows = await t.run((ctx) => ctx.db.query("publicUsages").take(10));
+      return rows.map(({ computedAt: _computedAt, ...row }) => row);
+    };
+    await t.run(async (ctx) => {
+      await ctx.db.patch(dailyId, { apiEquivalentCost: cost });
+      await recomputeScores(ctx, tokenmaxxerId, SCORE_DAY);
+    });
+    const expected = await read();
+    const [coverage, basis, quality, unpriced, name, id] = expected.filter(
+      (row) => row.scope !== "claude",
+    );
+    await t.run(async (ctx) => {
+      await ctx.db.patch(coverage!._id, { apiEquivalentCost: { ...cost, coveragePercent: 50 } });
+      await ctx.db.patch(basis!._id, { apiEquivalentCost: { ...cost, pricingBasis: "old" } });
+      await ctx.db.patch(quality!._id, { apiEquivalentCost: { ...cost, quality: "local-only" } });
+      await ctx.db.patch(unpriced!._id, { apiEquivalentCost: null });
+      await ctx.db.patch(name!._id, { displayName: "Old" });
+      await ctx.db.patch(id!._id, { touchGrassId: "TG-OLDOLD" });
+    });
+    await t.run((ctx) => recomputeScores(ctx, tokenmaxxerId, SCORE_DAY));
+    expect(await read()).toEqual(expected);
   });
 
   test("routine usage and provider settings leave stable Active Mac authority unchanged", async () => {
@@ -175,7 +226,7 @@ describe("materialized score updates", () => {
     });
   });
 
-  test("recompute moves an existing entry from its old namespace and ordering key", async () => {
+  test("recompute moves an existing entry from its old namespace at the same score", async () => {
     const t = scoreBackend();
     const owner = await seedScores(t);
     await t.run(async (ctx) => {
@@ -187,7 +238,7 @@ describe("materialized score updates", () => {
         .unique();
       if (!row) throw new Error("Synthetic projection missing");
       const oldNamespace = "tokens-v0:combined:1d";
-      await ctx.db.patch(row._id, { boardKey: oldNamespace, tokenScore: 50 });
+      await ctx.db.patch(row._id, { boardKey: oldNamespace });
       await recomputeScores(ctx, owner.tokenmaxxerId, SCORE_DAY);
       const indexed = (key: string) =>
         ctx.db

@@ -115,7 +115,7 @@ async function pairedProfile(history: UsageSnapshot[]) {
     });
   const reconnect = async () =>
     session((await json(await connect(second.installationCredential))).token);
-  return { t, owner, linked, second, upload, read, reconnect };
+  return { t, owner, linked, second, upload, read, reconnect, username };
 }
 
 test("a paired sync keeps the same computer totals without rereading 30 days of uploads", async () => {
@@ -141,13 +141,192 @@ test("a paired sync keeps the same computer totals without rereading 30 days of 
   expect(fresh.reads).toBeLessThan(30);
   expect(fresh.bytes).toBeLessThan(fallback.bytes / 2);
 
-  // The same upload without a computer history used 128 reads, 13 writes and
-  // 43,571 bytes. Allow room for the daily counts, but no extra write.
+  // Both of these uploads used 128 reads and 13 writes before the change.
+  // A new revision with identical evidence only updates the sending Mac.
   const next = await upload([snapshot(TODAY, 100, 3)]);
   expect(next.results).toMatchObject([{ outcome: "committed" }]);
-  expect(next.reads).toBeLessThan(150);
-  expect(next.writes).toBeLessThanOrEqual(13);
-  expect(next.bytes).toBeLessThan(48_000);
+  expect(next.reads).toBeLessThan(20);
+  expect(next.writes).toBeLessThanOrEqual(3);
+  expect(next.bytes).toBeLessThan(9_000);
+  expect((await upload([snapshot(TODAY, 100, 3)])).results).toMatchObject([
+    { outcome: "idempotent" },
+  ]);
+  const changed = await upload([snapshot(TODAY, 120, 4)]);
+  expect(changed.reads).toBeLessThan(100);
+  expect(changed.writes).toBeLessThanOrEqual(10);
+  expect(changed.bytes).toBeLessThan(38_000);
+  expect((await read()).view.total).toContainEqual(
+    expect.objectContaining({ scope: "combined", windowDays: 30, observedTokens: 3_620 }),
+  );
+});
+
+test("a late price change refreshes a closed day's estimate without changing recovery cost", async () => {
+  const day = subtractRankingDays(TODAY, 1);
+  const original = snapshot(day, 40);
+  const { t, owner, upload, read } = await pairedProfile([original]);
+  await owner.mutation(api.sync.dailyUsage, {
+    ...first,
+    profileBackfillAnchor: null,
+    snapshots: [],
+    contributions: {
+      provider: "codex",
+      rankingDay: day,
+      entries: [{ account: false, key: "a".repeat(64), tokens: 100 }],
+    },
+  });
+  const check = async (micros: number) => {
+    const cost = { micros, quality: "modeled", coveragePercent: 40 };
+    expect(await t.query((ctx) => ctx.db.query("userDailyUsage").unique())).toMatchObject({
+      apiEquivalentCost: null,
+      mergedPrice: { cost },
+      observedTokens: 100,
+    });
+    expect((await read()).view.total).toContainEqual(
+      expect.objectContaining({
+        apiEquivalentCost: expect.objectContaining(cost),
+        observedTokens: 100,
+        scope: "combined",
+        windowDays: 7,
+      }),
+    );
+  };
+  await check(1_000);
+  // The clock is frozen. A timestamp comparison alone would reuse the old price.
+  await upload([
+    {
+      ...original,
+      revision: 2,
+      apiEquivalentCost: { ...original.apiEquivalentCost!, micros: 800 },
+    },
+  ]);
+  await check(800);
+});
+
+test("forgetting a Mac removes its cached estimate from a previous UTC day", async () => {
+  const { t, owner, linked, second, upload, username } = await pairedProfile([]);
+  await linked.mutation(api.sync.dailyUsage, {
+    ...second,
+    profileBackfillAnchor: null,
+    snapshots: [{ ...snapshot(TODAY, 40), observedAt: Date.now() + 1_000 }],
+    contributions: {
+      provider: "codex",
+      rankingDay: TODAY,
+      entries: [{ account: false, key: "a".repeat(64), tokens: 100 }],
+    },
+  });
+  const tomorrow = "2026-08-09";
+  vi.setSystemTime(new Date(`${tomorrow}T12:00:00Z`));
+  await upload([snapshot(tomorrow, 0)]);
+  const readWeek = () =>
+    owner.query(api.doomerboards.currentGlobal, {
+      rankingDay: tomorrow,
+      scope: "codex",
+      windowDays: 7,
+    });
+  expect(await readWeek()).toMatchObject([
+    { tokenScore: 100, apiEquivalentCost: { micros: 1_000, coveragePercent: 40 } },
+  ]);
+  const response = await authFetch(t, "/api/auth/touchgrass/mac/replace-key", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      touchGrassId: username,
+      installationCredential: first.installationCredential,
+      revokeGeneration: second.activeMacGeneration,
+      newRecoveryKey: "D".repeat(48),
+    }),
+  });
+  expect(response.status).toBe(200);
+  expect(await readWeek()).toMatchObject([{ tokenScore: 100, apiEquivalentCost: null }]);
+});
+
+test("concurrent Claude uploads count shared keys once and retain each computer's usage", async () => {
+  const provider = "claude" as const;
+  const pricingBasis = "anthropic-standard-2026-08-07-v1";
+  const priced = (day: string, tokens: number): UsageSnapshot => ({
+    ...snapshot(day, tokens),
+    provider,
+    apiEquivalentCost: {
+      pricingBasis,
+      quality: "local-only",
+      coveragePercent: null,
+      micros: tokens * 10,
+    },
+  });
+  const { owner, linked, second, read } = await pairedProfile([
+    priced(subtractRankingDays(TODAY, 2), 60),
+    priced(subtractRankingDays(TODAY, 8), 40),
+  ]);
+  const observedAt = Date.now() + 1_000;
+  const batch = (key: string, tokens: number) => ({
+    profileBackfillAnchor: null,
+    snapshots: [{ ...priced(TODAY, tokens + 20), observedAt }],
+    contributions: {
+      provider,
+      rankingDay: TODAY,
+      entries: [
+        { account: false, key: "a".repeat(64), tokens: 20 },
+        { account: false, key: key.repeat(64), tokens },
+      ],
+      completedTotal: tokens + 20,
+    },
+  });
+  const send = () =>
+    Promise.all([
+      owner.mutation(api.sync.dailyUsage, { ...first, ...batch("b", 20) }),
+      linked.mutation(api.sync.dailyUsage, { ...second, ...batch("c", 60) }),
+    ]);
+  expect(await send()).toMatchObject([[{ outcome: "committed" }], [{ outcome: "committed" }]]);
+  const { view } = await read();
+  expect(view.computers).toHaveLength(2);
+  // Today the larger priced snapshot covers 80 of 100 distinct tokens.
+  // The earlier days are fully priced and belong only to the first Mac.
+  for (const [windowDays, earlier] of [
+    [1, 0],
+    [7, 60],
+    [30, 100],
+  ] as const) {
+    for (const scope of [provider, "combined"] as const) {
+      const selection = { scope, windowDays };
+      expect(view.computers[0]!.usage).toContainEqual({
+        ...selection,
+        observedTokens: 40 + earlier,
+      });
+      expect(view.computers[1]!.usage).toContainEqual({ ...selection, observedTokens: 80 });
+      expect(view.total).toContainEqual({
+        ...selection,
+        observedTokens: 100 + earlier,
+        apiEquivalentCost: {
+          pricingBasis,
+          quality: "modeled",
+          coveragePercent: ((80 + earlier) * 100) / (100 + earlier),
+          micros: (80 + earlier) * 10,
+        },
+      });
+    }
+  }
+  expect(await send()).toMatchObject([[{ outcome: "idempotent" }], [{ outcome: "idempotent" }]]);
+  expect((await read()).view).toEqual(view);
+
+  // The snapshot is unchanged, but a delayed key brings the distinct total
+  // to 40 + 80. The two completed batches now cover the full estimate.
+  const delayed = batch("d", 20);
+  await owner.mutation(api.sync.dailyUsage, {
+    ...first,
+    ...delayed,
+    snapshots: [{ ...delayed.snapshots[0]!, revision: 2, observedAt: observedAt + 1_000 }],
+  });
+  expect((await read()).view.total).toContainEqual({
+    scope: "claude",
+    windowDays: 1,
+    observedTokens: 120,
+    apiEquivalentCost: {
+      pricingBasis,
+      quality: "modeled",
+      coveragePercent: 100,
+      micros: 1_200,
+    },
+  });
 });
 
 test("a solo upload drops the previous paired history before another pairing", async () => {

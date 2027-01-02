@@ -6,10 +6,16 @@ import { mergeContributions, type ContributionBatch } from "./contributions";
 import { recordDeviceUpload } from "./deviceUsage";
 import { rateLimiter } from "./rateLimits";
 import { requireActiveDevice, type AuthUserReference } from "./profile";
-import { calculateScore, recomputeScores } from "./scores";
+import {
+  calculateScore,
+  estimateMergedPrice,
+  recomputeProfileScores,
+  recomputeScores,
+} from "./scores";
 import {
   assertUsageSnapshot,
   rankingDayAt,
+  sameApiEquivalentCost,
   subtractRankingDays,
   type Provider,
   type UsageSnapshot,
@@ -70,6 +76,7 @@ async function upsertDailyUsage(
   tokenmaxxerId: GenericId<"tokenmaxxers">,
   snapshot: Pick<UsageSnapshot, "provider" | "rankingDay">,
   costUnavailable: boolean,
+  devices?: Doc<"devices">[],
   changes?: NonNullable<Awaited<ReturnType<typeof mergeContributions>>>,
 ) {
   const existing = await dailyUsageFor(ctx, tokenmaxxerId, snapshot);
@@ -86,17 +93,24 @@ async function upsertDailyUsage(
   }
   // Recovery segments cover consecutive periods. A paired Mac can share the
   // same history. Only its largest snapshot can raise the daily total.
+  const floor = Math.max(
+    localTokens,
+    accountTokens,
+    existing?.recoveryBaseline?.observedTokens ?? 0,
+  );
   const buckets = (linked: true | undefined, keyed: true | undefined) =>
     ctx.db
       .query("usageBuckets")
-      .withIndex("by_tokenmaxxerId_provider_rankingDay_linked_keyed_observedTokens", (q) =>
-        q
+      .withIndex("by_tokenmaxxerId_provider_rankingDay_linked_keyed_observedTokens", (q) => {
+        const range = q
           .eq("tokenmaxxerId", tokenmaxxerId)
           .eq("provider", snapshot.provider)
           .eq("rankingDay", snapshot.rankingDay)
           .eq("linked", linked)
-          .eq("keyed", keyed),
-      );
+          .eq("keyed", keyed);
+        // A tie can still supply the price. Smaller copies only matter for estimates.
+        return linked ? range.gte("observedTokens", floor) : range;
+      });
   const [segments, largestCopy, keyedPrimary, keyedCopy] = await Promise.all([
     buckets(undefined, undefined).take(MAX_ACTIVE_MAC_SEGMENTS_PER_PROVIDER_DAY + 1),
     buckets(true, undefined).order("desc").first(),
@@ -145,16 +159,18 @@ async function upsertDailyUsage(
     updatedAt: Date.now(),
   };
 
+  const key = { tokenmaxxerId, provider: snapshot.provider, rankingDay: snapshot.rankingDay };
+  // Save today's estimate with the total. For transfers and historical
+  // changes, invalidate it and let the next score calculation fill it in.
+  const mergedPrice =
+    devices && snapshot.rankingDay === rankingDayAt(values.updatedAt)
+      ? await estimateMergedPrice(ctx, { ...existing, ...key, ...values }, devices)
+      : undefined;
   if (existing) {
-    await ctx.db.patch(existing._id, values);
+    await ctx.db.patch(existing._id, { ...values, mergedPrice });
     return;
   }
-  await ctx.db.insert("userDailyUsage", {
-    ...values,
-    provider: snapshot.provider,
-    rankingDay: snapshot.rankingDay,
-    tokenmaxxerId,
-  });
+  await ctx.db.insert("userDailyUsage", { ...key, ...values, ...(mergedPrice && { mergedPrice }) });
 }
 
 export async function freezeTransferDayUsage(
@@ -221,6 +237,7 @@ export async function freezeTransferDayUsage(
       const row = await dailyUsageFor(ctx, tokenmaxxerId, { provider, rankingDay: transferDay });
       if (row)
         await ctx.db.patch(row._id, {
+          mergedPrice: undefined,
           recoveryBaseline: {
             deviceId: newDeviceId,
             observedTokens: row.observedTokens,
@@ -409,31 +426,16 @@ function assertHistoricalAdmission(
   }
 }
 
-function sameApiEquivalentCost(
-  left: UsageSnapshot["apiEquivalentCost"],
-  right: UsageSnapshot["apiEquivalentCost"],
-) {
-  if (left === null || right === null) return left === right;
-  return (
-    left.coveragePercent === right.coveragePercent &&
-    left.micros === right.micros &&
-    left.pricingBasis === right.pricingBasis &&
-    left.quality === right.quality
-  );
-}
-
-function sameUsageSnapshot(existing: Doc<"usageBuckets">, snapshot: UsageSnapshot) {
+function sameUsageEvidence(existing: Doc<"usageBuckets">, snapshot: UsageSnapshot) {
   return (
     existing.provider === snapshot.provider &&
     existing.rankingDay === snapshot.rankingDay &&
-    existing.revision === snapshot.revision &&
     existing.observedTokens === snapshot.observedTokens &&
     sameApiEquivalentCost(existing.apiEquivalentCost, snapshot.apiEquivalentCost) &&
     existing.coverage === snapshot.coverage &&
     existing.evidenceBasis === snapshot.evidenceBasis &&
     existing.correctionReason === snapshot.correctionReason &&
-    existing.correctionRevision === snapshot.correctionRevision &&
-    existing.observedAt === snapshot.observedAt
+    existing.correctionRevision === snapshot.correctionRevision
   );
 }
 
@@ -569,12 +571,13 @@ async function planSnapshots(
       continue;
     }
     if (existing && snapshot.revision === existing.revision) {
-      const outcome = sameUsageSnapshot(existing, snapshot)
-        ? "idempotent"
-        : snapshot.observedAt < existing.observedAt ||
-            snapshot.observedTokens < existing.observedTokens
-          ? "conflict"
-          : "stale";
+      const outcome =
+        existing.observedAt === snapshot.observedAt && sameUsageEvidence(existing, snapshot)
+          ? "idempotent"
+          : snapshot.observedAt < existing.observedAt ||
+              snapshot.observedTokens < existing.observedTokens
+            ? "conflict"
+            : "stale";
       plans.push({
         acknowledgement: {
           outcome,
@@ -722,7 +725,7 @@ export async function applyUsageSnapshots(
   const now = Date.now();
   const today = rankingDayAt(now);
   assertBatchSize(snapshots, profileBackfillAnchor, contributions);
-  const { device, tokenmaxxer } = await requireActiveDevice(
+  const { device, devices, tokenmaxxer } = await requireActiveDevice(
     ctx,
     authUser,
     installationCredential,
@@ -744,6 +747,7 @@ export async function applyUsageSnapshots(
   assertHistoricalAdmission(plans, device, today, profileBackfillAnchor);
   const committed = plans.filter(({ acknowledgement }) => acknowledgement.outcome === "committed");
   let deferredDailyTotal = false;
+  let dailyUsageChanged = false;
   for (const plan of committed) {
     const { snapshot } = plan;
     const costUnavailable =
@@ -751,6 +755,17 @@ export async function applyUsageSnapshots(
       snapshot.rankingDay === rankingDayAt(device.createdAt) &&
       snapshot.rankingDay !== today;
     await writeUsageBucket(ctx, tokenmaxxer._id, device, plan, costUnavailable);
+    // A newer revision or observation still advances this Mac's upload.
+    // It does not change today's shared scores unless the keys below change.
+    if (
+      snapshot.rankingDay === today &&
+      plan.existing &&
+      !plan.correctionAudit &&
+      sameUsageEvidence(plan.existing, snapshot)
+    ) {
+      continue;
+    }
+    dailyUsageChanged = true;
     // Merge the keys against the new bucket before writing today's total once.
     // Keep historical transfer prices on their existing path.
     if (
@@ -760,22 +775,31 @@ export async function applyUsageSnapshots(
     ) {
       deferredDailyTotal = true;
     } else {
-      await upsertDailyUsage(ctx, tokenmaxxer._id, snapshot, costUnavailable);
+      await upsertDailyUsage(ctx, tokenmaxxer._id, snapshot, costUnavailable, devices);
     }
   }
   const changes = contributions && (await mergeContributions(ctx, device, contributions, today));
   if (contributions && (changes || deferredDailyTotal)) {
-    await upsertDailyUsage(ctx, tokenmaxxer._id, contributions, false, changes ?? undefined);
+    await upsertDailyUsage(
+      ctx,
+      tokenmaxxer._id,
+      contributions,
+      false,
+      devices,
+      changes ?? undefined,
+    );
   }
   if (committed.length > 0 || changes) {
-    await recordDeviceUpload(
+    const { initializedHistory } = await recordDeviceUpload(
       ctx,
       device._id,
       !!tokenmaxxer.linkedDeviceIds?.length,
       committed.map(({ snapshot }) => snapshot),
       now,
     );
-    await recomputeScores(ctx, tokenmaxxer._id, today);
+    if (dailyUsageChanged || changes || initializedHistory) {
+      await recomputeProfileScores(ctx, tokenmaxxer, devices, today);
+    }
   }
   if (
     device.generation === 1 &&
@@ -797,7 +821,7 @@ export async function applyProviderSettings(
 ): Promise<ProviderSettingsAcknowledgement> {
   assertProviderSettingsRevision(revision);
   const settings = normalizedEnabledProviders(enabledProviders);
-  const { device, tokenmaxxer } = await requireActiveDevice(
+  const { device, devices, tokenmaxxer } = await requireActiveDevice(
     ctx,
     authUser,
     installationCredential,
@@ -852,6 +876,6 @@ export async function applyProviderSettings(
       deviceId: device._id,
     });
   }
-  await recomputeScores(ctx, tokenmaxxer._id, rankingDayAt(now));
+  await recomputeProfileScores(ctx, tokenmaxxer, devices, rankingDayAt(now));
   return { outcome: "committed", revision };
 }

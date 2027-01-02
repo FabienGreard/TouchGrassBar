@@ -8,6 +8,7 @@ import {
   WINDOWS,
   boardKey,
   rankingDayAt,
+  sameApiEquivalentCost,
   subtractRankingDays,
   type ApiEquivalentCost,
   type Provider,
@@ -130,17 +131,53 @@ export function calculateObservedScore(
   };
 }
 
+type DayForPricing = Omit<Doc<"userDailyUsage">, "_id" | "_creationTime" | "mergedPrice">;
+
 // Keep the stored daily amount strict for recovery. A public estimate can also
 // show the priced part of a merged day, including days recorded by older apps.
+export async function estimateMergedPrice(
+  ctx: MutationCtx,
+  day: DayForPricing,
+  devices: Doc<"devices">[],
+) {
+  if (day.apiEquivalentCost || !day.observedTokens || day.recoveryBaseline || day.retiredTokens)
+    return;
+  if (!day.localTokens && !day.accountTokens && devices.length < 2) return;
+  return {
+    cost: await calculateMergedDayCost(ctx, day, devices),
+    deviceIds: devices.map((device) => device._id),
+    updatedAt: day.updatedAt,
+  };
+}
+
 async function mergedDayCost(
   ctx: MutationCtx,
   day: Doc<"userDailyUsage">,
   devices: Doc<"devices">[],
 ): Promise<ApiEquivalentCost | null> {
-  const total = day.observedTokens;
-  if (!total || day.recoveryBaseline || day.retiredTokens) return null;
-  if (!day.localTokens && !day.accountTokens && devices.length < 2) return null;
+  // Reuse a day's estimate (including no price) only while both the
+  // source row and the set of trusted computers are unchanged.
+  const previous = day.mergedPrice;
+  if (
+    previous &&
+    previous.updatedAt === day.updatedAt &&
+    previous.deviceIds.length === devices.length &&
+    previous.deviceIds.every((id, i) => id === devices[i]?._id)
+  ) {
+    return previous.cost;
+  }
+  const mergedPrice = await estimateMergedPrice(ctx, day, devices);
+  if (!mergedPrice) return null;
+  await ctx.db.patch(day._id, { mergedPrice });
+  return mergedPrice.cost;
+}
 
+async function calculateMergedDayCost(
+  ctx: MutationCtx,
+  day: DayForPricing,
+  devices: Doc<"devices">[],
+): Promise<ApiEquivalentCost | null> {
+  const total = day.observedTokens;
   const copies = await ctx.db
     .query("usageBuckets")
     .withIndex("by_tokenmaxxerId_provider_rankingDay_linked_keyed_observedTokens", (q) =>
@@ -234,6 +271,17 @@ async function upsertPublicUsage(
   };
 
   if (existing) {
+    // Readers check the UTC day. Keep unchanged scores stable until rollover.
+    if (
+      existing.tokenScore === values.tokenScore &&
+      sameApiEquivalentCost(existing.apiEquivalentCost, values.apiEquivalentCost) &&
+      existing.boardKey === values.boardKey &&
+      existing.displayName === values.displayName &&
+      existing.touchGrassId === values.touchGrassId &&
+      rankingDayAt(existing.computedAt) === rankingDayAt(values.computedAt)
+    ) {
+      return;
+    }
     await ctx.db.replace("publicUsages", existing._id, values);
   } else {
     await ctx.db.insert("publicUsages", values);
@@ -282,6 +330,16 @@ export async function recomputeScores(
     throw new Error("Tokenmaxxer no longer exists");
   }
   const devices = await trustedDevices(ctx, tokenmaxxer);
+  return recomputeProfileScores(ctx, tokenmaxxer, devices, asOfDay);
+}
+
+export async function recomputeProfileScores(
+  ctx: MutationCtx,
+  tokenmaxxer: Doc<"tokenmaxxers">,
+  devices: Doc<"devices">[],
+  asOfDay: string,
+) {
+  const tokenmaxxerId = tokenmaxxer._id;
   const enabledProviders = await publicProviders(ctx, tokenmaxxerId, devices);
   const fromDay = subtractRankingDays(asOfDay, MAX_DAYS_PER_PROVIDER - 1);
   const dailyRows = (

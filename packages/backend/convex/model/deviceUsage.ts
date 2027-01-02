@@ -82,9 +82,11 @@ export async function recordDeviceUpload(
 ) {
   const previous = await lastUpload(ctx, deviceId);
   let dailyTokens: DailyTokens | undefined;
+  let initializedHistory = false;
   if (paired) {
     const today = rankingDayAt(now);
     const history = validHistory(previous, today);
+    initializedHistory = !history;
     const daysSince = (day: string) => (Date.parse(today) - Date.parse(day)) / 86_400_000;
     const shift = history ? daysSince(rankingDayAt(history.syncedAt)) : 0;
     const advance = (provider: Provider) =>
@@ -107,4 +109,5 @@ export async function recordDeviceUpload(
   const values = { deviceId, lastSyncedAt: now, ...(dailyTokens && { dailyTokens }) };
   if (previous) await ctx.db.replace("deviceUsageSync", previous._id, values);
   else await ctx.db.insert("deviceUsageSync", values);
+  return { initializedHistory };
 }

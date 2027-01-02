@@ -214,9 +214,8 @@ export async function requireActiveDevice(
   if (!tokenmaxxer?.activeDeviceId) {
     return rejectAuthority();
   }
-  const device = (await trustedDevices(ctx, tokenmaxxer)).find(
-    (candidate) => candidate.generation === activeMacGeneration,
-  );
+  const devices = await trustedDevices(ctx, tokenmaxxer);
+  const device = devices.find((candidate) => candidate.generation === activeMacGeneration);
   if (
     !device ||
     deviceSession(tokenmaxxer, device) !== authUser.sessionId ||
@@ -224,5 +223,5 @@ export async function requireActiveDevice(
   ) {
     return rejectAuthority();
   }
-  return { device, tokenmaxxer };
+  return { device, devices, tokenmaxxer };
 }

@@ -219,6 +219,13 @@ export default defineSchema({
   ]),
 
   userDailyUsage: defineTable({
+    mergedPrice: v.optional(
+      v.object({
+        cost: apiEquivalentCost,
+        deviceIds: v.array(v.id("devices")),
+        updatedAt: v.number(),
+      }),
+    ),
     recoveryBaseline: v.optional(
       v.object({
         deviceId: v.id("devices"),
